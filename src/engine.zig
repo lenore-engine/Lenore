@@ -1851,6 +1851,7 @@ pub const Engine = struct {
                     .view_projection = gpu.mat4(sun.fit.view_proj),
                     .strength = look.sun_shadow.clampedStrength(),
                     .normal_offset = look.sun_shadow.normalOffsetWorld(&sun.fit),
+                    .source_tangent = look.sun_shadow.sourceTangent(),
                     .light = sun.index,
                 } else .off,
                 .local_shadow = localShadowBlock(look.local_shadow),

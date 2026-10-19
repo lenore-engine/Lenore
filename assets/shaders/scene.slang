@@ -70,7 +70,9 @@ struct SunShadowUbo
     // Which entry of `lights` this map was baked for. A fit is built from one
     // direction, so one light and no other is shadowed through it.
     uint light;
-    uint padding;
+    // Mirrors `SunShadow.source_tangent`: the tangent of the sun's angular
+    // radius, zero for the filter's edge alone.
+    float source_tangent;
 };
 
 // Mirrors `material_storage.TexTransform`. One slot's KHR_texture_transform:
@@ -155,6 +157,8 @@ static const uint debug_view_motion = 4;
 // The same layers through a nearest sampler that returns depths, for the
 // search that finds how far the casters over a point stand from the light.
 [[vk::binding(2, 3)]] Sampler2DArray local_depths;
+// The sun's map through the same nearest sampler, for the same search.
+[[vk::binding(3, 3)]] Sampler2D sun_depths;
 
 struct Vertex
 {
@@ -507,64 +511,6 @@ VaryingColourMotion skinnedUv1ColourVertexMain(
     return varying;
 }
 
-// How much of the sun reaches a point: 1 is lit, 0 is fully shadowed, and the
-// runtime strength interpolates between the two.
-//
-// The geometric normal and not the shaded one. The offset exists to move the
-// lookup off the surface the depth was recorded from, and a normal map perturbs
-// how a surface faces without moving where it is, so offsetting along it would
-// make the shadow follow texture detail that has no depth behind it.
-//
-// Two things fall outside the fit and both read as lit. Laterally the sampler's
-// border does it, being opaque white and so the far plane. In depth the test
-// below does it: a point past the far plane would otherwise be compared against
-// a cleared texel and come back shadowed, which is how geometry that has
-// animated out of the fitted bounds would go dark.
-float sunVisibility(float3 world_position, float3 geometric_normal)
-{
-    if (sun_shadow.strength <= 0.0) return 1.0;
-
-    const float3 lookup = world_position + geometric_normal * sun_shadow.normal_offset;
-    const float4 clip = mul(float4(lookup, 1.0), sun_shadow.view_projection);
-    const float3 ndc = clip.xyz / clip.w;
-    if (ndc.z > 1.0) return 1.0;
-
-    // No Y flip on either side. The bake rasterized through this same matrix
-    // with a positive viewport height, so the row a clip position lands on there
-    // is the row this coordinate addresses here.
-    const float2 uv = ndc.xy * 0.5 + 0.5;
-    // Nine comparison taps a texel apart around the point, averaged. With the
-    // linear filter the shadow sampler asks for where the device has it, each
-    // tap weighs the texels by a tent a texel either side of it, and three
-    // tents a texel apart add up, along each axis, to a weight that is flat
-    // across two texels around the point and falls to zero over one more on
-    // either side. It moves continuously with the point. A single
-    // tap's edge is a staircase stepping a texel at a time, which crawls as the
-    // map is baked again behind a moving sun. Spread over four texels, the
-    // step a near-straight edge takes from one texel row to the next becomes a
-    // ramp. Four texels is wider than the sun's own penumbra near a contact,
-    // which a texel cannot resolve in any case.
-    //
-    // An explicit level and not the implicit one. This is reached under
-    // per-fragment control flow, both from the facing test at the call site and
-    // from the depth test above, and an implicit level is derived from
-    // neighbouring fragments that may not have taken the same path. The map has
-    // one level in any case, so naming it costs nothing; it lowers to
-    // `OpImageSampleDrefExplicitLod` with a level of zero, which the
-    // disassembly shows.
-    float width;
-    float height;
-    sun_shadow_map.GetDimensions(width, height);
-    const float2 texel = 1.0 / float2(width, height);
-    float visible = 0.0;
-    for (int y = -1; y <= 1; ++y)
-    {
-        for (int x = -1; x <= 1; ++x)
-            visible += sun_shadow_map.SampleCmpLevelZero(uv + float2(x, y) * texel, ndc.z);
-    }
-    visible /= 9.0;
-    return 1.0 - (1.0 - visible) * sun_shadow.strength;
-}
 
 // Which of a point light's six layers a direction from the light falls in: the
 // largest component's axis, the negative face second. The face order of
@@ -594,6 +540,10 @@ static const float soft_shadow_least_irradiance = 0.5;
 // face they would cross more of the two-texel margin than it holds.
 static const float max_soft_texels = 24.0;
 static const float golden_angle = 2.39996323;
+// The narrowest the sun's filter gets, in texels of its map: its radius. Two
+// texels across, wide enough that a near-straight edge's step from one texel
+// row to the next becomes a ramp rather than a stair.
+static const float least_sun_filter_texels = 1.0;
 
 // Tap `index` of `count` on a unit disk, spread evenly by area along the golden
 // angle (Vogel 1979) and turned by `spin`.
@@ -618,6 +568,100 @@ float layerDistance(float stored, float range)
 {
     const float near = lights.local_shadow.near;
     return near * range / (range - stored * (range - near));
+}
+
+// How much of the sun reaches a point: 1 is lit, 0 is fully shadowed, and the
+// runtime strength interpolates between the two.
+//
+// The geometric normal and not the shaded one. The offset exists to move the
+// lookup off the surface the depth was recorded from, and a normal map perturbs
+// how a surface faces without moving where it is, so offsetting along it would
+// make the shadow follow texture detail that has no depth behind it.
+//
+// Two things fall outside the fit and both read as lit. Laterally the sampler's
+// border does it, being opaque white and so the far plane. In depth the test
+// below does it: a point past the far plane would otherwise be compared against
+// a cleared texel and come back shadowed, which is how geometry that has
+// animated out of the fitted bounds would go dark.
+//
+// The edge is percentage-closer soft shadows, as `localVisibility`'s, with the
+// sun's angular radius as the source. The map is orthographic and one scale
+// serves its width and its depth, so a caster at depth b in front of a point at
+// depth z spreads the edge over a radius of tangent * (z - b) in the map's
+// coordinates, with no conversion through distances. The filter is never
+// narrower than `least_sun_filter_texels`: a single texel's edge is a
+// staircase, and it crawls as the map is baked again behind a moving sun.
+float sunVisibility(float3 world_position, float3 geometric_normal, float2 pixel)
+{
+    if (sun_shadow.strength <= 0.0) return 1.0;
+
+    const float3 lookup = world_position + geometric_normal * sun_shadow.normal_offset;
+    const float4 clip = mul(float4(lookup, 1.0), sun_shadow.view_projection);
+    const float3 ndc = clip.xyz / clip.w;
+    if (ndc.z > 1.0) return 1.0;
+
+    // No Y flip on either side. The bake rasterized through this same matrix
+    // with a positive viewport height, so the row a clip position lands on there
+    // is the row this coordinate addresses here.
+    const float2 uv = ndc.xy * 0.5 + 0.5;
+    // Outside the fit laterally is lit, as the comparison sampler's border
+    // says. Stated here because the search reads through the depth sampler,
+    // which clamps to the edge: past the map it would find the edge row's
+    // casters again, all the way to the horizon.
+    if (any(uv < 0.0) || any(uv > 1.0)) return 1.0;
+    float width;
+    float height;
+    sun_depths.GetDimensions(width, height);
+    const float texel = 1.0 / width;
+    const float spin = shadowNoise(pixel) * 6.28318530718;
+
+    float radius = least_sun_filter_texels * texel;
+    const float tangent = sun_shadow.source_tangent;
+    if (tangent > 0.0)
+    {
+        // A caster anywhere in front can shade the point, so the search
+        // reaches as far as one at the map's near plane, depth zero, would
+        // spread the edge.
+        const float search = clamp(tangent * ndc.z, radius, max_soft_texels * texel);
+        float blockers = 0.0;
+        uint found = 0;
+        uint searched = 0;
+        for (uint i = 0; i < search_gathers; ++i)
+        {
+            const float2 tap = uv + vogelTap(i, search_gathers, spin) * search;
+            // A tap past the edge reads nothing: the map holds no caster there.
+            if (any(tap < 0.0) || any(tap > 1.0)) continue;
+            searched += 4;
+            const float4 stored = sun_depths.Gather(tap);
+            for (uint k = 0; k < 4; ++k)
+            {
+                if (stored[k] < ndc.z)
+                {
+                    blockers += stored[k];
+                    found += 1;
+                }
+            }
+        }
+        if (found == 0) return 1.0;
+        // Every texel searched is in front, so the filter would find nothing
+        // lit either.
+        if (found == searched) return 1.0 - sun_shadow.strength;
+        const float blocker = blockers / float(found);
+        radius = clamp(tangent * (ndc.z - blocker), radius, max_soft_texels * texel);
+    }
+
+    // An explicit level and not the implicit one. This is reached under
+    // per-fragment control flow, both from the facing test at the call site and
+    // from the depth test above, and an implicit level is derived from
+    // neighbouring fragments that may not have taken the same path. The map has
+    // one level in any case, so naming it costs nothing; it lowers to
+    // `OpImageSampleDrefExplicitLod` with a level of zero, which the
+    // disassembly shows.
+    float visible = 0.0;
+    for (uint i = 0; i < soft_taps; ++i)
+        visible += sun_shadow_map.SampleCmpLevelZero(uv + vogelTap(i, soft_taps, spin) * radius, ndc.z);
+    visible /= float(soft_taps);
+    return 1.0 - (1.0 - visible) * sun_shadow.strength;
 }
 
 // How much of a local light reaches a point, as `sunVisibility` for the sun.
@@ -1222,7 +1266,7 @@ float4 shade(Varying varying, float4 vertex_colour, bool front_facing)
         // pay for a lookup whose answer it discards. One light and no other:
         // the map was fitted to a single direction, and the block says which.
         if (index == sun_shadow.light)
-            attenuation *= sunVisibility(varying.world_position, geometric_normal);
+            attenuation *= sunVisibility(varying.world_position, geometric_normal, varying.position.xy);
         // Only a point or a spot is ever given a layer; the frame refuses
         // anything else.
         if (light.shadow_layer != no_shadow_layer)
