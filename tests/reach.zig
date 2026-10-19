@@ -25,7 +25,9 @@ test "the device-facing surface is compiled" {
     _ = &lenore.Engine.relightSky;
     _ = &lenore.Engine.readSkyCube;
     _ = &lenore.Engine.buildIndirect;
-    _ = &lenore.Engine.relightIndirect;
+    _ = &lenore.Engine.settleIndirect;
+    _ = &lenore.Engine.prepareIndirect;
+    _ = &lenore.Engine.promoteIndirect;
     // The scale it reads comes off the window, so the body needs one. The
     // arithmetic it hands that scale to is `fontPixelsFor`, tested on its own.
     _ = &lenore.Engine.fontPixels;

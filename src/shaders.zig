@@ -100,11 +100,13 @@ pub const ao: gpu.AoShader = .{
     .blur_entry = "blurMain",
 };
 
-// The probe field's update: one workgroup per probe tracing its rays with
-// inline ray queries. Compute only; built when the device enabled ray queries.
+// The probe field's update, one workgroup per probe tracing its rays with
+// inline ray queries, and the blend of two keys into the field the scene reads.
+// Compute only; built when the device enabled ray queries.
 pub const probes: gpu.ProbesShader = .{
     .spirv = gpu.spirvWords(@embedFile("probes")),
     .update_entry = "updateMain",
+    .blend_entry = "blendMain",
 };
 
 // The overlay: a two-dimensional draw list composited onto the presentable
@@ -278,6 +280,7 @@ pub const all = [_]Module{
         .reflection = @embedFile("probes_reflection"),
         .entry_points = &.{
             .{ .name = probes.update_entry, .stage = .compute },
+            .{ .name = probes.blend_entry, .stage = .compute },
         },
     },
     .{

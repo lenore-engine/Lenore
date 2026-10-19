@@ -192,6 +192,12 @@ pub const Look = struct {
     // The block the shader reads. Whose lights these are is the application's
     // decision: an asset's own, or one diagnostic sun over every model.
     lights: []const gpu.LightUniform = &.{},
+    // How far the shown indirect light has gone from the older key toward the
+    // newer, in [0, 1].
+    indirect_blend: f32 = 0,
+    // The share of the preparation in progress that should be recorded by the
+    // end of this frame, in [0, 1]. The application paces it by its own clock.
+    indirect_progress: f32 = 0,
     sun_shadow: scene.SunShadowSettings = .{},
     // How the local lights' shadows are read. Off at the default strength of
     // zero; which lights cast, and through what, is `refitLocalShadows`.
@@ -269,6 +275,14 @@ pub const IndirectSettings = struct {
     // Updates at build time. Each carries the light one bounce further, and
     // with hysteresis each also averages another set of ray directions in.
     iterations: u32 = 256,
+    // Updates of a key warm-started from the one before. At a hysteresis of
+    // 0.98, 64 updates keep 0.98^64, about 0.27, of the key they started from.
+    warm_iterations: u32 = 64,
+    // The most probe updates a frame records for a preparation. Provisional:
+    // measured in Reclaim on a Radeon 780M (6438 probes), a frame's slices
+    // cost about 0.85 us a probe on average and a capped frame up to 2 ms,
+    // against 0.58 us a probe in a settle's back-to-back updates.
+    max_probes_per_frame: u32 = 1024,
     // The most of a probe that survives an update: the first updates average
     // every ray so far, and past this share each keeps it (see
     // `Probes.settleHysteresis`).
@@ -582,9 +596,11 @@ pub const Engine = struct {
     // grid the light block carries to the main pass while it exists.
     probe_field: ?gpu.ProbeField,
     probe_grid: gpu.ProbeGridUniform,
-    // What the field was built with, which `relightIndirect` settles it
-    // with again. Meaningful while `probe_field` is not null.
+    // Meaningful while `probe_field` is not null.
     indirect_settings: IndirectSettings,
+    // The slot that recorded the final slice; only its completed fence makes
+    // promotion and reuse of the preparation light buffer safe.
+    indirect_completion: ?usize,
     // How long the last `buildIndirect` took on the host, waiting for the
     // device included: the acceleration structures and every settle update.
     indirect_build_ns: u64,
@@ -990,6 +1006,7 @@ pub const Engine = struct {
         self.probe_field = null;
         self.probe_grid = .none;
         self.indirect_settings = undefined;
+        self.indirect_completion = null;
         self.indirect_build_ns = 0;
         self.frame_clock = .start(self.clock);
         self.metrics = .init(options.fps_window_ns);
@@ -1279,18 +1296,20 @@ pub const Engine = struct {
     }
 
     // Builds the indirect-light probe field over `settings.bounds` from the
-    // triangles of `sources`, settles it under the look's current lights and
-    // ambient, and points the main pass at it. Replaces a field built before.
+    // triangles of `sources`, settles it under `lighting`, and shows it alone.
+    // Replaces a field built before.
     //
     // Synchronous and a load-time cost: the acceleration structures are built
     // and the field updated `settings.iterations` times before this returns.
-    // Call it after `install` and after the look's lights are final; a light
-    // switched later is not in the field until it is built again.
+    // Call it after `install`. The light slice is consumed before returning.
     //
     // Every mesh of every source is taken as static, at its model's
     // placement composed with the source's matrix, and lit by its material's
     // base colour factor: textures are not sampled by the update.
-    pub fn buildIndirect(self: *Engine, sources: []const IndirectSource, settings: IndirectSettings) !void {
+    pub fn buildIndirect(self: *Engine, sources: []const IndirectSource, settings: IndirectSettings, lighting: gpu.Probes.Lighting) !void {
+        if (settings.iterations == 0 or settings.warm_iterations == 0 or settings.max_probes_per_frame == 0 or
+            !std.math.isFinite(settings.hysteresis) or settings.hysteresis < 0 or settings.hysteresis >= 1 or
+            !std.math.isFinite(settings.max_distance) or settings.max_distance <= 0) return error.InvalidIndirectSettings;
         const started = self.clock.now();
         const grid_fit = try scene.probe_grid.ProbeGrid.fit(settings.bounds, settings.spacing);
         const grid: gpu.ProbeGridUniform = .{
@@ -1336,12 +1355,10 @@ pub const Engine = struct {
             shaders.probes,
         );
         errdefer field.deinit();
-        try field.settle(self.setup_pool.handle, .{
-            .lights = self.look.lights,
-            .sky = self.look.ambient.sky,
-            .ground = self.look.ambient.ground,
-            .max_distance = settings.max_distance,
-        }, settings.iterations, settings.hysteresis);
+        var key = lighting;
+        key.max_distance = settings.max_distance;
+        try field.settle(self.setup_pool.handle, key, settings.iterations, settings.hysteresis, .cold);
+        field.shown_alone = true;
 
         // The previous field may still be read by a frame in flight.
         try self.context.waitIdle();
@@ -1359,31 +1376,51 @@ pub const Engine = struct {
         });
     }
 
-    // Settles the field built last against the look's lights and ambient as
-    // they are now, as many updates as it was built with. The geometry and the
-    // acceleration structures stay; only the light is new.
+    // Settles a new newer key under `lighting` and waits: cold from nothing
+    // with `iterations` updates, warm from the newer key with
+    // `warm_iterations`. The newer key becomes the older. Cancels a
+    // preparation in progress. A stall the length of the settle, for a load or
+    // a jump in time.
     //
-    // Synchronous, and it waits for the device first: the updates alternate
-    // between the two buffers the main pass reads one of, so a frame in flight
-    // would read a buffer being written. A stall the length of the settle,
-    // which suits a jump in time and not a sun moving every few seconds.
-    pub fn relightIndirect(self: *Engine) !void {
-        const field = &(self.probe_field orelse return error.NoIndirectField);
-        const started = self.clock.now();
+    // Drains the device first: a frame in flight may still read the light
+    // buffer and the working buffers this writes.
+    pub fn settleIndirect(self: *Engine, lighting: gpu.Probes.Lighting, mode: gpu.Probes.SettleMode) !void {
+        const field = if (self.probe_field) |*field| field else return error.NoIndirectField;
         try self.context.waitIdle();
         const settings = self.indirect_settings;
-        try field.settle(self.setup_pool.handle, .{
-            .lights = self.look.lights,
-            .sky = self.look.ambient.sky,
-            .ground = self.look.ambient.ground,
-            .max_distance = settings.max_distance,
-        }, settings.iterations, settings.hysteresis);
-        // The settled pair is whichever the last update wrote.
-        self.renderer.setProbeField(field);
-        log.info("indirect relit: {d} updates, {d:.2} s", .{
-            settings.iterations,
+        var key = lighting;
+        key.max_distance = settings.max_distance;
+        const updates = if (mode == .cold) settings.iterations else settings.warm_iterations;
+        const started = self.clock.now();
+        try field.settle(self.setup_pool.handle, key, updates, settings.hysteresis, mode);
+        self.indirect_completion = null;
+        log.info("indirect settled ({t}): {d} updates, {d:.2} s", .{
+            mode,
+            updates,
             @as(f64, @floatFromInt(self.clock.now() - started)) / std.time.ns_per_s,
         });
+    }
+
+    // Begins a warm key under `lighting`, recorded over the frames that follow
+    // as `look.indirect_progress` says is due. Refused while one is in progress
+    // or not yet promoted.
+    pub fn prepareIndirect(self: *Engine, lighting: gpu.Probes.Lighting) !void {
+        const field = if (self.probe_field) |*field| field else return error.NoIndirectField;
+        var key = lighting;
+        key.max_distance = self.indirect_settings.max_distance;
+        try field.prepare(key, self.indirect_settings.warm_iterations, self.indirect_settings.hysteresis);
+    }
+
+    // The prepared key is finished on the device and may be promoted.
+    pub fn indirectPrepared(self: *const Engine) bool {
+        return if (self.probe_field) |*field| field.prepared() else false;
+    }
+
+    // The prepared key becomes the newer, the newer the older. The
+    // application starts `indirect_blend` again from where the new pair is.
+    pub fn promoteIndirect(self: *Engine) !void {
+        const field = if (self.probe_field) |*field| field else return error.NoIndirectField;
+        try field.promote();
     }
 
     // No field: the main pass lights from the ambient again. Only when no
@@ -1395,6 +1432,7 @@ pub const Engine = struct {
             self.probe_field = null;
         }
         self.probe_grid = .none;
+        self.indirect_completion = null;
     }
 
     // Gives a device resource back, to be destroyed once no frame can be reading
@@ -1670,6 +1708,10 @@ pub const Engine = struct {
 
             const frame = self.frames[self.frame_index];
             try frame.waitForGpu(&self.context);
+            if (self.indirect_completion == self.frame_index) {
+                if (self.probe_field) |*field| field.complete();
+                self.indirect_completion = null;
+            }
             // The fence is what makes this safe: everything this slot submitted
             // has completed, so anything retired while it was recording can go.
             // Immediately after the wait rather than later in the frame, so a
@@ -1849,6 +1891,13 @@ pub const Engine = struct {
             self.morph_pass.record(commands, self.frame_index);
             try callHooks(components, "compute", .{ self, level, commands });
             self.mark(commands, .compute, .end);
+            self.mark(commands, .indirect, .begin);
+            var indirect_finished = false;
+            if (self.probe_field) |*field| {
+                indirect_finished = try field.recordPreparation(commands, look.indirect_progress, self.indirect_settings.max_probes_per_frame);
+                try field.recordShown(commands, look.indirect_blend);
+            }
+            self.mark(commands, .indirect, .end);
             self.mark(commands, .atmosphere, .begin);
             self.renderer.recordSky(commands);
             self.mark(commands, .atmosphere, .end);
@@ -1999,6 +2048,7 @@ pub const Engine = struct {
                 // layout. A tighter stage would signal before it completed.
                 .signal_stage = .{ .all_commands_bit = true },
             });
+            if (indirect_finished) self.indirect_completion = self.frame_index;
             self.previous_view_projection = view_projection;
             self.metrics.record(.submit, phase.split());
 

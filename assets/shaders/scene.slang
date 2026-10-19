@@ -533,6 +533,18 @@ float sunVisibility(float3 world_position, float3 geometric_normal)
     // with a positive viewport height, so the row a clip position lands on there
     // is the row this coordinate addresses here.
     const float2 uv = ndc.xy * 0.5 + 0.5;
+    // Nine comparison taps a texel apart around the point, averaged. With the
+    // linear filter the shadow sampler asks for where the device has it, each
+    // tap weighs the texels by a tent a texel either side of it, and three
+    // tents a texel apart add up, along each axis, to a weight that is flat
+    // across two texels around the point and falls to zero over one more on
+    // either side. It moves continuously with the point. A single
+    // tap's edge is a staircase stepping a texel at a time, which crawls as the
+    // map is baked again behind a moving sun. Spread over four texels, the
+    // step a near-straight edge takes from one texel row to the next becomes a
+    // ramp. Four texels is wider than the sun's own penumbra near a contact,
+    // which a texel cannot resolve in any case.
+    //
     // An explicit level and not the implicit one. This is reached under
     // per-fragment control flow, both from the facing test at the call site and
     // from the depth test above, and an implicit level is derived from
@@ -540,7 +552,17 @@ float sunVisibility(float3 world_position, float3 geometric_normal)
     // one level in any case, so naming it costs nothing; it lowers to
     // `OpImageSampleDrefExplicitLod` with a level of zero, which the
     // disassembly shows.
-    const float visible = sun_shadow_map.SampleCmpLevelZero(uv, ndc.z);
+    float width;
+    float height;
+    sun_shadow_map.GetDimensions(width, height);
+    const float2 texel = 1.0 / float2(width, height);
+    float visible = 0.0;
+    for (int y = -1; y <= 1; ++y)
+    {
+        for (int x = -1; x <= 1; ++x)
+            visible += sun_shadow_map.SampleCmpLevelZero(uv + float2(x, y) * texel, ndc.z);
+    }
+    visible /= 9.0;
     return 1.0 - (1.0 - visible) * sun_shadow.strength;
 }
 

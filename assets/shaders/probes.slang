@@ -37,8 +37,7 @@ struct UpdatePushConstants
     uint light_count;
     float3 ground;
     // How much of what a probe held survives an update, in [0, 1). Zero
-    // replaces it outright, which is what the first update after a change
-    // wants.
+    // replaces it outright at the start of a cold settle.
     float hysteresis;
     // A rotation, as a unit quaternion, applied to this update's rays so
     // successive updates sample different directions and their blend converges
@@ -55,7 +54,7 @@ struct UpdatePushConstants
 
 [[vk::binding(0, 0)]] RaytracingAccelerationStructure scene_acceleration;
 [[vk::binding(1, 0)]] StructuredBuffer<Triangle> triangles;
-[[vk::binding(2, 0)]] StructuredBuffer<Light> probe_lights;
+[[vk::binding(0, 1)]] StructuredBuffer<Light> probe_lights;
 [[vk::binding(3, 0)]] StructuredBuffer<float4> probe_sh;
 [[vk::binding(4, 0)]] StructuredBuffer<float2> probe_moments;
 [[vk::binding(5, 0)]] RWStructuredBuffer<float4> next_sh;
@@ -280,4 +279,21 @@ void updateMain(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         const float2 estimate = weight_sum > 1.0e-6 ? sum / weight_sum : probe_moments[slot];
         next_moments[slot] = lerp(estimate, probe_moments[slot], update.hysteresis);
     }
+}
+
+// The blend of two keys into the harmonics the scene reads: the older key
+// toward the newer by `update.hysteresis`, which this entry reads as the
+// newer's share. All four lanes blend, the fourth carrying the backface share
+// and the visibility harmonic. One thread per coefficient.
+[[vk::binding(0, 2)]] StructuredBuffer<float4> older_sh;
+[[vk::binding(1, 2)]] StructuredBuffer<float4> newer_sh;
+[[vk::binding(2, 2)]] RWStructuredBuffer<float4> shown_sh;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void blendMain(uint3 thread : SV_DispatchThreadID)
+{
+    const uint slot = thread.x;
+    if (slot >= update.probe_count * probe_sh_count) return;
+    shown_sh[slot] = lerp(older_sh[slot], newer_sh[slot], update.hysteresis);
 }
