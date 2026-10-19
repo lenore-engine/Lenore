@@ -296,9 +296,36 @@ pub const IndirectSettings = struct {
 // One value rather than two, because the index carried to the device and the
 // direction the fit was built from have to name the same entry. Two fields set
 // separately agree by order, which is a thing that stops being true.
+//
+// The fit before it rides along with the layer of the map each was baked
+// into, because for `scene.sun_fade_seconds` after a bake the lookup fades
+// from the older map to the newer, and a fade between two maps of two
+// different lights is meaningless. Both are corrected to the current sun, so
+// the fade hides only the newer map's rasterization, not a move of the edge.
+// Null when there is no older map to fade from: the first bake, a fade that
+// has run its course, or a bake that was not the sun's move (casters that
+// move, shadows switched back on), after which the older layer no longer
+// matches the scene.
 pub const Sun = struct {
     index: u32,
     fit: scene.SunShadowFit,
+    layer: u32 = 0,
+    previous: ?scene.SunShadowFit = null,
+    // Seconds since the bake of `fit`, while `previous` is faded from.
+    fading: f32 = 0,
+
+    // The newer map's share of the lookup.
+    fn share(self: Sun) f32 {
+        if (self.previous == null) return 1;
+        return @min(1, self.fading / scene.sun_fade_seconds);
+    }
+
+    // Moves the fade on by a frame and lets the older map go once it is done.
+    fn advance(self: *Sun, delta: f32) void {
+        if (self.previous == null) return;
+        self.fading += delta;
+        if (self.fading >= scene.sun_fade_seconds) self.previous = null;
+    }
 };
 
 // What the frame knows when it decides whether to re-record the shadow map.
@@ -579,6 +606,9 @@ pub const Engine = struct {
     // refitted, or shadows were switched back on after a spell where nothing
     // kept the map current. Cleared by the bake that answers it.
     shadow_dirty: bool,
+    // Set by `refitSun` when it made a new fit, cleared by the next frame's bake
+    // decision: whether that bake is the sun's move, which keeps the older map.
+    sun_moved: bool,
     // What the previous frame decided, so the off-to-on edge is detectable. A
     // level or a look can change between any two frames.
     shadows_were_on: bool,
@@ -999,6 +1029,7 @@ pub const Engine = struct {
         self.look = .{};
         self.sun = null;
         self.shadow_dirty = true;
+        self.sun_moved = false;
         self.shadows_were_on = false;
         self.local_matrices = undefined;
         self.local_layer_count = 0;
@@ -1488,11 +1519,34 @@ pub const Engine = struct {
                 self.sun = null;
                 return;
             };
-            self.sun = .{ .index = @intCast(index), .fit = fit };
+            var next: Sun = .{ .index = @intCast(index), .fit = fit };
+            if (self.sun) |current| {
+                if (current.index == index) {
+                    next.layer = 1 - current.layer;
+                    next.previous = current.fit;
+                }
+            }
+            self.sun = next;
             self.shadow_dirty = true;
+            self.sun_moved = true;
             return;
         }
         self.sun = null;
+    }
+
+    // Toward the sun from a directional light's entry: its direction is the way
+    // the light travels.
+    fn towardLight(light: gpu.LightUniform) res.Vec3 {
+        return .{ -light.direction[0], -light.direction[1], -light.direction[2] };
+    }
+
+    // Each map's lookup shift toward the sun at `toward`: the newer map's in
+    // the first two lanes, the older's in the last two, zero while there is no
+    // older one.
+    fn parallax(sun: Sun, toward: res.Vec3) [4]f32 {
+        const newer = sun.fit.parallax(toward);
+        const older: [2]f32 = if (sun.previous) |previous| previous.parallax(toward) else .{ 0, 0 };
+        return .{ newer[0], newer[1], older[0], older[1] };
     }
 
     // Gives local shadow layers to the lights at `casting`, which index
@@ -1763,6 +1817,9 @@ pub const Engine = struct {
             // the latency this placement exists to remove.
             try callHooks(components, "update", .{ self, level, time });
             self.metrics.record(.update, phase.split());
+            // After the update, which may have refitted the sun and started a
+            // fade, so the frame of the bake shows the older map whole.
+            if (self.sun) |*sun| sun.advance(time.delta);
 
             const ratio = self.aspect();
             const view_projection = try self.camera.viewProjection(ratio);
@@ -1838,6 +1895,9 @@ pub const Engine = struct {
                 .ray_front = lane(ray_basis.front),
             }), self.frame_jitter);
 
+            // Before the sun block is filled, because a bake that is not the
+            // sun's move drops the older map, and the block names it.
+            const sun_bake = self.shadowBake(look, level);
             try self.renderer.update(self.frame_index, .{
                 .camera = frame_camera,
                 .models = state.instances,
@@ -1853,6 +1913,11 @@ pub const Engine = struct {
                     .normal_offset = look.sun_shadow.normalOffsetWorld(&sun.fit),
                     .source_tangent = look.sun_shadow.sourceTangent(),
                     .light = sun.index,
+                    .previous_view_projection = gpu.mat4((sun.previous orelse sun.fit).view_proj),
+                    .current_share = sun.share(),
+                    .layer = sun.layer,
+                    .previous_layer = if (sun.previous != null) 1 - sun.layer else sun.layer,
+                    .parallax = parallax(sun, towardLight(look.lights[sun.index])),
                 } else .off,
                 .local_shadow = localShadowBlock(look.local_shadow),
                 .shadow_view_projections = self.local_matrices[0..self.local_layer_count],
@@ -1927,10 +1992,11 @@ pub const Engine = struct {
             self.mark(commands, .shadow, .begin);
             self.renderer.recordShadowBake(
                 commands,
-                self.shadowBake(look, level),
+                sun_bake,
                 // Unread when there is no sun: the bake is not opened
                 // after the first, and that one draws nothing worth reading.
                 if (self.sun) |sun| gpu.mat4(sun.fit.view_proj) else gpu.SunShadowUniform.off.view_projection,
+                if (self.sun) |sun| sun.layer else 0,
                 frame_plan,
             );
             // Every frame, for the renderer's first-frame transition; off, or
@@ -2320,7 +2386,16 @@ pub const Engine = struct {
             .casters_move = level.world.castersMove(),
         };
         self.shadows_were_on = request.shadows_on;
-        if (request.decide() == .rebake) self.shadow_dirty = false;
+        if (request.decide() == .rebake) {
+            self.shadow_dirty = false;
+            // Only a bake for the sun's move leaves the older layer worth
+            // fading from. Any other changed what the scene casts, or follows
+            // frames in which the map was not kept.
+            if (!self.sun_moved or request.casters_move) {
+                if (self.sun) |*sun| sun.previous = null;
+            }
+        }
+        self.sun_moved = false;
         return request.decide();
     }
 
