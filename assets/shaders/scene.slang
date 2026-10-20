@@ -581,8 +581,7 @@ float layerDistance(float stored, float range)
 }
 
 // Where a point falls in one layer of the sun's map, through the matrix that
-// layer was baked with: its coordinates in x and y and its depth in z, or a
-// depth past one where the point reads as lit whatever the map holds.
+// layer was baked with: its coordinates in x and y and its depth in z.
 float3 sunMapPoint(float3 lookup, float4x4 view_projection)
 {
     const float4 clip = mul(float4(lookup, 1.0), view_projection);
@@ -590,13 +589,7 @@ float3 sunMapPoint(float3 lookup, float4x4 view_projection)
     // No Y flip on either side. The bake rasterized through this same matrix
     // with a positive viewport height, so the row a clip position lands on there
     // is the row this coordinate addresses here.
-    const float2 uv = ndc.xy * 0.5 + 0.5;
-    // Outside the fit laterally is lit, as the comparison sampler's border
-    // says. Stated here because the search reads through the depth sampler,
-    // which clamps to the edge: past the map it would find the edge row's
-    // casters again, all the way to the horizon.
-    if (any(uv < 0.0) || any(uv > 1.0)) return float3(uv, 2.0);
-    return float3(uv, ndc.z);
+    return float3(ndc.xy * 0.5 + 0.5, ndc.z);
 }
 
 // What the search around a point of the sun's map found: how many texels it
@@ -645,7 +638,6 @@ SunBlockers sunBlockers(float3 point, uint layer, float reach, float spin)
 // disassembly shows.
 float sunFiltered(float3 point, uint layer, float radius, uint taps, float spin)
 {
-    if (point.z > 1.0) return 1.0;
     float visible = 0.0;
     for (uint i = 0; i < taps; ++i)
         visible += sun_shadow_map.SampleCmpLevelZero(float3(point.xy + vogelTap(i, taps, spin) * radius, float(layer)), point.z);
@@ -671,7 +663,18 @@ float sunFiltered(float3 point, uint layer, float radius, uint taps, float spin)
 float sunLayerVisibility(float3 lookup, float4x4 view_projection, uint layer, float2 parallax, float texel, uint taps, float spin)
 {
     const float3 point = sunMapPoint(lookup, view_projection);
-    if (point.z > 1.0) return 1.0;
+    // Outside the fit laterally is lit: every caster is inside it, and a ray
+    // toward the sun keeps its map coordinates. Stated here because the
+    // search reads through the depth sampler, which clamps to the edge: past
+    // the map it would find the edge row's casters again, all the way to the
+    // horizon.
+    if (any(point.xy < 0.0) || any(point.xy > 1.0)) return 1.0;
+    // Past the far plane is behind every caster the fit encloses, which is
+    // where a long shadow at a low sun reaches. Compared at the far plane, so
+    // a texel any caster was baked into shades the point and a cleared one,
+    // 1.0, does not under the less-or-equal test. The depth to the casters
+    // keeps the real distance, which is what the parallax scales.
+    const float3 compared = float3(point.xy, min(point.z, 1.0));
     const float least = least_sun_filter_texels * texel;
     const float widest = max_soft_texels * texel;
     const float tangent = sun_shadow.source_tangent;
@@ -679,7 +682,7 @@ float sunLayerVisibility(float3 lookup, float4x4 view_projection, uint layer, fl
     // as far as one at the map's near plane, depth zero, would spread the edge
     // or have moved.
     const float reach = clamp(max(tangent, length(parallax)) * point.z, least, widest);
-    const SunBlockers blockers = sunBlockers(point, layer, reach, spin);
+    const SunBlockers blockers = sunBlockers(compared, layer, reach, spin);
     if (blockers.found == 0) return 1.0;
     // Every texel searched is in front, so the filter would find nothing lit
     // either.
@@ -687,7 +690,7 @@ float sunLayerVisibility(float3 lookup, float4x4 view_projection, uint layer, fl
     const float depth = point.z - blockers.depth;
     const float2 at = point.xy + parallax * depth;
     const float radius = clamp(tangent * depth, least, widest);
-    return sunFiltered(float3(at, point.z), layer, radius, taps, spin);
+    return sunFiltered(float3(at, compared.z), layer, radius, taps, spin);
 }
 
 // How much of the sun reaches a point: 1 is lit, 0 is fully shadowed, and the
@@ -698,11 +701,10 @@ float sunLayerVisibility(float3 lookup, float4x4 view_projection, uint layer, fl
 // how a surface faces without moving where it is, so offsetting along it would
 // make the shadow follow texture detail that has no depth behind it.
 //
-// Two things fall outside the fit and both read as lit. Laterally the sampler's
-// border does it, being opaque white and so the far plane. In depth the test
-// in `sunLayerVisibility` does it: a point past the far plane would otherwise be
-// compared against a cleared texel and come back shadowed, which is how
-// geometry that has animated out of the fitted bounds would go dark.
+// Outside the fit laterally reads as lit, and past its far plane as whatever
+// the casters above it make it (`sunLayerVisibility`): a long shadow runs on
+// past the fitted bounds, and geometry that has animated out of them is not
+// darkened by the cleared texels around it.
 //
 // For a moment after each bake two layers are read, the map before it faded
 // into the new one. Both follow the current sun, so they place every edge
