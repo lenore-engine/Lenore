@@ -1997,6 +1997,7 @@ pub const Engine = struct {
                 // after the first, and that one draws nothing worth reading.
                 if (self.sun) |sun| gpu.mat4(sun.fit.view_proj) else gpu.SunShadowUniform.off.view_projection,
                 if (self.sun) |sun| sun.layer else 0,
+                if (self.sun) |sun| look.sun_shadow.biasClampDepth(&sun.fit) else 0,
                 frame_plan,
             );
             // Every frame, for the renderer's first-frame transition; off, or
