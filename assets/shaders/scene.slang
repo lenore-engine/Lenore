@@ -603,7 +603,7 @@ struct SunBlockers
 
 // The casters in front of a point of one layer, within `reach` of it in the
 // map's coordinates.
-SunBlockers sunBlockers(float3 point, uint layer, float reach, float spin)
+SunBlockers sunBlockers(float3 point, float2 gradient, uint layer, float reach, float spin)
 {
     SunBlockers blockers = { 0, 0, 0.0 };
     float sum = 0.0;
@@ -614,9 +614,12 @@ SunBlockers sunBlockers(float3 point, uint layer, float reach, float spin)
         if (any(tap < 0.0) || any(tap > 1.0)) continue;
         blockers.searched += 4;
         const float4 stored = sun_depths.Gather(float3(tap, float(layer)));
+        // All four gathered texels use the tap centre's plane depth. The
+        // residual within this 2x2 footprint is left to the raster bias.
+        const float reference = min(point.z + dot(gradient, tap - point.xy), 1.0);
         for (uint k = 0; k < 4; ++k)
         {
-            if (stored[k] < point.z)
+            if (stored[k] < reference)
             {
                 sum += stored[k];
                 blockers.found += 1;
@@ -636,11 +639,17 @@ SunBlockers sunBlockers(float3 point, uint layer, float reach, float spin)
 // one level in any case, so naming it costs nothing; it lowers to
 // `OpImageSampleDrefExplicitLod` with a level of zero, which the
 // disassembly shows.
-float sunFiltered(float3 point, uint layer, float radius, uint taps, float spin)
+float sunFiltered(float3 point, float2 gradient, float2 at, uint layer, float radius, uint taps, float spin)
 {
     float visible = 0.0;
     for (uint i = 0; i < taps; ++i)
-        visible += sun_shadow_map.SampleCmpLevelZero(float3(point.xy + vogelTap(i, taps, spin) * radius, float(layer)), point.z);
+    {
+        const float2 tap = at + vogelTap(i, taps, spin) * radius;
+        // Parallax moves the disk, but the receiver plane stays anchored at
+        // point.xy: its depth change includes the shift from point.xy to at.
+        const float reference = min(point.z + dot(gradient, tap - point.xy), 1.0);
+        visible += sun_shadow_map.SampleCmpLevelZero(float3(tap, float(layer)), reference);
+    }
     return visible / float(taps);
 }
 
@@ -651,16 +660,16 @@ float sunFiltered(float3 point, uint layer, float radius, uint taps, float spin)
 // The ray from the point toward the sun now crosses the map obliquely: where
 // it has climbed by a depth d it stands over the texel `parallax * d` away.
 // The casters' mean depth from the search stands in for d, so the comparisons
-// are made around the texel the casters were baked into, against the point's
-// own depth. The search reaches as far as a caster at the near plane could
-// have moved, so whatever shades the point now is among what it finds.
+// are made around the texel the casters were baked into, against the receiver
+// plane's depth there. The search reaches as far as a caster at the near
+// plane could have moved, so whatever shades the point now is among what it finds.
 //
 // Percentage-closer soft shadows with the sun's angular radius as the source.
 // The map is orthographic and one scale serves its width and its depth, so a
 // caster at depth b in front of a point at depth z spreads the edge over a
 // radius of tangent * (z - b) in the map's coordinates. Never narrower than
 // `least_sun_filter_texels`: a single texel's edge is a staircase.
-float sunLayerVisibility(float3 lookup, float4x4 view_projection, uint layer, float2 parallax, float texel, uint taps, float spin)
+float sunLayerVisibility(float3 lookup, float3 geometric_normal, float4x4 view_projection, uint layer, float2 parallax, float texel, uint taps, float spin)
 {
     const float3 point = sunMapPoint(lookup, view_projection);
     // Outside the fit laterally is lit: every caster is inside it, and a ray
@@ -669,20 +678,34 @@ float sunLayerVisibility(float3 lookup, float4x4 view_projection, uint layer, fl
     // the map it would find the edge row's casters again, all the way to the
     // horizon.
     if (any(point.xy < 0.0) || any(point.xy > 1.0)) return 1.0;
-    // Past the far plane is behind every caster the fit encloses, which is
-    // where a long shadow at a low sun reaches. Compared at the far plane, so
-    // a texel any caster was baked into shades the point and a cleared one,
-    // 1.0, does not under the less-or-equal test. The depth to the casters
-    // keeps the real distance, which is what the parallax scales.
-    const float3 compared = float3(point.xy, min(point.z, 1.0));
     const float least = least_sun_filter_texels * texel;
     const float widest = max_soft_texels * texel;
+    // Project two unit-length surface tangents through this layer's matrix,
+    // so depth and UV signs follow the bake without screen derivatives under
+    // divergent control flow. The orthographic map makes the step size cancel.
+    const float3 axis = abs(geometric_normal.z) < 0.9 ? float3(0, 0, 1) : float3(0, 1, 0);
+    const float3 t1 = normalize(cross(geometric_normal, axis));
+    const float3 t2 = normalize(cross(geometric_normal, t1));
+    const float3 a = sunMapPoint(lookup + t1, view_projection) - point;
+    const float3 b = sunMapPoint(lookup + t2, view_projection) - point;
+    const float determinant = a.x * b.y - a.y * b.x;
+    const float2 numerator = float2(a.z * b.y - a.y * b.z, a.x * b.z - a.z * b.x);
+    // At the widest radius allow at most 0.1 of the map's depth span: at
+    // 4096 this covers slopes up to 17 (about 3.4 degrees from edge-on), but
+    // stops nearly parallel planes sweeping through the whole depth range.
+    // Bound the division itself so an exactly edge-on plane stays finite.
+    const float limit = 0.1 / widest;
+    const float denominator = max(max(abs(determinant), length(numerator) / limit), 1e-20);
+    const float2 gradient = numerator * ((determinant < 0.0 ? -1.0 : 1.0) / denominator);
+    // Keep the real depth for the plane and parallax. Each tap clamps its
+    // reference only after the plane correction, so cleared depth 1 stays lit
+    // beyond the far plane while baked casters can still cast long shadows.
     const float tangent = sun_shadow.source_tangent;
     // A caster anywhere in front can shade the point, so the search reaches
     // as far as one at the map's near plane, depth zero, would spread the edge
     // or have moved.
     const float reach = clamp(max(tangent, length(parallax)) * point.z, least, widest);
-    const SunBlockers blockers = sunBlockers(compared, layer, reach, spin);
+    const SunBlockers blockers = sunBlockers(point, gradient, layer, reach, spin);
     if (blockers.found == 0) return 1.0;
     // Every texel searched is in front, so the filter would find nothing lit
     // either.
@@ -690,7 +713,7 @@ float sunLayerVisibility(float3 lookup, float4x4 view_projection, uint layer, fl
     const float depth = point.z - blockers.depth;
     const float2 at = point.xy + parallax * depth;
     const float radius = clamp(tangent * depth, least, widest);
-    return sunFiltered(float3(at, compared.z), layer, radius, taps, spin);
+    return sunFiltered(point, gradient, at, layer, radius, taps, spin);
 }
 
 // How much of the sun reaches a point: 1 is lit, 0 is fully shadowed, and the
@@ -727,10 +750,10 @@ float sunVisibility(float3 world_position, float3 geometric_normal, float2 pixel
 
     const float share = sun_shadow.current_share;
     const uint taps = share >= 1.0 ? soft_taps : soft_taps / 2;
-    float visible = sunLayerVisibility(lookup, sun_shadow.view_projection, sun_shadow.layer, sun_shadow.parallax.xy, texel, taps, spin);
+    float visible = sunLayerVisibility(lookup, geometric_normal, sun_shadow.view_projection, sun_shadow.layer, sun_shadow.parallax.xy, texel, taps, spin);
     if (share < 1.0)
     {
-        const float before = sunLayerVisibility(lookup, sun_shadow.previous_view_projection, sun_shadow.previous_layer, sun_shadow.parallax.zw, texel, taps, spin);
+        const float before = sunLayerVisibility(lookup, geometric_normal, sun_shadow.previous_view_projection, sun_shadow.previous_layer, sun_shadow.parallax.zw, texel, taps, spin);
         visible = lerp(before, visible, share);
     }
     return 1.0 - (1.0 - visible) * sun_shadow.strength;
