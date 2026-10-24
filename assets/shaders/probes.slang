@@ -57,6 +57,12 @@ struct UpdatePushConstants
 [[vk::binding(0, 1)]] StructuredBuffer<Light> probe_lights;
 [[vk::binding(3, 0)]] StructuredBuffer<float4> probe_sh;
 [[vk::binding(4, 0)]] StructuredBuffer<float2> probe_moments;
+// The keys keep full floats: the update accumulates into them over many
+// passes, and the hysteresis would lose what half floats round away.
+float4 probeCoefficient(uint slot)
+{
+    return probe_sh[slot];
+}
 [[vk::binding(5, 0)]] RWStructuredBuffer<float4> next_sh;
 [[vk::binding(6, 0)]] RWStructuredBuffer<float2> next_moments;
 
@@ -287,7 +293,10 @@ void updateMain(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 // and the visibility harmonic. One thread per coefficient.
 [[vk::binding(0, 2)]] StructuredBuffer<float4> older_sh;
 [[vk::binding(1, 2)]] StructuredBuffer<float4> newer_sh;
-[[vk::binding(2, 2)]] RWStructuredBuffer<float4> shown_sh;
+// Half floats, two to a word: the scene reads every coefficient of eight
+// probes per lookup, and half the bytes is half its traffic. The harmonics'
+// range is the light's, which half floats hold to a part in a thousand.
+[[vk::binding(2, 2)]] RWStructuredBuffer<uint2> shown_sh;
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -295,5 +304,7 @@ void blendMain(uint3 thread : SV_DispatchThreadID)
 {
     const uint slot = thread.x;
     if (slot >= update.probe_count * probe_sh_count) return;
-    shown_sh[slot] = lerp(older_sh[slot], newer_sh[slot], update.hysteresis);
+    const float4 blended = lerp(older_sh[slot], newer_sh[slot], update.hysteresis);
+    const uint4 halves = f32tof16(blended);
+    shown_sh[slot] = uint2(halves.x | (halves.y << 16), halves.z | (halves.w << 16));
 }

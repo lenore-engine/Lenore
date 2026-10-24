@@ -37,8 +37,15 @@ struct CameraUbo
 
 // The indirect-light probe field, written by probes.slang and read by
 // `sampleProbeField`. Declared before the include, which reads them by name.
-[[vk::binding(7, 1)]] StructuredBuffer<float4> probe_sh;
+[[vk::binding(7, 1)]] StructuredBuffer<uint2> probe_sh;
 [[vk::binding(8, 1)]] StructuredBuffer<float2> probe_moments;
+// The field the scene reads: four half floats per coefficient, rgb then the
+// fourth lane, packed two to a word by probes.slang's blend.
+float4 probeCoefficient(uint slot)
+{
+    const uint2 packed = probe_sh[slot];
+    return float4(f16tof32(packed.x), f16tof32(packed.x >> 16), f16tof32(packed.y), f16tof32(packed.y >> 16));
+}
 #include "include/probe_field.slang"
 
 // Mirrors `frame_set.Instance`. The padding is declared rather than left to the
@@ -60,29 +67,38 @@ struct Instance
     float4x4 previous_model;
 };
 
-// Mirrors `uniforms.SunShadow`, and shadow.slang reads the same block for the
-// matrix alone.
+// Mirrors `uniforms.SunShadow`: the sun's cascades, nearest first, one array
+// per quantity. A scalar per cascade sits in one lane of a vector; the fourth
+// lane is unused.
 struct SunShadowUbo
 {
-    float4x4 view_projection;
+    float4x4 view_projections[3];
+    // Each cascade's map before its last bake, faded from after it.
+    float4x4 previous_view_projections[3];
+    // Each cascade's lookup shift per unit of depth to the caster, the newer
+    // map's in xy and the older's in zw.
+    float4 parallax[3];
+    // The newer map's share of each cascade's lookup.
+    float4 shares;
+    uint4 layers;
+    uint4 previous_layers;
+    // 0 for the fine image, 1 for the coarse one.
+    uint4 images;
+    // One texel of each map in its own coordinates.
+    float4 texels;
+    // World units, each through its own cascade's texel.
+    float4 normal_offsets;
+    // Each cascade's depth span over its width.
+    float4 depth_ratios;
     float strength;
-    float normal_offset;
-    // Which entry of `lights` this map was baked for. A fit is built from one
-    // direction, so one light and no other is shadowed through it.
+    // Which entry of `lights` the maps were baked for. A fit is built from
+    // one direction, so one light and no other is shadowed through them.
     uint light;
     // Mirrors `SunShadow.source_tangent`: the tangent of the sun's angular
     // radius, zero for the filter's edge alone.
     float source_tangent;
-    // The map baked before the last, faded from after a bake:
-    // `current_share` of the result is `layer`'s, the rest `previous_layer`'s.
-    float4x4 previous_view_projection;
-    float current_share;
-    uint layer;
-    uint previous_layer;
-    uint padding;
-    // Mirrors `SunShadow.parallax`: each layer's lookup shift per unit of
-    // depth to the caster, `layer`'s in xy and `previous_layer`'s in zw.
-    float4 parallax;
+    // How many cascades may be read. Past them a point is lit.
+    uint count;
 };
 
 // Mirrors `material_storage.TexTransform`. One slot's KHR_texture_transform:
@@ -147,6 +163,14 @@ struct MaterialData
 // takes the darkness meant for what is behind it.
 [[vk::binding(6, 1)]] Sampler2D ambient_occlusion;
 [[vk::binding(9, 1)]] Sampler2D motion_vectors;
+// The probe field's light at half resolution, from probe_light.slang: the
+// irradiance over pi and the environment's share in one, what arrives along
+// the reflection over pi and the distance from the eye in the other. Read
+// texel by texel through `probeLightAt`.
+[[vk::binding(10, 1)]] Sampler2D probe_light;
+[[vk::binding(11, 1)]] Sampler2D probe_light_along;
+// The low cloud layer, for the shadow it casts.
+#include "include/clouds.slang"
 
 static const uint debug_view_motion = 4;
 
@@ -169,6 +193,13 @@ static const uint debug_view_motion = 4;
 [[vk::binding(2, 3)]] Sampler2DArray local_depths;
 // The sun's map through the same nearest sampler, for the same search.
 [[vk::binding(3, 3)]] Sampler2DArray sun_depths;
+// The middle and far cascades' maps, both ways, two layers each.
+[[vk::binding(4, 3)]] Sampler2DArrayShadow sun_coarse_map;
+[[vk::binding(5, 3)]] Sampler2DArray sun_coarse_depths;
+// Each sun layer's least (x) and greatest (y) depth over blocks of
+// `sun_bound_block` texels, from shadow_bounds.slang; one per image.
+[[vk::binding(6, 3)]] Sampler2DArray sun_bounds;
+[[vk::binding(7, 3)]] Sampler2DArray sun_coarse_bounds;
 
 struct Vertex
 {
@@ -592,6 +623,39 @@ float3 sunMapPoint(float3 lookup, float4x4 view_projection)
     return float3(ndc.xy * 0.5 + 0.5, ndc.z);
 }
 
+// Mirrors `shadow.bound_block` in lenore-gpu.
+static const float sun_bound_block = 64.0;
+
+// The least and greatest depth stored anywhere a search of `reach` around `at`
+// can read, from the bounds of the blocks under it: two along each axis at
+// most, because the widest search spans fewer texels than a block. The margin
+// is the gather's 2 x 2 footprint around a tap.
+float2 sunBounds(float2 at, float reach, float texel, uint layer, bool coarse)
+{
+    const float size = 1.0 / texel;
+    const float2 centre = at * size;
+    const float spread = reach * size + 2.0;
+    const int last = int(size / sun_bound_block) - 1;
+    const int2 low = clamp(int2(floor((centre - spread) / sun_bound_block)), 0, last);
+    const int2 high = clamp(int2(floor((centre + spread) / sun_bound_block)), 0, last);
+    float4 a, b, c, d;
+    if (coarse)
+    {
+        a = sun_coarse_bounds.Load(int4(low.x, low.y, layer, 0));
+        b = sun_coarse_bounds.Load(int4(high.x, low.y, layer, 0));
+        c = sun_coarse_bounds.Load(int4(low.x, high.y, layer, 0));
+        d = sun_coarse_bounds.Load(int4(high.x, high.y, layer, 0));
+    }
+    else
+    {
+        a = sun_bounds.Load(int4(low.x, low.y, layer, 0));
+        b = sun_bounds.Load(int4(high.x, low.y, layer, 0));
+        c = sun_bounds.Load(int4(low.x, high.y, layer, 0));
+        d = sun_bounds.Load(int4(high.x, high.y, layer, 0));
+    }
+    return float2(min(min(a.x, b.x), min(c.x, d.x)), max(max(a.y, b.y), max(c.y, d.y)));
+}
+
 // What the search around a point of the sun's map found: how many texels it
 // read, how many stood in front of the point, and their mean depth.
 struct SunBlockers
@@ -603,7 +667,7 @@ struct SunBlockers
 
 // The casters in front of a point of one layer, within `reach` of it in the
 // map's coordinates.
-SunBlockers sunBlockers(float3 point, float2 gradient, uint layer, float reach, float spin)
+SunBlockers sunBlockers(float3 point, float2 gradient, uint layer, bool coarse, float reach, float spin)
 {
     SunBlockers blockers = { 0, 0, 0.0 };
     float sum = 0.0;
@@ -613,7 +677,11 @@ SunBlockers sunBlockers(float3 point, float2 gradient, uint layer, float reach, 
         // A tap past the edge reads nothing: the map holds no caster there.
         if (any(tap < 0.0) || any(tap > 1.0)) continue;
         blockers.searched += 4;
-        const float4 stored = sun_depths.Gather(float3(tap, float(layer)));
+        float4 stored;
+        if (coarse)
+            stored = sun_coarse_depths.Gather(float3(tap, float(layer)));
+        else
+            stored = sun_depths.Gather(float3(tap, float(layer)));
         // All four gathered texels use the tap centre's plane depth. The
         // residual within this 2x2 footprint is left to the raster bias.
         const float reference = min(point.z + dot(gradient, tap - point.xy), 1.0);
@@ -639,7 +707,7 @@ SunBlockers sunBlockers(float3 point, float2 gradient, uint layer, float reach, 
 // one level in any case, so naming it costs nothing; it lowers to
 // `OpImageSampleDrefExplicitLod` with a level of zero, which the
 // disassembly shows.
-float sunFiltered(float3 point, float2 gradient, float2 at, uint layer, float radius, uint taps, float spin)
+float sunFiltered(float3 point, float2 gradient, float2 at, uint layer, bool coarse, float radius, uint taps, float spin)
 {
     float visible = 0.0;
     for (uint i = 0; i < taps; ++i)
@@ -648,7 +716,10 @@ float sunFiltered(float3 point, float2 gradient, float2 at, uint layer, float ra
         // Parallax moves the disk, but the receiver plane stays anchored at
         // point.xy: its depth change includes the shift from point.xy to at.
         const float reference = min(point.z + dot(gradient, tap - point.xy), 1.0);
-        visible += sun_shadow_map.SampleCmpLevelZero(float3(tap, float(layer)), reference);
+        if (coarse)
+            visible += sun_coarse_map.SampleCmpLevelZero(float3(tap, float(layer)), reference);
+        else
+            visible += sun_shadow_map.SampleCmpLevelZero(float3(tap, float(layer)), reference);
     }
     return visible / float(taps);
 }
@@ -665,11 +736,12 @@ float sunFiltered(float3 point, float2 gradient, float2 at, uint layer, float ra
 // plane could have moved, so whatever shades the point now is among what it finds.
 //
 // Percentage-closer soft shadows with the sun's angular radius as the source.
-// The map is orthographic and one scale serves its width and its depth, so a
-// caster at depth b in front of a point at depth z spreads the edge over a
-// radius of tangent * (z - b) in the map's coordinates. Never narrower than
-// `least_sun_filter_texels`: a single texel's edge is a staircase.
-float sunLayerVisibility(float3 lookup, float3 geometric_normal, float4x4 view_projection, uint layer, float2 parallax, float texel, uint taps, float spin)
+// The map is orthographic, so a caster at depth b in front of a point at depth
+// z spreads the edge over tangent * (z - b) in depth units, which
+// `depth_ratio`, the map's depth span over its width, turns into the map's
+// lateral coordinates. Never narrower than `least_sun_filter_texels`: a single
+// texel's edge is a staircase.
+float sunLayerVisibility(float3 lookup, float3 geometric_normal, float4x4 view_projection, uint layer, bool coarse, float2 parallax, float texel, float depth_ratio, uint taps, float spin)
 {
     const float3 point = sunMapPoint(lookup, view_projection);
     // Outside the fit laterally is lit: every caster is inside it, and a ray
@@ -700,12 +772,21 @@ float sunLayerVisibility(float3 lookup, float3 geometric_normal, float4x4 view_p
     // Keep the real depth for the plane and parallax. Each tap clamps its
     // reference only after the plane correction, so cleared depth 1 stays lit
     // beyond the far plane while baked casters can still cast long shadows.
-    const float tangent = sun_shadow.source_tangent;
+    const float tangent = sun_shadow.source_tangent * depth_ratio;
     // A caster anywhere in front can shade the point, so the search reaches
     // as far as one at the map's near plane, depth zero, would spread the edge
     // or have moved.
     const float reach = clamp(max(tangent, length(parallax)) * point.z, least, widest);
-    const SunBlockers blockers = sunBlockers(point, gradient, layer, reach, spin);
+    // Every tap compares against the receiver's plane within `slack` of the
+    // point's own depth. Where all that the search can read stands in front
+    // of the plane's nearest, it would find casters only; where none stands
+    // in front of its farthest, none: the answers below, without the search.
+    // Indoors under a roof, and on open ground, that is most points.
+    const float2 bounds = sunBounds(point.xy, reach, texel, layer, coarse);
+    const float slack = length(gradient) * reach;
+    if (bounds.y < min(point.z - slack, 1.0)) return 0.0;
+    if (bounds.x >= min(point.z + slack, 1.0)) return 1.0;
+    const SunBlockers blockers = sunBlockers(point, gradient, layer, coarse, reach, spin);
     if (blockers.found == 0) return 1.0;
     // Every texel searched is in front, so the filter would find nothing lit
     // either.
@@ -713,21 +794,23 @@ float sunLayerVisibility(float3 lookup, float3 geometric_normal, float4x4 view_p
     const float depth = point.z - blockers.depth;
     const float2 at = point.xy + parallax * depth;
     const float radius = clamp(tangent * depth, least, widest);
-    return sunFiltered(point, gradient, at, layer, radius, taps, spin);
+    return sunFiltered(point, gradient, at, layer, coarse, radius, taps, spin);
 }
 
-// How much of the sun reaches a point: 1 is lit, 0 is fully shadowed, and the
-// runtime strength interpolates between the two.
+// One cascade's newer map alone, for a fade that starts from it.
+float sunNewerVisibility(float3 world_position, float3 geometric_normal, uint cascade, uint taps, float spin)
+{
+    const float3 lookup = world_position + geometric_normal * sun_shadow.normal_offsets[cascade];
+    return sunLayerVisibility(lookup, geometric_normal, sun_shadow.view_projections[cascade], sun_shadow.layers[cascade], sun_shadow.images[cascade] != 0, sun_shadow.parallax[cascade].xy, sun_shadow.texels[cascade], sun_shadow.depth_ratios[cascade], taps, spin);
+}
+
+// How much of the sun one cascade lets through to a point, 1 lit and 0
+// shadowed.
 //
 // The geometric normal and not the shaded one. The offset exists to move the
 // lookup off the surface the depth was recorded from, and a normal map perturbs
 // how a surface faces without moving where it is, so offsetting along it would
 // make the shadow follow texture detail that has no depth behind it.
-//
-// Outside the fit laterally reads as lit, and past its far plane as whatever
-// the casters above it make it (`sunLayerVisibility`): a long shadow runs on
-// past the fitted bounds, and geometry that has animated out of them is not
-// darkened by the cleared texels around it.
 //
 // For a moment after each bake two layers are read, the map before it faded
 // into the new one. Both follow the current sun, so they place every edge
@@ -736,27 +819,73 @@ float sunLayerVisibility(float3 lookup, float3 geometric_normal, float4x4 view_p
 // answer one layer settles alone is not the other's. Each takes half the taps,
 // so a fade costs the comparisons one map does; the per-pixel turn and the
 // temporal resolve average the sparser disks.
+float sunCascadeVisibility(float3 world_position, float3 geometric_normal, uint cascade, uint taps, float spin)
+{
+    const float3 lookup = world_position + geometric_normal * sun_shadow.normal_offsets[cascade];
+    const bool coarse = sun_shadow.images[cascade] != 0;
+    const float texel = sun_shadow.texels[cascade];
+    const float ratio = sun_shadow.depth_ratios[cascade];
+    const float share = sun_shadow.shares[cascade];
+    if (share >= 1.0)
+        return sunLayerVisibility(lookup, geometric_normal, sun_shadow.view_projections[cascade], sun_shadow.layers[cascade], coarse, sun_shadow.parallax[cascade].xy, texel, ratio, taps, spin);
+
+    const uint each = max(taps / 2, 4u);
+    const float visible = sunLayerVisibility(lookup, geometric_normal, sun_shadow.view_projections[cascade], sun_shadow.layers[cascade], coarse, sun_shadow.parallax[cascade].xy, texel, ratio, each, spin);
+    // A cascade that moved its square holds points its older map never did.
+    // Read there, the older map would answer lit and the shadow would fade in
+    // from nothing, so the fade starts from what was shown before the bake:
+    // the next coarser cascade, or the newer map alone past the last.
+    const float3 before_point = sunMapPoint(world_position, sun_shadow.previous_view_projections[cascade]);
+    const float2 before_inside = min(before_point.xy, 1.0 - before_point.xy);
+    const float margin = (max_soft_texels + 2.0) * texel;
+    float before;
+    if (min(before_inside.x, before_inside.y) > margin)
+        before = sunLayerVisibility(lookup, geometric_normal, sun_shadow.previous_view_projections[cascade], sun_shadow.previous_layers[cascade], coarse, sun_shadow.parallax[cascade].zw, texel, ratio, each, spin);
+    else if (cascade + 1 < sun_shadow.count)
+        before = sunNewerVisibility(world_position, geometric_normal, cascade + 1, each, spin);
+    else
+        before = visible;
+    return lerp(before, visible, share);
+}
+
+// The share of a cascade's width over which a point blends into the next
+// coarser cascade, measured in from the edge the lookup may still read.
+static const float sun_cascade_blend = 0.1;
+
+// How much of the sun reaches a point: 1 is lit, 0 is fully shadowed, and the
+// runtime strength interpolates between the two.
+//
+// The finest cascade whose map holds the point with its whole search around
+// it answers, and over the last tenth of its width it is mixed with the next
+// one, so the texel grows across a band rather than at a line. Past the last
+// cascade read the point is lit: the last one covers the scene, and a long
+// shadow past its far plane is still whatever the casters above make it
+// (`sunLayerVisibility`). A blend reads two cascades, each with half the taps.
 float sunVisibility(float3 world_position, float3 geometric_normal, float2 pixel)
 {
     if (sun_shadow.strength <= 0.0) return 1.0;
-
-    const float3 lookup = world_position + geometric_normal * sun_shadow.normal_offset;
     const float spin = shadowNoise(pixel) * 6.28318530718;
-    float width;
-    float height;
-    float layers;
-    sun_depths.GetDimensions(width, height, layers);
-    const float texel = 1.0 / width;
 
-    const float share = sun_shadow.current_share;
-    const uint taps = share >= 1.0 ? soft_taps : soft_taps / 2;
-    float visible = sunLayerVisibility(lookup, geometric_normal, sun_shadow.view_projection, sun_shadow.layer, sun_shadow.parallax.xy, texel, taps, spin);
-    if (share < 1.0)
+    for (uint cascade = 0; cascade < sun_shadow.count; ++cascade)
     {
-        const float before = sunLayerVisibility(lookup, geometric_normal, sun_shadow.previous_view_projection, sun_shadow.previous_layer, sun_shadow.parallax.zw, texel, taps, spin);
-        visible = lerp(before, visible, share);
+        const float3 point = sunMapPoint(world_position, sun_shadow.view_projections[cascade]);
+        const float2 inside = min(point.xy, 1.0 - point.xy);
+        const float edge = min(inside.x, inside.y);
+        // The search reaches `max_soft_texels` and the normal offset one more.
+        const float margin = (max_soft_texels + 2.0) * sun_shadow.texels[cascade];
+        if (edge <= margin) continue;
+        const bool last = cascade + 1 >= sun_shadow.count;
+        const float weight = last ? 1.0 : saturate((edge - margin) / sun_cascade_blend);
+        const uint taps = weight >= 1.0 ? soft_taps : soft_taps / 2;
+        float visible = sunCascadeVisibility(world_position, geometric_normal, cascade, taps, spin);
+        if (weight < 1.0)
+        {
+            const float coarser = sunCascadeVisibility(world_position, geometric_normal, cascade + 1, taps, spin);
+            visible = lerp(coarser, visible, weight);
+        }
+        return 1.0 - (1.0 - visible) * sun_shadow.strength;
     }
-    return 1.0 - (1.0 - visible) * sun_shadow.strength;
+    return 1.0;
 }
 
 // How much of a local light reaches a point, as `sunVisibility` for the sun.
@@ -1083,6 +1212,65 @@ float3 surroundingIrradiance(float3 position, float3 normal, float3 to_eye)
 // visibly at intermediate metalness, not marginally. The two paths therefore
 // attenuate diffuse differently there, and each follows the construction its
 // Fresnel term was written for.
+// The probe field's lookup at a pixel, from the half-resolution pass rather
+// than from the probes: the four texels around the pixel, each weighted
+// bilinearly and by how near its stored distance from the eye is to this
+// surface's, so light does not cross from a wall onto what stands before it.
+// Where none of the four is on this surface, the nearest in distance answers.
+ProbeLookup probeLightAt(float2 pixel, float3 position)
+{
+    uint width, height;
+    probe_light.GetDimensions(width, height);
+    const int2 last = int2(width, height) - 1;
+    const float distance = length(position - camera.position.xyz);
+    // A half-resolution texel's centre lies on the full-resolution pixel
+    // corner between its four pixels.
+    const float2 at = pixel * 0.5 - 0.5;
+    const int2 corner = int2(floor(at));
+    const float2 fraction = at - floor(at);
+
+    float4 irradiance = float4(0.0, 0.0, 0.0, 0.0);
+    float4 along = float4(0.0, 0.0, 0.0, 0.0);
+    float weight_sum = 0.0;
+    float nearest = 1.0e30;
+    int2 nearest_texel = clamp(corner, int2(0, 0), last);
+    for (uint k = 0; k < 4; ++k)
+    {
+        const int2 offset = int2(k & 1, k >> 1);
+        const int2 texel = clamp(corner + offset, int2(0, 0), last);
+        const float4 stored_along = probe_light_along.Load(int3(texel, 0));
+        const float gap = abs(stored_along.w - distance);
+        if (gap < nearest)
+        {
+            nearest = gap;
+            nearest_texel = texel;
+        }
+        const float2 bilinear = lerp(1.0 - fraction, fraction, float2(offset));
+        // Within a twentieth of the distance counts as the same surface,
+        // fading out to a tenth.
+        const float same = saturate(2.0 - gap / (0.05 * distance));
+        const float weight = bilinear.x * bilinear.y * same;
+        irradiance += probe_light.Load(int3(texel, 0)) * weight;
+        along += stored_along * weight;
+        weight_sum += weight;
+    }
+    if (weight_sum < 1.0e-3)
+    {
+        irradiance = probe_light.Load(int3(nearest_texel, 0));
+        along = probe_light_along.Load(int3(nearest_texel, 0));
+        weight_sum = 1.0;
+    }
+    const float pi = 3.14159265358979;
+    ProbeLookup lookup;
+    lookup.irradiance = irradiance.rgb * (pi / weight_sum);
+    lookup.visible = irradiance.a / weight_sum;
+    lookup.along = along.rgb * (pi / weight_sum);
+    return lookup;
+}
+
+// `screen` takes the field's light from the half-resolution pass at `pixel`,
+// for a surface the prepass stored; a blended one is not in the depth that
+// pass read, and looks the probes up itself.
 float3 imageBasedLight(
     float3 position,
     float3 base,
@@ -1090,7 +1278,9 @@ float3 imageBasedLight(
     float roughness,
     float3 normal,
     float3 to_eye,
-    float2 uv1)
+    float2 uv1,
+    float2 pixel,
+    bool screen)
 {
     const float n_dot_v = max(dot(normal, to_eye), 0.0);
 
@@ -1138,10 +1328,13 @@ float3 imageBasedLight(
         const float pi = 3.14159265358979;
         const float3 open = ambientIrradiance(normal);
         const float3 open_along = ambientIrradiance(reflection);
-        const ProbeLookup lookup = sampleProbeReflection(lights.probe_grid, position, normal, to_eye, reflection, open * pi, open_along * pi);
+        const ProbeLookup lookup = screen
+            ? probeLightAt(pixel, position)
+            : sampleProbeReflection(lights.probe_grid, position, normal, to_eye, reflection, open * pi, open_along * pi);
         surroundings = lookup.irradiance * (1.0 / pi);
         const float3 room = max(lookup.along * (1.0 / pi) - lookup.visible * open_along, float3(0.0, 0.0, 0.0));
-        specular = specular * lookup.visible + room;
+        if ((probe_test & probe_test_reflection) == 0)
+            specular = specular * lookup.visible + room;
     }
     const float3 irradiance = lambertian_environment.Sample(normal).rgb + surroundings;
     const float2 f_ab = ggx_lut.Sample(float2(n_dot_v, roughness)).rg;
@@ -1360,8 +1553,18 @@ float4 shade(Varying varying, float4 vertex_colour, bool front_facing)
         // After the facing test, so a surface turned away from the sun does not
         // pay for a lookup whose answer it discards. One light and no other:
         // the map was fitted to a single direction, and the block says which.
+        // A point the map shades whole (indoors, all of them) skips the cloud
+        // shadow and the BRDF, whose product with zero is zero.
         if (index == sun_shadow.light)
-            attenuation *= sunVisibility(varying.world_position, geometric_normal, varying.position.xy);
+        {
+            const float visible = sunVisibility(varying.world_position, geometric_normal, varying.position.xy);
+            if (visible <= 0.0) continue;
+            attenuation *= visible;
+        }
+        // Every directional light stands above the clouds: how much of the
+        // light gets here at all, after the cheaper tests that can refuse it.
+        if (light.kind == 0)
+            attenuation *= cloudShadow(lights.clouds, varying.world_position, to_light);
         // Only a point or a spot is ever given a layer; the frame refuses
         // anything else.
         if (light.shadow_layer != no_shadow_layer)
@@ -1423,7 +1626,9 @@ float4 shade(Varying varying, float4 vertex_colour, bool front_facing)
         roughness,
         normal,
         to_eye,
-        varying.uv1);
+        varying.uv1,
+        varying.position.xy,
+        alpha_mode != alpha_mode_blend);
 
     // Radiance the surface adds on its own, so it is outside the light loop and
     // unlit by construction. Section 3.9.3 makes the decoded linear sample a
@@ -1483,6 +1688,7 @@ float4 colourMaskFragmentMain(VaryingColourMotion varying) : SV_Target
 [shader("fragment")]
 float4 fragmentMain(Varying varying, bool front_facing : SV_IsFrontFace) : SV_Target
 {
+    probe_test = lights.debug.y;
     return shade(varying, float4(1.0), front_facing);
 }
 
@@ -1490,5 +1696,6 @@ float4 fragmentMain(Varying varying, bool front_facing : SV_IsFrontFace) : SV_Ta
 [shader("fragment")]
 float4 colourFragmentMain(VaryingColour varying, bool front_facing : SV_IsFrontFace) : SV_Target
 {
+    probe_test = lights.debug.y;
     return shade(varying.base, varying.colour, front_facing);
 }

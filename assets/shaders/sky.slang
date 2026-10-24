@@ -46,6 +46,15 @@ struct CameraUbo
 [[vk::binding(2, 1)]] SamplerCube ggx_environment;
 
 #include "include/lights_block.slang"
+#include "include/cloud_fog.slang"
+#include "include/high_clouds.slang"
+
+// The low cloud layer as the cloud pass left it for this pixel, already seen
+// through the air in front of it: what it adds in rgb, the share of the sky
+// behind it that comes through in a. With the layer off it is cleared to
+// (0, 0, 0, 1), and with no pass it is a texture of that value, one texel
+// where the pass's is the target's size; either way the sky passes whole.
+[[vk::binding(16, 1)]] Sampler2D cloud_layer;
 
 static const float pi = 3.14159265358979;
 
@@ -110,6 +119,8 @@ float4 fragmentMain(Varying varying) : SV_Target
     const float3 direction = normalize(varying.ray);
     float3 sky = ggx_environment.SampleLevel(direction, 0.0).rgb + lights.ambient.reflected * ambientRadiance(direction);
 
+    const float3 air = sky;
+
     // A disc of uniform radiance L and angular radius r gives a surface facing
     // it L pi sin^2 r, so the light's irradiance E over that is the radiance
     // that makes the drawn disc and the light the same light: about 4.6e4 for
@@ -144,6 +155,49 @@ float4 fragmentMain(Varying varying) : SV_Target
             lights.halo.wide * exp(-degrees / lights.halo.wide_degrees);
         sky += min(light.colour * (light.intensity * glow / pi), hdr_largest);
     }
+
+    const HighClouds layer = lights.high_clouds;
+    const float3 eye = camera.position.xyz;
+    if (layer.period > 0.0 && eye.y < layer.altitude)
+    {
+        const float radius = layer.planet_radius;
+        // Below the sheet the ray always leaves through it, so the point and
+        // its depth are taken for every pixel and only the composite is
+        // skipped where the ground comes first: the depth's lookups choose
+        // their mip level from neighbouring pixels, which a branch on the
+        // ray would leave undefined along the horizon.
+        const float t = max(shellRoots(radius, eye.y, direction.y, layer.altitude).y, 0.0);
+        const float2 ground = shellRoots(radius, eye.y, direction.y, 0.0);
+        const float3 q = float3(0.0, eye.y, 0.0) + direction * t;
+        const float tau_v = highCloudDepth(layer, eye.xz + q.xz);
+        if (t > 0.0 && !(ground.x > 0.0 && ground.x < t))
+        {
+            const float3 up = normalize(q + float3(0.0, radius, 0.0));
+            const float mu = max(dot(direction, up), 0.02);
+            const float T = exp(-tau_v / mu);
+            const float3 toward_sun = normalize(lights.clouds.toward_sun);
+            const float mu_s = dot(toward_sun, up);
+            const float cosine = dot(direction, toward_sun);
+            const float denominator = 1.0 + 0.8 * 0.8 - 2.0 * 0.8 * cosine;
+            // A chosen strong forward lobe for ice and an isotropic share,
+            // so strands at right angles to the sun stay lit. This is not a
+            // measured ice phase function.
+            const float phase = 0.7 * (1.0 - 0.8 * 0.8) / (4.0 * pi * denominator * sqrt(denominator)) + 0.3 / (4.0 * pi);
+            const float3 sunlit = layer.sun * phase * exp(-0.5 * tau_v / max(mu_s, 0.05));
+            // The sky above, scattered once with albedo one.
+            const float3 sky_above = ggx_environment.SampleLevel(float3(0.0, 1.0, 0.0), 16.0).rgb;
+            const float3 L = (sunlit + sky_above) * (1.0 - T);
+            const float3 haze = exp(-(layer.haze * t + fogDepth(lights.clouds, eye.y, layer.altitude, t)));
+            sky = sky * T + L * haze + air * (1.0 - haze) * (1.0 - T);
+        }
+    }
+
+    // The cloud over all of it. The discs and halos are behind it, so it
+    // hides them rather than scattering them.
+    uint2 size;
+    cloud_layer.GetDimensions(size.x, size.y);
+    const float4 cloud = cloud_layer.Load(int3(min(uint2(varying.position.xy), size - 1u), 0));
+    sky = sky * cloud.a + cloud.rgb;
 
     // Opaque. The target's alpha is composited against nothing and the post
     // pass reads the colour alone.

@@ -36,6 +36,7 @@ const RendererOptions = struct {
     frame_capacity: gpu.FrameCapacity,
     material_capacity: u32,
     shadow_map_size: u32,
+    sun_coarse_map_size: u32,
     local_shadow_maps: gpu.Shadow.LocalMaps,
     ui_capacity: gpu.UiCapacity,
     ui_widgets: ui_module.Capacity,
@@ -45,6 +46,7 @@ const RendererOptions = struct {
     gpu_timing: bool,
     metering: bool,
     atmosphere: bool,
+    clouds: bool,
     temporal: bool,
     upscaler: Upscaler,
     fsr_fp16: bool,
@@ -188,6 +190,27 @@ inline fn callHooks(components: anytype, comptime hook_name: []const u8, args: a
 // of one per field: the lights and the shadow settings are wanted where the
 // rings are filled, the background, the bloom and the post operator where the
 // frame is planned, and the shadow decision later still.
+// What `Engine.setClouds` takes: the three textures' bytes and their sides.
+pub const CloudTextures = struct {
+    map: []const [4]u8,
+    map_side: u32,
+    shape: []const [4]u8,
+    shape_side: u32,
+    detail: []const [4]u8,
+    detail_side: u32,
+    flow: []const [4]u8,
+    flow_side: u32,
+};
+
+pub const HighCloudTexture = struct {
+    fibres: []const [4]u8,
+    fibre_side: u32,
+    fibre_levels: u32,
+    texels: []const [4]u8,
+    side: u32,
+    levels: u32,
+};
+
 pub const Look = struct {
     // The block the shader reads. Whose lights these are is the application's
     // decision: an asset's own, or one diagnostic sun over every model.
@@ -207,9 +230,16 @@ pub const Look = struct {
     // The glow the background draws around each directional light; none by
     // default.
     halo: gpu.Halo = .{},
+    // The low cloud layer the background draws over the sky and the surfaces
+    // take shadow from, in the textures `setClouds` installed; none by
+    // default (a zero period). The engine writes its `frame`.
+    clouds: gpu.Clouds = .{},
+    high_clouds: gpu.HighClouds = .{},
     // One term of the main pass alone, for looking at it; the shaded frame
     // by default.
     debug_view: gpu.DebugView = .shaded,
+    // Temporary: `gpu.Debug.probe_test`.
+    probe_test: u32 = 0,
     // How much of that ambient reaches each pixel, estimated from the depth.
     // Off by default.
     ambient_occlusion: scene.AmbientOcclusionSettings = .{},
@@ -291,41 +321,15 @@ pub const IndirectSettings = struct {
     max_distance: f32 = 60,
 };
 
-// The directional light the shadow map is fitted to, and the fit.
+// The directional light the sun's shadow cascades are fitted to, and the
+// cascades.
 //
 // One value rather than two, because the index carried to the device and the
-// direction the fit was built from have to name the same entry. Two fields set
-// separately agree by order, which is a thing that stops being true.
-//
-// The fit before it rides along with the layer of the map each was baked
-// into, because for `scene.sun_fade_seconds` after a bake the lookup fades
-// from the older map to the newer, and a fade between two maps of two
-// different lights is meaningless. Both are corrected to the current sun, so
-// the fade hides only the newer map's rasterization, not a move of the edge.
-// Null when there is no older map to fade from: the first bake, a fade that
-// has run its course, or a bake that was not the sun's move (casters that
-// move, shadows switched back on), after which the older layer no longer
-// matches the scene.
+// direction the fits were built from have to name the same entry. Two fields
+// set separately agree by order, which is a thing that stops being true.
 pub const Sun = struct {
     index: u32,
-    fit: scene.SunShadowFit,
-    layer: u32 = 0,
-    previous: ?scene.SunShadowFit = null,
-    // Seconds since the bake of `fit`, while `previous` is faded from.
-    fading: f32 = 0,
-
-    // The newer map's share of the lookup.
-    fn share(self: Sun) f32 {
-        if (self.previous == null) return 1;
-        return @min(1, self.fading / scene.sun_fade_seconds);
-    }
-
-    // Moves the fade on by a frame and lets the older map go once it is done.
-    fn advance(self: *Sun, delta: f32) void {
-        if (self.previous == null) return;
-        self.fading += delta;
-        if (self.fading >= scene.sun_fade_seconds) self.previous = null;
-    }
+    cascades: scene.SunCascades,
 };
 
 // What the frame knows when it decides whether to re-record the shadow map.
@@ -419,6 +423,13 @@ pub const Options = struct {
     // recorded.
     shadow_map_size: u32 = 2048,
 
+    // The sun's middle and far cascades share one map of this size, two layers
+    // each. A scene smaller than the near cascade uses only the map above.
+    sun_coarse_map_size: u32 = 2048,
+    // The world widths of the near and middle cascades' squares; see
+    // `SunCascadeSettings` in lenore-scene.
+    sun_cascade_widths: [2]f32 = .{ 24, 128 },
+
     // The local lights' shadow layers: their extent, square, and how many. A
     // spot takes one layer and a point light six. Zero layers is no local
     // shadows and the default, since every layer is memory whether or not a
@@ -465,6 +476,11 @@ pub const Options = struct {
     metering: bool = false,
     // Upload CPU transport tables and render a physical environment cube.
     atmosphere: bool = false,
+    // The low cloud layer's pass: a march and a resolve before the main
+    // pass, two images at a sixteenth of the render target's pixels and three
+    // at its size. Off, `Look.clouds` still shades the surfaces with the
+    // layer's shadow but the background draws no cloud.
+    clouds: bool = false,
 
     // The temporal resolve: the main pass at `render_scale` gathered over frames
     // into a picture at the window's resolution. Off by default; it is a pass,
@@ -596,19 +612,23 @@ pub const Engine = struct {
 
     camera: scene.Camera,
     previous_view_projection: ?zm.Mat,
+    // Where the cloud layer stood over the ground on the last frame drawn
+    // (`gpu.Clouds.offset`), for how far the cloud pass moves its history.
+    previous_cloud_offset: [2]f32,
     // This frame's sub-pixel offset in the framebuffer's device coordinates,
     // which the camera block and the occlusion pass both carry.
     frame_jitter: [2]f32,
     look: Look,
     sun: ?Sun,
 
-    // Set when the map no longer describes what a lookup would read: the sun was
-    // refitted, or shadows were switched back on after a spell where nothing
-    // kept the map current. Cleared by the bake that answers it.
+    // Set when the maps no longer describe what the scene casts: a level was
+    // installed, or a setting the bake reads changed. Every cascade is baked
+    // again, one per frame, and nothing is faded across it.
     shadow_dirty: bool,
-    // Set by `refitSun` when it made a new fit, cleared by the next frame's bake
-    // decision: whether that bake is the sun's move, which keeps the older map.
-    sun_moved: bool,
+    sun_cascade_widths: [2]f32,
+    // Bakes of each sun cascade since init, nearest first. Diagnostic: a
+    // window's difference says which cascade cost its bakes.
+    sun_cascade_bakes: [gpu.max_sun_cascades]u64,
     // What the previous frame decided, so the off-to-on edge is detectable. A
     // level or a look can change between any two frames.
     shadows_were_on: bool,
@@ -661,6 +681,10 @@ pub const Engine = struct {
     // under, and the split-sum table, built once; null until `setAtmosphere`.
     sky_keys: ?u1,
     sky_brdf: ?gpu.BoundTexture,
+    // Which of `cloud_keys` holds the installed cloud textures; null while
+    // the scene set holds the black fallbacks.
+    cloud_bank: ?u1,
+    high_cloud_bank: ?u1,
     // Frames that reached `record`. Not the presented count: a present that
     // fails leaves the frame recorded, and everything the recording counted
     // happened either way.
@@ -802,6 +826,8 @@ pub const Engine = struct {
         if (!(options.render_scale > 0) or options.render_scale > 1)
             return error.InvalidRenderScale;
 
+        self.sun_cascade_widths = options.sun_cascade_widths;
+        self.sun_cascade_bakes = @splat(0);
         self.renderer_options = .{
             .render_scale = options.render_scale,
             .frame_capacity = .{
@@ -810,6 +836,7 @@ pub const Engine = struct {
             },
             .material_capacity = @max(options.material_capacity, 1),
             .shadow_map_size = options.shadow_map_size,
+            .sun_coarse_map_size = options.sun_coarse_map_size,
             .local_shadow_maps = .{
                 .map_size = options.local_shadow_map_size,
                 .layers = options.local_shadow_layers,
@@ -822,6 +849,7 @@ pub const Engine = struct {
             .gpu_timing = options.gpu_timing,
             .metering = options.metering,
             .atmosphere = options.atmosphere,
+            .clouds = options.clouds,
             .temporal = options.temporal,
             .upscaler = options.upscaler,
             .fsr_fp16 = options.fsr_fp16,
@@ -848,6 +876,7 @@ pub const Engine = struct {
         renderer_shaders.scene_shading = options.scene_shading;
         if (options.metering) renderer_shaders.meter = shaders.meter;
         if (options.atmosphere) renderer_shaders.atmosphere = shaders.atmosphere;
+        if (options.clouds) renderer_shaders.clouds = shaders.clouds;
         if (options.temporal) renderer_shaders.temporal = shaders.temporal;
         if (options.upscaler == .fsr) renderer_shaders.temporal_writer = .external;
         if (options.background_shader) |background| renderer_shaders.sky = background;
@@ -866,6 +895,7 @@ pub const Engine = struct {
             self.swapchain.surface_format.format,
             self.renderer_post_sampler,
             options.shadow_map_size,
+            options.sun_coarse_map_size,
             options.local_shadow_maps,
             renderer_shaders,
         );
@@ -905,6 +935,21 @@ pub const Engine = struct {
         // already uploaded, already pinned and never released, and a solid fill
         // is a draw that samples it.
         const white = try self.textures.fallback(.white, .{});
+        // The cloud slots are written before any frame can record; with no
+        // textures the layer's period is zero and no shader reads them.
+        self.renderer.setClouds(.{
+            .map = try self.textures.fallback(.black, gpu.cloudMapSampler),
+            .shape = try self.textures.fallback(.black_volume, gpu.cloudMapSampler),
+            .detail = try self.textures.fallback(.black_volume, gpu.cloudMapSampler),
+            .flow = try self.textures.fallback(.black_volume, gpu.cloudMapSampler),
+        });
+        // Black fibres keep 0.65 of the strands at the default contrast
+        // until the application installs both baked textures.
+        const high_fallback = try self.textures.fallback(.black, gpu.highCloudMapSampler);
+        self.renderer.setHighClouds(high_fallback, high_fallback);
+        // Black is (0, 0, 0, 1): no cloud's light and the whole sky through.
+        if (self.renderer.clouds == null)
+            self.renderer.setCloudLayer(try self.textures.fallback(.black, .{})) catch unreachable;
         self.ui_white = try self.ui_pass.registry.add(
             &self.context,
             allocator,
@@ -1001,6 +1046,8 @@ pub const Engine = struct {
         self.last_meter = null;
         self.sky_keys = null;
         self.sky_brdf = null;
+        self.cloud_bank = null;
+        self.high_cloud_bank = null;
         if (options.gpu_timing) {
             const support = self.context.timestampSupport();
             if (support.available()) {
@@ -1020,6 +1067,7 @@ pub const Engine = struct {
         self.exit_requested = false;
         self.paused = false;
         self.previous_view_projection = null;
+        self.previous_cloud_offset = .{ 0, 0 };
         self.frame_jitter = .{ 0, 0 };
         self.camera = .{
             .anchor = .{ .orbit = .{ .target = @splat(0), .distance = 0.01 } },
@@ -1029,7 +1077,6 @@ pub const Engine = struct {
         self.look = .{};
         self.sun = null;
         self.shadow_dirty = true;
-        self.sun_moved = false;
         self.shadows_were_on = false;
         self.local_matrices = undefined;
         self.local_layer_count = 0;
@@ -1069,6 +1116,11 @@ pub const Engine = struct {
                     self.textures.release(sky_table_keys[bank].multiple);
                 }
                 if (self.sky_brdf != null) self.textures.release(sky_brdf_key);
+                if (self.high_cloud_bank) |bank| {
+                    self.textures.release(high_cloud_keys[bank]);
+                    self.textures.release(high_fibre_keys[bank]);
+                }
+                if (self.cloud_bank) |bank| for (cloud_keys[bank]) |key| self.textures.release(key);
                 self.ui_pass.deinit();
                 self.ui.deinit(self.allocator);
                 // After the pass, whose registry held the view and the sampler
@@ -1143,7 +1195,9 @@ pub const Engine = struct {
         try level.install(model, &self.renderer, &self.materials, &self.textures);
 
         self.sun = null;
-        self.refitSun(level.world.sphere);
+        // Until the application refits from its camera, the cascades are
+        // centred on the scene.
+        self.refitSun(level.world.sphere, level.world.sphere.centre);
         _ = self.frameCamera(level.world.sphere);
     }
 
@@ -1284,6 +1338,75 @@ pub const Engine = struct {
             out[index] = .{ texel[0], texel[1], texel[2], 1 };
             index += 1;
         };
+    }
+
+    // Installs the low cloud layer's textures, which `Look.clouds` then
+    // places: the weather map `map_side` texels square, the shape, detail and
+    // flow volumes their sides cubed, all RGBA8 with x fastest (`lenore-scene`'s
+    // `clouds` bakes them). A load-time call that waits for the device; the
+    // textures in use stay acquired until their replacements are in.
+    pub fn setClouds(self: *Engine, textures: CloudTextures) !void {
+        const sides = [4]u32{ textures.map_side, textures.shape_side, textures.detail_side, textures.flow_side };
+        const depths = [4]u32{ 1, textures.shape_side, textures.detail_side, textures.flow_side };
+        const bytes = [4][]const [4]u8{ textures.map, textures.shape, textures.detail, textures.flow };
+        for (sides, depths, bytes) |side, depth, texels| {
+            if (side == 0 or texels.len != @as(usize, side) * side * depth) return error.InvalidCloudTextures;
+        }
+        try self.context.waitIdle();
+        const bank: u1 = if (self.cloud_bank) |old| old ^ 1 else 0;
+        var transfer: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
+        defer transfer.deinit();
+        var bound: [4]gpu.BoundTexture = undefined;
+        var acquired: usize = 0;
+        errdefer if (!transfer.abandoned()) for (cloud_keys[bank][0..acquired]) |key| self.textures.release(key);
+        for (&bound, cloud_keys[bank], sides, depths, bytes) |*b, key, side, depth, texels| {
+            b.* = try self.textures.acquireRaw(key, .{
+                .width = side,
+                .height = side,
+                .depth = depth,
+                .bytes = std.mem.sliceAsBytes(texels),
+            }, .r8g8b8a8_unorm, gpu.cloudMapSampler, &transfer);
+            acquired += 1;
+        }
+        try transfer.finish();
+
+        self.renderer.setClouds(.{ .map = bound[0], .shape = bound[1], .detail = bound[2], .flow = bound[3] });
+        if (self.cloud_bank) |old| for (cloud_keys[old]) |key| self.textures.release(key);
+        self.cloud_bank = bank;
+    }
+
+    // Installs producer-filtered high strands and fibres at load time. Both banks stay
+    // alive until the upload finishes and the idle scene set can be written.
+    pub fn setHighClouds(self: *Engine, texture: HighCloudTexture) !void {
+        const source: gpu.Raw = .{
+            .width = texture.side,
+            .height = texture.side,
+            .levels = texture.levels,
+            .bytes = std.mem.sliceAsBytes(texture.texels),
+        };
+        const fibre_source: gpu.Raw = .{
+            .width = texture.fibre_side,
+            .height = texture.fibre_side,
+            .levels = texture.fibre_levels,
+            .bytes = std.mem.sliceAsBytes(texture.fibres),
+        };
+        try gpu.TextureCache.validateRaw(source, .r8g8b8a8_unorm);
+        try gpu.TextureCache.validateRaw(fibre_source, .r8g8b8a8_unorm);
+        try self.context.waitIdle();
+        const bank: u1 = if (self.high_cloud_bank) |old| old ^ 1 else 0;
+        var transfer: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
+        defer transfer.deinit();
+        const bound = try self.textures.acquireRaw(high_cloud_keys[bank], source, .r8g8b8a8_unorm, gpu.highCloudMapSampler, &transfer);
+        errdefer if (!transfer.abandoned()) self.textures.release(high_cloud_keys[bank]);
+        const fibres = try self.textures.acquireRaw(high_fibre_keys[bank], fibre_source, .r8g8b8a8_unorm, gpu.highCloudMapSampler, &transfer);
+        errdefer if (!transfer.abandoned()) self.textures.release(high_fibre_keys[bank]);
+        try transfer.finish();
+        self.renderer.setHighClouds(bound, fibres);
+        if (self.high_cloud_bank) |old| {
+            self.textures.release(high_cloud_keys[old]);
+            self.textures.release(high_fibre_keys[old]);
+        }
+        self.high_cloud_bank = bank;
     }
 
     // Moves the sun in the installed sky: the next frame draws the cube again,
@@ -1485,17 +1608,22 @@ pub const Engine = struct {
 
     // Re-fits the shadow map to the first directional light in the block.
     //
-    // Cheap enough to call whenever the sun may have moved. A fit that still
-    // lines up is kept: `stale` measures the drift against a one-texel budget at
-    // this resolution, so a sun nudged by a fraction of a texel costs nothing
-    // and the map is not re-baked for a difference no texel can hold.
+    // Cheap enough to call whenever the sun or the camera may have moved. A
+    // cascade whose fit still lines up is kept: it is given a new one only
+    // once the sun has turned past `scene.sun_resample_degrees` since its bake
+    // or the camera has walked a quarter of its square, so a nudge of either
+    // costs nothing.
+    //
+    // `sphere` holds everything that casts, props included: the cascades reach
+    // back toward the sun to its edge, and the last one covers it whole. `at`
+    // is where the near cascades are centred, the camera's position as a rule.
     //
     // The light block itself is the caller's, and moving a light there changes
-    // the shading with no fit and no bake at all. Only the map needs this.
-    pub fn refitSun(self: *Engine, sphere: res.Sphere) void {
+    // the shading with no fit and no bake at all. Only the maps need this.
+    pub fn refitSun(self: *Engine, sphere: res.Sphere, at: res.Vec3) void {
         // The first directional light, so the index carried to the device and
-        // the direction the fit was built from name the same entry rather than
-        // two that agree by order.
+        // the direction the fits were built from name the same entry rather
+        // than two that agree by order.
         for (self.look.lights, 0..) |light, index| {
             if (light.kind != .directional) continue;
             // Toward the sun, which is what a fit takes; a light's own
@@ -1503,15 +1631,14 @@ pub const Engine = struct {
             const travel = light.direction;
             const toward: res.Vec3 = .{ -travel[0], -travel[1], -travel[2] };
 
-            if (self.sun) |current| {
-                if (current.index == index and !current.fit.stale(toward)) return;
-            }
-
-            const fit = scene.SunShadowFit.compute(
-                sphere,
-                toward,
-                self.renderer.shadowMapSize(),
-            ) catch |err| {
+            var sun: Sun = if (self.sun) |current| current else .{ .index = @intCast(index), .cascades = .{} };
+            // Another light's maps are nothing to fade from.
+            if (sun.index != index) sun = .{ .index = @intCast(index), .cascades = .{} };
+            sun.cascades.refit(sphere, toward, at, .{
+                .widths = self.sun_cascade_widths,
+                .fine_size = self.renderer.shadowMapSize(),
+                .coarse_size = self.renderer.shadowCoarseMapSize(),
+            }) catch |err| {
                 // A scene with no extent, or a light with no direction. One
                 // light less of a shadow is still a frame, and which one it was
                 // is not recoverable from anywhere else.
@@ -1519,16 +1646,7 @@ pub const Engine = struct {
                 self.sun = null;
                 return;
             };
-            var next: Sun = .{ .index = @intCast(index), .fit = fit };
-            if (self.sun) |current| {
-                if (current.index == index) {
-                    next.layer = 1 - current.layer;
-                    next.previous = current.fit;
-                }
-            }
-            self.sun = next;
-            self.shadow_dirty = true;
-            self.sun_moved = true;
+            self.sun = sun;
             return;
         }
         self.sun = null;
@@ -1540,13 +1658,32 @@ pub const Engine = struct {
         return .{ -light.direction[0], -light.direction[1], -light.direction[2] };
     }
 
-    // Each map's lookup shift toward the sun at `toward`: the newer map's in
-    // the first two lanes, the older's in the last two, zero while there is no
-    // older one.
-    fn parallax(sun: Sun, toward: res.Vec3) [4]f32 {
-        const newer = sun.fit.parallax(toward);
-        const older: [2]f32 = if (sun.previous) |previous| previous.parallax(toward) else .{ 0, 0 };
-        return .{ newer[0], newer[1], older[0], older[1] };
+    // The sun block for this frame: every cascade baked so far, nearest
+    // first, each with its newer and older map and their lookup shifts toward
+    // the sun at `toward`. A cascade not yet baked ends the list.
+    fn sunBlock(sun: *const Sun, settings: scene.SunShadowSettings, toward: res.Vec3) gpu.SunShadowUniform {
+        var block = gpu.SunShadowUniform.off;
+        block.strength = settings.clampedStrength();
+        block.source_tangent = settings.sourceTangent();
+        block.light = sun.index;
+        for (sun.cascades.active(), 0..) |*cascade, index| {
+            const shown = cascade.shown orelse break;
+            const previous = cascade.previous orelse shown;
+            const newer = shown.parallax(toward);
+            const older: [2]f32 = if (cascade.previous) |fit| fit.parallax(toward) else .{ 0, 0 };
+            block.view_projections[index] = gpu.mat4(shown.view_proj);
+            block.previous_view_projections[index] = gpu.mat4(previous.view_proj);
+            block.parallax[index] = .{ newer[0], newer[1], older[0], older[1] };
+            block.shares[index] = cascade.share();
+            block.layers[index] = cascade.shownLayer();
+            block.previous_layers[index] = cascade.previousLayer();
+            block.images[index] = @intFromBool(cascade.image == .coarse);
+            block.texels[index] = shown.texel_world_size / shown.lateral_span;
+            block.normal_offsets[index] = settings.normalOffsetWorld(&shown);
+            block.depth_ratios[index] = shown.depth_span / shown.lateral_span;
+            block.count = @intCast(index + 1);
+        }
+        return block;
     }
 
     // Gives local shadow layers to the lights at `casting`, which index
@@ -1819,7 +1956,7 @@ pub const Engine = struct {
             self.metrics.record(.update, phase.split());
             // After the update, which may have refitted the sun and started a
             // fade, so the frame of the bake shows the older map whole.
-            if (self.sun) |*sun| sun.advance(time.delta);
+            if (self.sun) |*sun| sun.cascades.advance(time.delta);
 
             const ratio = self.aspect();
             const view_projection = try self.camera.viewProjection(ratio);
@@ -1829,12 +1966,22 @@ pub const Engine = struct {
             // The same matrix the camera block below is filled from, so what a
             // draw is culled against and what it is transformed by cannot come
             // from two different cameras.
+            // The cascade this frame may bake, chosen before the plan so its
+            // casters are ordered into runs the bake can read. Whether it is
+            // baked is decided after, once the plan knows whether casters moved.
+            const bake_candidate: ?u32 = if (self.sun) |*sun| sun.cascades.candidate() else null;
+            const caster_box: ?zm.Mat = if (self.sun) |*sun| box: {
+                const cascade = &sun.cascades.cascades[bake_candidate.?];
+                const fit = cascade.target orelse cascade.shown orelse break :box null;
+                break :box fit.view_proj;
+            } else null;
             const state = try level.world.update(
                 &self.morph_pass,
                 self.frame_index,
                 time,
                 eye,
                 view_projection,
+                caster_box,
             );
             self.metrics.record(.world, phase.split());
 
@@ -1897,7 +2044,7 @@ pub const Engine = struct {
 
             // Before the sun block is filled, because a bake that is not the
             // sun's move drops the older map, and the block names it.
-            const sun_bake = self.shadowBake(look, level);
+            const sun_bake = self.shadowBake(look, level, bake_candidate);
             try self.renderer.update(self.frame_index, .{
                 .camera = frame_camera,
                 .models = state.instances,
@@ -1907,18 +2054,7 @@ pub const Engine = struct {
                 // Off unless a directional light was found and fitted. The
                 // block's strength is what the shader tests, so an absent sun is
                 // one value rather than a branch on both sides.
-                .sun_shadow = if (self.sun) |sun| .{
-                    .view_projection = gpu.mat4(sun.fit.view_proj),
-                    .strength = look.sun_shadow.clampedStrength(),
-                    .normal_offset = look.sun_shadow.normalOffsetWorld(&sun.fit),
-                    .source_tangent = look.sun_shadow.sourceTangent(),
-                    .light = sun.index,
-                    .previous_view_projection = gpu.mat4((sun.previous orelse sun.fit).view_proj),
-                    .current_share = sun.share(),
-                    .layer = sun.layer,
-                    .previous_layer = if (sun.previous != null) 1 - sun.layer else sun.layer,
-                    .parallax = parallax(sun, towardLight(look.lights[sun.index])),
-                } else .off,
+                .sun_shadow = if (self.sun) |*sun| sunBlock(sun, look.sun_shadow, towardLight(look.lights[sun.index])) else .off,
                 .local_shadow = localShadowBlock(look.local_shadow),
                 .shadow_view_projections = self.local_matrices[0..self.local_layer_count],
                 // With the sky installed the environment cube holds it, so the
@@ -1928,8 +2064,10 @@ pub const Engine = struct {
                 // put the default share back and count the sky twice.
                 .ambient = if (self.renderer.atmosphere != null) withoutReflected(look.ambient) else look.ambient,
                 .probe_grid = self.probe_grid,
-                .debug = .{ .view = look.debug_view },
+                .debug = .{ .view = look.debug_view, .probe_test = look.probe_test },
                 .halo = look.halo,
+                .clouds = withFrame(look.clouds, time.index),
+                .high_clouds = look.high_clouds,
             });
 
             self.metrics.record(.rings, phase.split());
@@ -1978,6 +2116,7 @@ pub const Engine = struct {
                 // a caster the camera cannot see still casts into what it can.
                 .batches = state.records,
                 .visible = state.visible_records,
+                .casters = state.caster_runs,
                 .background = look.background,
                 .bloom = look.bloom,
                 .post = look.post,
@@ -1990,16 +2129,7 @@ pub const Engine = struct {
             // The bake first, because it opens a rendering of its own and the
             // map it writes is sampled by every fragment the main pass shades.
             self.mark(commands, .shadow, .begin);
-            self.renderer.recordShadowBake(
-                commands,
-                sun_bake,
-                // Unread when there is no sun: the bake is not opened
-                // after the first, and that one draws nothing worth reading.
-                if (self.sun) |sun| gpu.mat4(sun.fit.view_proj) else gpu.SunShadowUniform.off.view_projection,
-                if (self.sun) |sun| sun.layer else 0,
-                if (self.sun) |sun| look.sun_shadow.biasClampDepth(&sun.fit) else 0,
-                frame_plan,
-            );
+            self.renderer.recordShadowBake(commands, sun_bake, frame_plan);
             // Every frame, for the renderer's first-frame transition; off, or
             // with nothing given a layer, it passes no layers and records
             // nothing after that, and the lookup reads nothing either.
@@ -2027,6 +2157,28 @@ pub const Engine = struct {
             self.mark(commands, .occlusion_blur, .begin);
             self.renderer.recordOcclusionBlur(commands, occlusion);
             self.mark(commands, .occlusion_blur, .end);
+
+            // The probe field's light at half resolution, which the main pass
+            // upsamples. Through the camera block's own matrix, jitter and
+            // flip included, so a stored depth goes back to its point.
+            self.mark(commands, .probe_light, .begin);
+            self.renderer.recordProbeLight(commands, self.frame_index, if (self.probe_grid.enabled != 0) .{
+                .inverse_view_projection = gpu.mat4(zm.inverse(zmatOf(frame_camera.block.view_projection))),
+                .eye = eye,
+            } else null);
+            self.mark(commands, .probe_light, .end);
+
+            // The cloud layer, for the background to read. With no last
+            // frame to move from (the first, after a resize or a reset) the
+            // pass drops its history, as the temporal resolve does.
+            const clouds = self.cloudFrame(look.clouds, time.index);
+            self.mark(commands, .clouds, .begin);
+            self.renderer.recordCloudMarch(commands, self.frame_index, clouds);
+            self.mark(commands, .clouds, .end);
+            self.mark(commands, .cloud_resolve, .begin);
+            self.renderer.recordCloudResolve(commands, clouds);
+            self.mark(commands, .cloud_resolve, .end);
+            self.previous_cloud_offset = look.clouds.offset;
 
             self.mark(commands, .main, .begin);
             self.renderer.beginMain(commands);
@@ -2378,8 +2530,10 @@ pub const Engine = struct {
     }
 
     // Takes the frame's look rather than reading the field, so the decision and
-    // the block the shader tests come from the same reading.
-    fn shadowBake(self: *Engine, look: Look, level: *const Level) gpu.ShadowBake {
+    // the block the shader tests come from the same reading. `candidate` is
+    // the cascade the plan ordered its casters for; it is baked if it waits
+    // for a bake, and no other cascade is this frame.
+    fn shadowBake(self: *Engine, look: Look, level: *const Level, candidate: ?u32) ?gpu.SunBake {
         const request: ShadowBakeRequest = .{
             .shadows_on = look.sun_shadow.enabled and self.sun != null,
             .were_on = self.shadows_were_on,
@@ -2387,17 +2541,33 @@ pub const Engine = struct {
             .casters_move = level.world.castersMove(),
         };
         self.shadows_were_on = request.shadows_on;
-        if (request.decide() == .rebake) {
-            self.shadow_dirty = false;
-            // Only a bake for the sun's move leaves the older layer worth
-            // fading from. Any other changed what the scene casts, or follows
-            // frames in which the map was not kept.
-            if (!self.sun_moved or request.casters_move) {
-                if (self.sun) |*sun| sun.previous = null;
-            }
-        }
-        self.sun_moved = false;
-        return request.decide();
+        if (!request.shadows_on) return null;
+        const sun = &self.sun.?;
+        // Anything but the sun's turn or the camera's walk changed what the
+        // maps hold, so every cascade is baked again and none fades.
+        if (request.decide() == .rebake) sun.cascades.invalidate();
+        self.shadow_dirty = false;
+
+        const index = candidate orelse return null;
+        const cascade = &sun.cascades.cascades[index];
+        const fit = cascade.target orelse return null;
+        const bake: gpu.SunBake = .{
+            .image = switch (cascade.image) {
+                .fine => .fine,
+                .coarse => .coarse,
+            },
+            .layer = cascade.bakeLayer(),
+            .view_projection = gpu.mat4(fit.view_proj),
+            .bias_clamp = look.sun_shadow.biasClampDepth(&fit),
+        };
+        _ = sun.cascades.serve(index);
+        self.sun_cascade_bakes[index] += 1;
+        return bake;
+    }
+
+    // A device matrix back into zmath's rows.
+    fn zmatOf(m: gpu.Mat4) zm.Mat {
+        return .{ zm.loadArr4(m[0]), zm.loadArr4(m[1]), zm.loadArr4(m[2]), zm.loadArr4(m[3]) };
     }
 
     // The look's settings with the layers' near plane, which is the fit's and
@@ -2548,6 +2718,19 @@ pub const Engine = struct {
         return moved;
     }
 
+    // The cloud pass's values for this frame, or null with no layer.
+    fn cloudFrame(self: *const Engine, clouds: gpu.Clouds, index: u64) ?gpu.CloudFrame {
+        if (clouds.period <= 0) return null;
+        return .{
+            .frame = index,
+            .shift = .{
+                clouds.offset[0] - self.previous_cloud_offset[0],
+                clouds.offset[1] - self.previous_cloud_offset[1],
+            },
+            .reset = self.previous_view_projection == null,
+        };
+    }
+
     // The occlusion pass's values for this frame, or null when it is off or
     // its settings cannot describe one. The projection is the frame's own, so
     // the reconstruction inverts the matrix the depth was written through.
@@ -2677,3 +2860,19 @@ const sky_table_keys = [2]SkyTableKeys{
     .{ .transmittance = "lenore.sky.transmittance.1", .multiple = "lenore.sky.multiple.1" },
 };
 const sky_brdf_key = "lenore.sky.split_sum";
+
+// Two banks retain active cloud views until their replacements finish upload.
+const high_cloud_keys = [2][]const u8{ "lenore.clouds.high.0", "lenore.clouds.high.1" };
+
+const high_fibre_keys = [2][]const u8{ "lenore.clouds.high.fibres.0", "lenore.clouds.high.fibres.1" };
+
+const cloud_keys = [2][4][]const u8{
+    .{ "lenore.clouds.map.0", "lenore.clouds.shape.0", "lenore.clouds.detail.0", "lenore.clouds.flow.0" },
+    .{ "lenore.clouds.map.1", "lenore.clouds.shape.1", "lenore.clouds.detail.1", "lenore.clouds.flow.1" },
+};
+
+fn withFrame(clouds: gpu.Clouds, index: u64) gpu.Clouds {
+    var stamped = clouds;
+    stamped.frame = @truncate(index);
+    return stamped;
+}

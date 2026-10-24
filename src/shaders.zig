@@ -86,6 +86,10 @@ pub const shadow: gpu.ShadowShader = .{
     .vertex_entry = "vertexMain",
     .skinned_vertex_entry = "skinnedVertexMain",
     .masked_fragment_entry = "fragmentMain",
+    .bounds_spirv = gpu.spirvWords(@embedFile("shadow_bounds")),
+    .bounds_vertex_entry = "vertexMain",
+    .depth_bounds_fragment_entry = "depthBoundsMain",
+    .bounds_fragment_entry = "boundsMain",
 };
 
 // Screen-space ambient occlusion: a chain of distances from the stored camera
@@ -98,6 +102,24 @@ pub const ao: gpu.AoShader = .{
     .downsample_entry = "downsampleMain",
     .occlusion_entry = "occlusionMain",
     .blur_entry = "blurMain",
+};
+
+// The probe field's light at half resolution: one covering triangle per frame,
+// each texel looking the field up at the surface the prepass stored there.
+pub const probe_light: gpu.ProbeLightShader = .{
+    .spirv = gpu.spirvWords(@embedFile("probe_light")),
+    .vertex_entry = "vertexMain",
+    .fragment_entry = "probeLightMain",
+};
+
+// The low cloud layer: a march at one pixel of each 4x4 block a frame, then a
+// resolve carrying the last frame's result to every pixel, before the main
+// pass; the background reads what the resolve wrote.
+pub const clouds: gpu.CloudShader = .{
+    .spirv = gpu.spirvWords(@embedFile("cloud_march")),
+    .vertex_entry = "vertexMain",
+    .march_entry = "marchMain",
+    .resolve_entry = "resolveMain",
 };
 
 // The probe field's update, one workgroup per probe tracing its rays with
@@ -151,7 +173,7 @@ pub const temporal: gpu.TemporalShader = .{
     .fragment_entry = "fragmentMain",
 };
 
-// The five the renderer builds pipelines from, in the one value its `init`
+// The ones the renderer builds pipelines from, in the one value its `init`
 // takes. The prepass is not among them: the engine owns that pass directly and
 // hands it `morph` above.
 //
@@ -159,6 +181,7 @@ pub const temporal: gpu.TemporalShader = .{
 // is optional there, so whether a run measures its own frames is a decision
 // taken where the engine is configured rather than by which words exist. The
 // engine adds `meter` above to its copy of this when it is asked for.
+// The engine adds `clouds` above when it is asked for, as it does `meter`.
 pub const renderer: gpu.Shaders = .{
     .scene = scene,
     .sky = sky,
@@ -166,6 +189,7 @@ pub const renderer: gpu.Shaders = .{
     .bloom = bloom,
     .shadow = shadow,
     .ao = ao,
+    .probe_light = probe_light,
 };
 
 // Below: a uniform view of the table for the checks that walk it rather than
@@ -263,6 +287,16 @@ pub const all = [_]Module{
         },
     },
     .{
+        .name = "shadow_bounds",
+        .spirv = shadow.bounds_spirv,
+        .reflection = @embedFile("shadow_bounds_reflection"),
+        .entry_points = &.{
+            .{ .name = shadow.bounds_vertex_entry, .stage = .vertex },
+            .{ .name = shadow.depth_bounds_fragment_entry, .stage = .fragment },
+            .{ .name = shadow.bounds_fragment_entry, .stage = .fragment },
+        },
+    },
+    .{
         .name = "ao",
         .spirv = ao.spirv,
         .reflection = @embedFile("ao_reflection"),
@@ -272,6 +306,25 @@ pub const all = [_]Module{
             .{ .name = ao.downsample_entry, .stage = .fragment },
             .{ .name = ao.occlusion_entry, .stage = .fragment },
             .{ .name = ao.blur_entry, .stage = .fragment },
+        },
+    },
+    .{
+        .name = "probe_light",
+        .spirv = probe_light.spirv,
+        .reflection = @embedFile("probe_light_reflection"),
+        .entry_points = &.{
+            .{ .name = probe_light.vertex_entry, .stage = .vertex },
+            .{ .name = probe_light.fragment_entry, .stage = .fragment },
+        },
+    },
+    .{
+        .name = "cloud_march",
+        .spirv = clouds.spirv,
+        .reflection = @embedFile("cloud_march_reflection"),
+        .entry_points = &.{
+            .{ .name = clouds.vertex_entry, .stage = .vertex },
+            .{ .name = clouds.march_entry, .stage = .fragment },
+            .{ .name = clouds.resolve_entry, .stage = .fragment },
         },
     },
     .{

@@ -21,6 +21,7 @@ test "the device-facing surface is compiled" {
     _ = &lenore.Engine.retire;
     _ = &lenore.Engine.refitSun;
     _ = &lenore.Engine.refitLocalShadows;
+    _ = &lenore.Engine.setHighClouds;
     _ = &lenore.Engine.setAtmosphere;
     _ = &lenore.Engine.relightSky;
     _ = &lenore.Engine.readSkyCube;

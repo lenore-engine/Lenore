@@ -213,7 +213,7 @@ test "the blended run follows the solid one and descends away from the eye" {
     try fixture.init(testing.allocator, zm.identity(), &.{ null, null, null });
     defer fixture.world.deinit();
 
-    try fixture.world.plan.rebuild(fixture.world.meshes, null, zm.identity(), &.{}, .{ 0, 0, 0 }, seesEverything());
+    try fixture.world.plan.rebuild(fixture.world.meshes, null, zm.identity(), &.{}, .{ 0, 0, 0 }, seesEverything(), null);
 
     const ordered = fixture.world.plan.ordered;
     try testing.expectEqual(@as(usize, 3), ordered.len);
@@ -225,7 +225,7 @@ test "the instance ring is packed in draw order and not in mesh order" {
     try fixture.init(testing.allocator, zm.identity(), &.{ null, null, null });
     defer fixture.world.deinit();
 
-    try fixture.world.plan.rebuild(fixture.world.meshes, null, zm.identity(), &.{}, .{ 0, 0, 0 }, seesEverything());
+    try fixture.world.plan.rebuild(fixture.world.meshes, null, zm.identity(), &.{}, .{ 0, 0, 0 }, seesEverything(), null);
 
     // Each mesh has its own material, so the material index is what says which
     // draw a slot of the ring belongs to. Packed by mesh index these would read
@@ -251,7 +251,7 @@ test "moving the eye past the model reverses the blended run" {
 
     // From beyond the far draw, the near one is now the farthest. A plan built
     // once and never rebuilt keeps the previous answer.
-    try fixture.world.plan.rebuild(fixture.world.meshes, null, zm.identity(), &.{}, .{ 0, 0, 30 }, seesEverything());
+    try fixture.world.plan.rebuild(fixture.world.meshes, null, zm.identity(), &.{}, .{ 0, 0, 30 }, seesEverything(), null);
     try testing.expectEqualSlices(u32, &.{ 1, 0, 2 }, fixture.world.plan.ordered);
 }
 
@@ -271,6 +271,7 @@ test "the sort key is measured where the draw ends up, not where it was authored
         &.{},
         .{ 0, 0, 0 },
         seesEverything(),
+        null,
     );
     try testing.expectEqualSlices(u32, &.{ 1, 0, 2 }, fixture.world.plan.ordered);
 }
@@ -281,7 +282,7 @@ test "an instance record carries its draw's matrix" {
     try fixture.init(testing.allocator, placement, &.{ null, null, null });
     defer fixture.world.deinit();
 
-    try fixture.world.plan.rebuild(fixture.world.meshes, null, placement, &.{}, .{ 0, 0, 0 }, seesEverything());
+    try fixture.world.plan.rebuild(fixture.world.meshes, null, placement, &.{}, .{ 0, 0, 0 }, seesEverything(), null);
 
     // Nothing is anchored, so every draw's matrix is the placement itself. A
     // record filled with the identity, or with a matrix belonging to another
@@ -318,7 +319,7 @@ test "a draw is sorted on its centre, not on the near face of its box" {
     });
     defer world.deinit();
 
-    try world.plan.rebuild(world.meshes, null, zm.identity(), &.{}, .{ 0, 0, 0 }, seesEverything());
+    try world.plan.rebuild(world.meshes, null, zm.identity(), &.{}, .{ 0, 0, 0 }, seesEverything(), null);
     // By centre the wide box sits at 5 and the narrow one at 3.5, so the wide
     // one is farther and is drawn first. By nearest corner it would be 0
     // against 3, and the order would be the other way round.
@@ -989,6 +990,7 @@ test "a mesh outside the frustum is ordered behind the visible ones" {
         &.{},
         .{ 0, 0, 0 },
         seesNearHalf(),
+        null,
     );
 
     // Farthest of the two visible first, then the culled solid behind them.
@@ -1013,6 +1015,7 @@ test "a morphed mesh is not culled" {
         &.{},
         .{ 0, 0, 0 },
         seesNearHalf(),
+        null,
     );
 
     // The same view that culled mesh 1 in the test above leaves it visible, and
@@ -1094,6 +1097,7 @@ test "a skinned mesh is not culled" {
         &.{},
         .{ 0, 0, 0 },
         seesNearHalf(),
+        null,
     );
 
     try testing.expectEqual(@as(usize, 1), fixture.world.plan.visible_records);
@@ -1122,7 +1126,7 @@ test "the empty world plans no draws and moves no casters" {
     // `rebuild` over no meshes rather than a branch that skips it: the record
     // path a fullscreen application takes is the same one every other frame
     // takes, and this is where that stops being an assumption.
-    try world.plan.rebuild(world.meshes, null, zm.identity(), &.{}, .{ 0, 0, 0 }, zm.identity());
+    try world.plan.rebuild(world.meshes, null, zm.identity(), &.{}, .{ 0, 0, 0 }, zm.identity(), null);
     try testing.expectEqual(@as(usize, 0), world.plan.records.len);
     try testing.expectEqual(@as(usize, 0), world.plan.visible_records);
 }
@@ -1171,7 +1175,7 @@ test "culling follows the material and the winding follows the instance matrix" 
     try testing.expectEqual(scene.FaceCulling.none, world.plan.candidates[2].face_culling);
 
     // An unmirrored placement leaves every draw wound the way glTF defines.
-    try world.plan.rebuild(world.meshes, null, zm.identity(), &.{}, .{ 0, 0, 0 }, seesEverything());
+    try world.plan.rebuild(world.meshes, null, zm.identity(), &.{}, .{ 0, 0, 0 }, seesEverything(), null);
     for (world.plan.candidates) |candidate|
         try testing.expectEqual(scene.FrontFace.counter_clockwise, candidate.front_face);
 
@@ -1184,6 +1188,7 @@ test "culling follows the material and the winding follows the instance matrix" 
         &.{},
         .{ 0, 0, 0 },
         seesEverything(),
+        null,
     );
     for (world.plan.candidates) |candidate|
         try testing.expectEqual(scene.FrontFace.clockwise, candidate.front_face);
@@ -1248,6 +1253,7 @@ const WithProp = struct {
             self.world.prop_placements,
             .{ 0, 0, 0 },
             seesEverything(),
+            null,
         );
     }
 
@@ -1297,6 +1303,7 @@ test "a prop is drawn at the matrix placed for it, and the level is not" {
         fixture.world.prop_placements,
         .{ 0, 0, 0 },
         seesEverything(),
+        null,
     );
 
     // Matched through the material index, which is unique per draw here, so
@@ -1323,6 +1330,7 @@ test "a prop is culled through its placement" {
         fixture.world.prop_placements,
         .{ 0, 0, 0 },
         seesNearHalf(),
+        null,
     );
     try testing.expect(!fixture.world.plan.keys[1].visible);
     try testing.expect(!fixture.world.plan.keys[2].visible);
@@ -1335,6 +1343,7 @@ test "a prop is culled through its placement" {
         fixture.world.prop_placements,
         .{ 0, 0, 0 },
         seesNearHalf(),
+        null,
     );
     try testing.expect(fixture.world.plan.keys[1].visible);
     try testing.expect(fixture.world.plan.keys[2].visible);
@@ -1350,18 +1359,18 @@ test "a prop counts as a moving caster only in the frame it moved" {
     var morph_pass: gpu.MorphPass = undefined;
     const time: lenore.FrameTime = .{ .elapsed_ns = 0, .interval_ns = 0, .delta = 0, .index = 0 };
 
-    _ = try fixture.world.update(&morph_pass, 0, time, .{ 0, 0, 0 }, seesEverything());
+    _ = try fixture.world.update(&morph_pass, 0, time, .{ 0, 0, 0 }, seesEverything(), null);
     try testing.expect(!fixture.world.castersMove());
 
     // Placed before `update`, as a component's `update` hook does, and read
     // after it, where the shadow decision is taken.
     try fixture.world.placeProp(0, 0, zm.translation(1, 0, 0));
-    _ = try fixture.world.update(&morph_pass, 1, time, .{ 0, 0, 0 }, seesEverything());
+    _ = try fixture.world.update(&morph_pass, 1, time, .{ 0, 0, 0 }, seesEverything(), null);
     try testing.expect(fixture.world.castersMove());
 
     // The same matrix again is not a move.
     try fixture.world.placeProp(0, 0, zm.translation(1, 0, 0));
-    _ = try fixture.world.update(&morph_pass, 0, time, .{ 0, 0, 0 }, seesEverything());
+    _ = try fixture.world.update(&morph_pass, 0, time, .{ 0, 0, 0 }, seesEverything(), null);
     try testing.expect(!fixture.world.castersMove());
 }
 
@@ -1492,6 +1501,7 @@ test "a hidden copy leaves the shadow bake as well as the camera" {
         fixture.world.prop_placements,
         .{ 0, 0, 0 },
         seesNearHalf(),
+        null,
     );
     const keys = fixture.world.plan.keys;
     try testing.expectEqual(@as(usize, 5), fixture.world.plan.ordered.len);
@@ -1506,6 +1516,7 @@ test "a hidden copy leaves the shadow bake as well as the camera" {
         fixture.world.prop_placements,
         .{ 0, 0, 0 },
         seesNearHalf(),
+        null,
     );
     const runs = fixture.world.plan.prop_runs;
     try testing.expectEqual(@as(usize, 3), fixture.world.plan.ordered.len);
@@ -1522,18 +1533,18 @@ test "hiding a copy is a move, and hiding a hidden one is not" {
     const time: lenore.FrameTime = .{ .elapsed_ns = 0, .interval_ns = 0, .delta = 0, .index = 0 };
 
     try fixture.world.placeProp(0, 1, zm.identity());
-    _ = try fixture.world.update(&morph_pass, 0, time, .{ 0, 0, 0 }, seesEverything());
+    _ = try fixture.world.update(&morph_pass, 0, time, .{ 0, 0, 0 }, seesEverything(), null);
     try testing.expect(fixture.world.castersMove());
 
     try fixture.world.hideProp(0, 1);
-    const state = try fixture.world.update(&morph_pass, 1, time, .{ 0, 0, 0 }, seesEverything());
+    const state = try fixture.world.update(&morph_pass, 1, time, .{ 0, 0, 0 }, seesEverything(), null);
     try testing.expect(fixture.world.castersMove());
     // The frame hands the renderer the level's instance record only.
     try testing.expectEqual(@as(usize, 1), state.instances.len);
 
     try fixture.world.hideProp(0, 1);
     try fixture.world.hideProp(0, 0);
-    _ = try fixture.world.update(&morph_pass, 0, time, .{ 0, 0, 0 }, seesEverything());
+    _ = try fixture.world.update(&morph_pass, 0, time, .{ 0, 0, 0 }, seesEverything(), null);
     try testing.expect(!fixture.world.castersMove());
 }
 

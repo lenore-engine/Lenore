@@ -360,7 +360,7 @@ const Walker = struct {
             ));
             // Cheap, and it decides for itself whether the map has drifted far
             // enough to be worth re-baking.
-            engine.refitSun(level.world.sphere);
+            engine.refitSun(level.world.sphere, engine.camera.placement().position);
         }
 
         if (engine.metrics.closed_windows != self.reported_windows) {

@@ -1166,23 +1166,31 @@ fn reportSun(engine: *lenore.Engine, level: *lenore.Level) void {
         .{},
     );
 
+    // Before the first frame the cascades are fitted and not yet baked, so
+    // the fit reported is the one the near cascade is about to bake.
+    const near = sun.cascades.cascades[0];
+    const fit = near.target orelse near.shown orelse {
+        check(false, "the sun shadow has a fit", .{});
+        return;
+    };
     const size = engine.renderer.shadowMapSize();
-    log.info("sun shadow: {d}x{d} map, light {d}, one texel is {d:.5} world units", .{
+    log.info("sun shadow: {d}x{d} map, {d} cascades, light {d}, one texel is {d:.5} world units", .{
         size,
         size,
+        sun.cascades.count,
         sun.index,
-        sun.fit.texel_world_size,
+        fit.texel_world_size,
     });
     // The offset that keeps a surface from shadowing itself is authored in
     // texels and converted through the fit, so it follows scene scale without
     // being retuned. Reported because it is the number to move if the host run
     // shows acne or a shadow detached from its caster.
     log.info("sun shadow: normal offset {d:.5} world units, strength {d:.2}", .{
-        sun_shadow_settings.normalOffsetWorld(&sun.fit),
+        sun_shadow_settings.normalOffsetWorld(&fit),
         sun_shadow_settings.clampedStrength(),
     });
     check(
-        sun.fit.texel_world_size > 0 and std.math.isFinite(sun.fit.texel_world_size),
+        fit.texel_world_size > 0 and std.math.isFinite(fit.texel_world_size),
         "the sun shadow fit has a texel size",
         .{},
     );
@@ -1343,6 +1351,7 @@ fn reportPlan(
         world.prop_placements,
         engine.camera.placement().position,
         view_projection,
+        null,
     );
 
     var blended: usize = 0;
@@ -1467,6 +1476,7 @@ fn reportPlan(
         world.prop_placements,
         engine.camera.placement().position,
         try engine.camera.viewProjection(engine.aspect()),
+        null,
     );
 
     var anchored: usize = 0;
@@ -1486,6 +1496,7 @@ fn reportPlan(
         world.prop_placements,
         engine.camera.placement().position,
         try engine.camera.viewProjection(engine.aspect()),
+        null,
     );
 
     if (anchored > 0) {

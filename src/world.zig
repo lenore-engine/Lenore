@@ -197,10 +197,12 @@ pub const DrawPlan = struct {
     batches: []const RecordPlan.Batch = &.{},
     records: []const gpu.RecordBatch = &.{},
     // How many of `records` the camera can see. They are a prefix, so a camera
-    // pass records that much and a shadow bake records all of them: a caster
-    // outside the view still casts into it, and the sun's fit is built around
-    // the whole scene rather than around what is on screen.
+    // pass records that much and a local bake records all of them: a caster
+    // outside the view still casts into it.
     visible_records: usize = 0,
+    // The sun cascade's casters among `records`: how many open the visible
+    // prefix and how many open the rest after it.
+    caster_runs: gpu.CasterRuns = .{ .visible = 0, .culled = 0 },
 
     pub const Run = struct {
         first: u32,
@@ -217,6 +219,8 @@ pub const DrawPlan = struct {
         prop_placements: []const ?zm.Mat,
         eye: res.Vec3,
         view_projection: zm.Mat,
+        // The sun cascade this frame may bake into, or null for every draw.
+        casters: ?zm.Mat,
     ) !void {
         const level_draws = if (self.prop_runs.len > 0) self.prop_runs[0].first else self.matrices.len;
         if (meshes.len != level_draws) return error.MeshCountMismatch;
@@ -225,6 +229,7 @@ pub const DrawPlan = struct {
         // One extraction for the whole list, because the camera is a property of
         // the frame and not of a draw.
         const frustum: scene.Frustum = .fromViewProj(view_projection);
+        const caster_frustum: ?scene.Frustum = if (casters) |matrix| .fromViewProj(matrix) else null;
 
         for (meshes, self.matrices[0..meshes.len]) |*mesh, *matrix| {
             matrix.* = instanceMatrix(mesh.anchor, animator, placement);
@@ -263,8 +268,11 @@ pub const DrawPlan = struct {
             // The box is carried into world space rather than the frustum into
             // the mesh's: six planes against one box either way, and this
             // direction needs no inverse.
-            key.visible = present and (!cullable or
-                frustum.intersectsAabb(scene.worldAabb(bounds, matrix)));
+            const world_box = scene.worldAabb(bounds, matrix);
+            key.visible = present and (!cullable or frustum.intersectsAabb(world_box));
+            // A cascade's box runs from the scene's edge toward the sun to its
+            // far side, so testing its six planes is testing the square.
+            key.caster = if (caster_frustum) |box| !cullable or box.intersectsAabb(world_box) else true;
         }
 
         // Every present draw, with the visible ones first. The culled half is
@@ -295,14 +303,24 @@ pub const DrawPlan = struct {
             };
         }
 
-        const built = try RecordPlan.build(
+        // The culled casters' run counts only what was kept: a hidden copy is
+        // never a caster, since `present` is false for it and the culled
+        // compaction above keeps the casters' run in front.
+        var culled_casters: usize = 0;
+        for (self.ordered[ordered.visible..]) |draw_index| {
+            if (!self.keys[draw_index].caster or self.keys[draw_index].layer != .solid) break;
+            culled_casters += 1;
+        }
+        const built = try RecordPlan.buildCut(
             self.candidates,
             self.ordered,
+            &.{ ordered.visible_casters, ordered.visible, ordered.visible + culled_casters },
             ordered.visible,
             self.batch_storage,
         );
         self.batches = built.batches;
         self.visible_records = built.visible;
+        self.caster_runs = .{ .visible = built.cuts[0], .culled = built.cuts[2] - built.cuts[1] };
         self.records = try translate.recordBatches(
             built.batches,
             self.ordered,
@@ -330,6 +348,7 @@ pub const FrameState = struct {
     // and a shadow bake takes the whole slice.
     records: []const gpu.RecordBatch,
     visible_records: usize,
+    caster_runs: gpu.CasterRuns,
 
     pub fn visibleRecords(self: FrameState) []const gpu.RecordBatch {
         return self.records[0..self.visible_records];
@@ -643,6 +662,9 @@ pub const World = struct {
         // rather than deriving one here is what keeps the frustum a draw is
         // culled against and the clip space it is drawn into the same camera.
         view_projection: zm.Mat,
+        // The sun cascade the frame may bake, whose casters are ordered first
+        // in each half; null for every draw.
+        casters: ?zm.Mat,
     ) !FrameState {
         if (self.node_animator) |*animator| animator.update(frame_time.delta);
         for (self.morph_animators) |*animator| animator.update(frame_time.delta);
@@ -680,6 +702,7 @@ pub const World = struct {
             self.prop_placements,
             eye,
             view_projection,
+            casters,
         );
         self.props_moved_in_frame = self.props_moved;
         self.props_moved = false;
@@ -691,6 +714,7 @@ pub const World = struct {
             .previous_joints = self.previous_joint_storage[0..self.joint_total],
             .records = self.plan.records,
             .visible_records = self.plan.visible_records,
+            .caster_runs = self.plan.caster_runs,
         };
     }
 

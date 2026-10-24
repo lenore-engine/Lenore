@@ -268,7 +268,21 @@ test "the background samples the cube the surfaces reflect" {
     const lights = find(parsed.parameters, "lights") orelse return error.MissingLightsBlock;
     try testing.expectEqual(@as(u32, gpu.frame_set_index), lights.binding.space);
     try testing.expectEqual(gpu.FrameSetBindings[2].slot, lights.binding.index);
-    try testing.expectEqual(@as(usize, 3), parsed.parameters.len);
+
+    // The cloud pass's result, which the scene set holds beside the cube.
+    const layer = find(parsed.parameters, "cloud_layer") orelse return error.MissingCloudLayer;
+    try testing.expectEqual(@as(u32, gpu.scene_set_index), layer.binding.space);
+    try testing.expectEqual(gpu.CloudPass.scene_bindings[0].slot, layer.binding.index);
+    try testing.expectEqual(gpu.CloudPass.scene_bindings[0].kind, try descriptorTypeOf(layer));
+    try testing.expectEqualStrings("texture2D", layer.type.baseShape);
+    for (gpu.high_cloud_map_bindings) |binding| {
+        const high = find(parsed.parameters, binding.name) orelse return error.MissingHighCloudTexture;
+        try testing.expectEqual(@as(u32, gpu.scene_set_index), high.binding.space);
+        try testing.expectEqual(binding.slot, high.binding.index);
+        try testing.expectEqual(binding.kind, try descriptorTypeOf(high));
+        try testing.expectEqualStrings("texture2D", high.type.baseShape);
+    }
+    try testing.expectEqual(@as(usize, 6), parsed.parameters.len);
 }
 
 // The surfaces and the background read one block from one include, which is
@@ -278,13 +292,15 @@ test "the lights block is what the shaders read, field by field" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
 
-    for ([_][]const u8{ "scene", "sky" }) |module| {
+    for ([_][]const u8{ "scene", "sky", "cloud_march", "probe_light" }) |module| {
         const parsed = try parse(arena.allocator(), reflectionFor(module));
         const lights = find(parsed.parameters, "lights") orelse return error.MissingLightsBlock;
         const contents = try block(lights);
         try expectMirrors(gpu.LightsUniform, contents);
         const ambient = find(contents.fields, "ambient") orelse return error.MissingAmbient;
         try expectMirrors(gpu.AmbientUniform, &ambient.type);
+        const high = find(contents.fields, "high_clouds") orelse return error.MissingHighClouds;
+        try expectMirrors(gpu.HighClouds, &high.type);
     }
 }
 
@@ -605,8 +621,11 @@ test "the descriptor sets are split by how often they are written" {
     // The scene set is assembled from the passes' binding lists. A slot
     // added to one of them and not declared in the shader leaves a descriptor
     // the layout reserves and nothing reads; the reverse is a read of a
-    // descriptor that was never written.
-    try testing.expectEqual(gpu.SceneSetBindings.len, scene_binding_count);
+    // descriptor that was never written. The cloud pass's result and high
+    // map are read only by the background.
+    try testing.expectEqual(gpu.SceneSetBindings.len - gpu.CloudPass.scene_bindings.len - gpu.high_cloud_map_bindings.len, scene_binding_count);
+    try testing.expect(find(parsed.parameters, gpu.CloudPass.scene_bindings[0].name) == null);
+    try testing.expect(find(parsed.parameters, gpu.high_cloud_map_bindings[0].name) == null);
 }
 
 // The environment's three descriptors, checked against the same binding list the
@@ -870,11 +889,12 @@ fn descriptorTypeOf(parameter: Reflection.Parameter) !gpu.DescriptorType {
     if (std.mem.eql(u8, kind, "resource")) {
         const shape = parameter.type.baseShape;
         if (std.mem.eql(u8, shape, "structuredBuffer")) return .storage_buffer;
-        // Both are the same descriptor type. What differs is the coordinate the
-        // shader addresses them with, which the shape check at the call site is
-        // what holds.
+        // All three are the same descriptor type. What differs is the
+        // coordinate the shader addresses them with, which the shape check at
+        // the call site is what holds.
         if (std.mem.eql(u8, shape, "texture2D")) return .combined_image_sampler;
         if (std.mem.eql(u8, shape, "textureCube")) return .combined_image_sampler;
+        if (std.mem.eql(u8, shape, "texture3D")) return .combined_image_sampler;
     }
     return error.UnknownBindingShape;
 }
@@ -1515,4 +1535,49 @@ test "sky storage format is RGBA16F without unrequested formatless access" {
         }
     }
     try testing.expectEqual(@as(usize, 1), storage_images);
+}
+
+// The cloud pass's push block, its own set at index 2 behind the frame and
+// scene sets, and the cloud textures at the scene set's slots.
+test "the cloud pass reads what the host pushes and binds" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    const parsed = try parse(arena.allocator(), reflectionFor("cloud_march"));
+    const push = find(parsed.parameters, "push") orelse return error.MissingCloudPushConstants;
+    try testing.expectEqualStrings("pushConstantBuffer", push.binding.kind);
+    try expectMirrors(gpu.CloudPass.PushConstants, try block(push));
+
+    for (gpu.CloudPass.bindings) |binding| {
+        const parameter = find(parsed.parameters, binding.name) orelse return error.MissingCloudBinding;
+        try testing.expectEqual(@as(u32, 2), parameter.binding.space);
+        try testing.expectEqual(binding.slot, parameter.binding.index);
+    }
+    for (gpu.cloud_map_bindings) |binding| {
+        const parameter = find(parsed.parameters, binding.name) orelse return error.MissingCloudTexture;
+        try testing.expectEqual(@as(u32, gpu.scene_set_index), parameter.binding.space);
+        try testing.expectEqual(binding.slot, parameter.binding.index);
+    }
+    const ggx = find(parsed.parameters, "ggx_environment") orelse return error.MissingGgxEnvironment;
+    try testing.expectEqual(@as(u32, gpu.scene_set_index), ggx.binding.space);
+    try testing.expectEqual(gpu.environment_bindings[1].slot, ggx.binding.index);
+}
+
+// The probe light pass's push block and its own set: the depth at slot 0 and
+// the field's two buffers at the slots the scene set gives them, in set 1
+// behind the frame set.
+test "the probe light pass reads what the host pushes and binds" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    const parsed = try parse(arena.allocator(), reflectionFor("probe_light"));
+    const push = find(parsed.parameters, "probe_light") orelse return error.MissingProbeLightPushConstants;
+    try testing.expectEqualStrings("pushConstantBuffer", push.binding.kind);
+    try expectMirrors(gpu.ProbeLight.PushConstants, try block(push));
+
+    for (gpu.ProbeLight.bindings) |binding| {
+        const parameter = find(parsed.parameters, binding.name) orelse return error.MissingProbeLightBinding;
+        try testing.expectEqual(@as(u32, 1), parameter.binding.space);
+        try testing.expectEqual(binding.slot, parameter.binding.index);
+    }
 }

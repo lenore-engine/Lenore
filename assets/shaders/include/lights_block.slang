@@ -46,6 +46,54 @@ struct Halo
     float wide_degrees;
 };
 
+// Mirrors `uniforms.Clouds`; what each field means is said there.
+struct Clouds
+{
+    float2 offset;
+    float period;
+    float cover;
+    float base;
+    float thickness;
+    float density;
+    float shape_period;
+    float3 sun;
+    float planet_radius;
+    float3 toward_sun;
+    uint frame;
+    float3 haze;
+    float detail_period;
+    float wisps;
+    float wisp_reach;
+    float fog_density;
+    float fog_height;
+    float2 wind;
+    float stretch;
+    float shear;
+};
+
+// Mirrors uniforms.HighClouds.
+struct HighClouds
+{
+    float2 offset;
+    float period;
+    float cover;
+    float altitude;
+    float cirrus_depth;
+    float sheet_depth;
+    float sheet;
+    float2 wind;
+    float macro_period;
+    float planet_radius;
+    float3 sun;
+    float padding_sun;
+    float3 haze;
+    float padding_haze;
+    float2 fibre_period;
+    float fibre_contrast;
+    float padding_fibres;
+    float4 bend[18];
+};
+
 struct LightsUbo
 {
     uint4 count; // x = live lights, yzw are the array's alignment
@@ -56,9 +104,12 @@ struct LightsUbo
     Ambient ambient;
     // Where the probes stand; `enabled` zero is no field.
     ProbeGridParams probe_grid;
-    // Mirrors `uniforms.Debug`: x is the `DebugView`, zero the shaded frame.
+    // Mirrors `uniforms.Debug`: x is the `DebugView`, zero the shaded frame;
+    // y the temporary `probe_test` bits.
     uint4 debug;
     Halo halo;
+    Clouds clouds;
+    HighClouds high_clouds;
 };
 
 [[vk::binding(2, 0)]] ConstantBuffer<LightsUbo> lights;
