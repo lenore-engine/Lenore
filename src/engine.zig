@@ -1727,6 +1727,7 @@ pub const Engine = struct {
             for (fit.view_proj[0..fit.layers], matrices[used..][0..fit.layers]) |from, *to| to.* = gpu.mat4(from);
             light.shadow_layer = used;
             light.shadow_texel_slope = fit.texel_slope;
+            light.shadow_near = fit.near;
             used += fit.layers;
         }
         if (used != self.local_layer_count or
@@ -2055,7 +2056,7 @@ pub const Engine = struct {
                 // block's strength is what the shader tests, so an absent sun is
                 // one value rather than a branch on both sides.
                 .sun_shadow = if (self.sun) |*sun| sunBlock(sun, look.sun_shadow, towardLight(look.lights[sun.index])) else .off,
-                .local_shadow = localShadowBlock(look.local_shadow),
+                .local_shadow = look.local_shadow,
                 .shadow_view_projections = self.local_matrices[0..self.local_layer_count],
                 // With the sky installed the environment cube holds it, so the
                 // reflections and the background take none of the ambient on
@@ -2570,14 +2571,6 @@ pub const Engine = struct {
         return .{ zm.loadArr4(m[0]), zm.loadArr4(m[1]), zm.loadArr4(m[2]), zm.loadArr4(m[3]) };
     }
 
-    // The look's settings with the layers' near plane, which is the fit's and
-    // not the caller's to choose.
-    fn localShadowBlock(settings: gpu.LocalShadowUniform) gpu.LocalShadowUniform {
-        var block = settings;
-        block.near = scene.local_shadow_near;
-        return block;
-    }
-
     // A block light as the fit takes it: position, axis, range and cone, which
     // is all a fit reads. Null for a kind with no local map.
     fn sceneLightOf(light: gpu.LightUniform) ?scene.Light {
@@ -2593,7 +2586,7 @@ pub const Engine = struct {
             } },
             .directional, .rect => return null,
         };
-        return .{ .colour = light.colour, .intensity = light.intensity, .kind = kind };
+        return .{ .colour = light.colour, .intensity = light.intensity, .kind = kind, .shadow_near = light.shadow_near };
     }
 
     // The framebuffer camera with this frame's sub-pixel offset applied to the

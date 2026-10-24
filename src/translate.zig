@@ -139,7 +139,7 @@ pub fn sceneLight(entry: gltf.importer.Light) scene.LightError!scene.Light {
             .outer_angle = if (source.spot) |cone| cone.outer_angle else std.math.pi / 4.0,
         }),
     };
-    return unplaced.placed(entry.world);
+    return (try unplaced.placed(entry.world)).withFixtureClearance(entry.fixture_clearance);
 }
 
 // A scene light in the layout the shader reads. The two types are separate
@@ -147,7 +147,7 @@ pub fn sceneLight(entry: gltf.importer.Light) scene.LightError!scene.Light {
 // device layout out of the module that has no device in it.
 pub fn packLight(light: scene.Light) gpu.LightUniform {
     const colour = [3]f32{ light.colour[0], light.colour[1], light.colour[2] };
-    return switch (light.kind) {
+    var uniform: gpu.LightUniform = switch (light.kind) {
         .directional => |direction| .directional(colour, light.intensity, .{
             direction[0], direction[1], direction[2],
         }),
@@ -162,6 +162,8 @@ pub fn packLight(light: scene.Light) gpu.LightUniform {
             .cos_outer = source.cos_outer,
         }),
     };
+    uniform.shadow_near = light.shadow_near;
+    return uniform;
 }
 
 // A document's lights in the block the shader reads, returned as the prefix of

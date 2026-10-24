@@ -28,6 +28,11 @@ struct Light
     // `half_extent` for its half length.
     float3 half_edge;
     float half_extent;
+    // The near plane the light's local shadow layers were baked from.
+    float shadow_near;
+    float padding_shadow_0;
+    float padding_shadow_1;
+    float padding_shadow_2;
 };
 
 // Windowed inverse-square falloff: pure 1/d^2 over most of the radius, reaching

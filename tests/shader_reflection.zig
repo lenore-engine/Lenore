@@ -297,6 +297,8 @@ test "the lights block is what the shaders read, field by field" {
         const lights = find(parsed.parameters, "lights") orelse return error.MissingLightsBlock;
         const contents = try block(lights);
         try expectMirrors(gpu.LightsUniform, contents);
+        const local = find(contents.fields, "local_shadow") orelse return error.MissingLocalShadow;
+        try expectMirrors(gpu.LocalShadowUniform, &local.type);
         const ambient = find(contents.fields, "ambient") orelse return error.MissingAmbient;
         try expectMirrors(gpu.AmbientUniform, &ambient.type);
         const high = find(contents.fields, "high_clouds") orelse return error.MissingHighClouds;

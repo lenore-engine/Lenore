@@ -516,3 +516,17 @@ test "the keys a text field navigates by cross with their modifiers" {
         .action = .press,
     } })).?);
 }
+
+test "document fixture clearance reaches the scene light and packed shadow near" {
+    var entry = documentLight(.spot, 5, zm.identity());
+    entry.fixture_clearance = 0.42;
+    const light = try lenore.sceneLight(entry);
+    try testing.expectApproxEqAbs(@as(f32, 0.43), light.shadow_near, 1e-6);
+    try testing.expectEqual(light.shadow_near, lenore.packLight(light).shadow_near);
+    var block: [gpu.max_lights]gpu.LightUniform = undefined;
+    const lights = lenore.packDocumentLights(&.{entry}, &block);
+    try testing.expectEqual(@as(usize, 1), lights.len);
+    try testing.expectEqual(light.shadow_near, lights[0].shadow_near);
+    entry.fixture_clearance = 0;
+    try testing.expectEqual(@as(f32, 0.025), (try lenore.sceneLight(entry)).shadow_near);
+}

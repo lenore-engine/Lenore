@@ -603,11 +603,10 @@ float shadowNoise(float2 pixel)
 }
 
 // The distance along a layer's axis a stored depth stands for. The layer is
-// zmath's `perspectiveFovRh` from the shared near plane to the light's range,
+// zmath's `perspectiveFovRh` from the light's near plane to its range,
 // so stored = f (z - n) / (z (f - n)) and this is its inverse.
-float layerDistance(float stored, float range)
+float layerDistance(float stored, float range, float near)
 {
-    const float near = lights.local_shadow.near;
     return near * range / (range - stored * (range - near));
 }
 
@@ -967,7 +966,7 @@ float localVisibility(Light light, float3 world_position, float3 geometric_norma
         {
             if (stored[k] < ndc.z)
             {
-                blockers += layerDistance(stored[k], light.range);
+                blockers += layerDistance(stored[k], light.range, light.shadow_near);
                 found += 1;
             }
         }

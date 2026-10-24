@@ -24,8 +24,7 @@ struct LocalShadow
     float normal_offset_texels;
     // World units; zero is a point light's hard edge.
     float source_radius;
-    // Every layer's near plane, for turning a stored depth into a distance.
-    float near;
+    float padding;
 };
 
 // Mirrors `uniforms.Ambient`: radiance from above and from below.
