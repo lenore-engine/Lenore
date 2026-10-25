@@ -165,3 +165,12 @@ test "no side scales away to nothing" {
     try testing.expectEqual(@as(u32, 1), scaled.width);
     try testing.expectEqual(@as(u32, 1), scaled.height);
 }
+
+test "box occlusion is off by default and the look borrows the configured boxes" {
+    const defaults: lenore.Look = .{};
+    try testing.expectEqual(@as(usize, 0), defaults.box_occlusion.boxes.len);
+    const boxes = [_]lenore.OccluderBox{.{ .min = .{ 0, 0, 0 }, .max = .{ 1, 1, 1 } }};
+    const look: lenore.Look = .{ .box_occlusion = .{ .boxes = &boxes, .radius = 1 } };
+    try testing.expectEqual(&boxes[0], &look.box_occlusion.boxes[0]);
+    try testing.expectEqual(@as(f32, 1), look.box_occlusion.radius);
+}

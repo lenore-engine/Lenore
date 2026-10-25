@@ -243,6 +243,7 @@ pub const Look = struct {
     // How much of that ambient reaches each pixel, estimated from the depth.
     // Off by default.
     ambient_occlusion: scene.AmbientOcclusionSettings = .{},
+    box_occlusion: gpu.BoxOcclusion = .{},
     background: gpu.Background = .clear,
     // Null runs no chain and composites none. Not a look with everything at
     // zero: that would still cost the chain.
@@ -2052,6 +2053,7 @@ pub const Engine = struct {
                 .joints = state.joints,
                 .previous_joints = state.previous_joints,
                 .lights = look.lights,
+                .box_occlusion = look.box_occlusion,
                 // Off unless a directional light was found and fitted. The
                 // block's strength is what the shader tests, so an absent sun is
                 // one value rather than a branch on both sides.
@@ -2742,7 +2744,6 @@ pub const Engine = struct {
             .pixels_per_unit = reconstruction.pixelsPerUnit(self.renderExtent().height),
             .radius = radius,
             .intensity = intensity,
-            .bias = settings.bias,
             .jitter = self.frame_jitter,
         };
     }

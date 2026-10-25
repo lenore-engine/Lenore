@@ -215,6 +215,7 @@ test "a spot light is placed by its node and keeps its cone ordered" {
 test "each light kind packs into its own lanes and zeroes the rest" {
     const directional = lenore.packLight(try .directional(.{ 0.25, 0.5, 0.75 }, 2, .{ 0, 0, -1 }));
     try testing.expectEqual(gpu.LightUniform.Kind.directional, directional.kind);
+    try testing.expectEqual(@as(u32, 0), directional.clip_enabled);
     try testing.expectEqual(@as(f32, 0.25), directional.colour[0]);
     try testing.expectEqual(@as(f32, 0.75), directional.colour[2]);
     try testing.expectEqual(@as(f32, 2), directional.intensity);
@@ -226,6 +227,7 @@ test "each light kind packs into its own lanes and zeroes the rest" {
 
     const point = lenore.packLight(try .point(.{ 1, 1, 1 }, 4, .{ 3, 6, 9 }, 12));
     try testing.expectEqual(gpu.LightUniform.Kind.point, point.kind);
+    try testing.expectEqual(@as(u32, 0), point.clip_enabled);
     try testing.expectEqual([3]f32{ 3, 6, 9 }, point.position);
     try testing.expectEqual(@as(f32, 12), point.range);
     try testing.expectEqual(@as(f32, 0), point.cos_outer);
@@ -238,6 +240,7 @@ test "each light kind packs into its own lanes and zeroes the rest" {
         .outer_angle = 0.5,
     }));
     try testing.expectEqual(gpu.LightUniform.Kind.spot, spot.kind);
+    try testing.expectEqual(@as(u32, 0), spot.clip_enabled);
     try testing.expectEqual([3]f32{ -1, -2, -3 }, spot.position);
     try testing.expectEqual(@as(f32, 1), spot.direction[0]);
     // Not the same number as the point light's above, so a range read from the
@@ -262,6 +265,7 @@ test "a rejected light is dropped and the rest of the document still draws" {
 
     var block: [gpu.max_lights]gpu.LightUniform = undefined;
     const live = lenore.packDocumentLights(&document, &block);
+    for (live) |light| try testing.expectEqual(@as(u32, 0), light.clip_enabled);
 
     try testing.expectEqual(@as(usize, 2), live.len);
     // The survivors close the gap rather than leaving a hole where the
@@ -282,6 +286,7 @@ test "a document with more lights than the block holds fills it and stops" {
 
     var block: [gpu.max_lights]gpu.LightUniform = undefined;
     const live = lenore.packDocumentLights(&document, &block);
+    for (live) |light| try testing.expectEqual(@as(u32, 0), light.clip_enabled);
 
     try testing.expectEqual(@as(usize, gpu.max_lights), live.len);
     try testing.expectEqual(@as(f32, 1), live[0].intensity);

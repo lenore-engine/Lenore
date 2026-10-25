@@ -93,6 +93,23 @@ struct HighClouds
     float4 bend[18];
 };
 
+static const uint max_occluders = 32;
+
+struct OccluderBox
+{
+    float3 min;
+    float padding_min;
+    float3 max;
+    float padding_max;
+};
+
+struct BoxOcclusionParams
+{
+    uint count;
+    float radius;
+    uint2 padding;
+};
+
 struct LightsUbo
 {
     uint4 count; // x = live lights, yzw are the array's alignment
@@ -109,6 +126,8 @@ struct LightsUbo
     Halo halo;
     Clouds clouds;
     HighClouds high_clouds;
+    BoxOcclusionParams box_occlusion;
+    OccluderBox occluders[max_occluders];
 };
 
 [[vk::binding(2, 0)]] ConstantBuffer<LightsUbo> lights;

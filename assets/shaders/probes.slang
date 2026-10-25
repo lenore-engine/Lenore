@@ -118,6 +118,7 @@ float3 directIrradiance(float3 position, float3 normal)
     for (uint i = 0; i < update.light_count; ++i)
     {
         const Light light = probe_lights[i];
+        if (outsideClip(light, position)) continue;
         float3 to_light;
         float limit;
         float attenuation = 1.0;

@@ -1525,6 +1525,7 @@ float4 shade(Varying varying, float4 vertex_colour, bool front_facing)
     for (uint index = 0; index < live; ++index)
     {
         const Light light = lights.lights[index];
+        if (outsideClip(light, varying.world_position)) continue;
 
         // Toward the source, which is the direction a dot against the normal
         // wants. The light's own direction is the way it travels.

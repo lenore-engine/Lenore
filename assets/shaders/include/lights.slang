@@ -30,10 +30,21 @@ struct Light
     float half_extent;
     // The near plane the light's local shadow layers were baked from.
     float shadow_near;
-    float padding_shadow_0;
+    uint clip_enabled;
     float padding_shadow_1;
     float padding_shadow_2;
+    float3 clip_min;
+    float padding_clip_min;
+    float3 clip_max;
+    float padding_clip_max;
 };
+
+// Keep surfaces on a box face lit despite small position errors.
+bool outsideClip(Light light, float3 position)
+{
+    return light.clip_enabled != 0 &&
+        (any(position < light.clip_min - 0.02) || any(position > light.clip_max + 0.02));
+}
 
 // Windowed inverse-square falloff: pure 1/d^2 over most of the radius, reaching
 // exactly zero at `range` instead of being cut there.

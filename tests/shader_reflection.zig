@@ -303,6 +303,12 @@ test "the lights block is what the shaders read, field by field" {
         try expectMirrors(gpu.AmbientUniform, &ambient.type);
         const high = find(contents.fields, "high_clouds") orelse return error.MissingHighClouds;
         try expectMirrors(gpu.HighClouds, &high.type);
+        const occlusion = find(contents.fields, "box_occlusion") orelse return error.MissingBoxOcclusion;
+        try expectMirrors(gpu.BoxOcclusionParams, &occlusion.type);
+        const boxes = find(contents.fields, "occluders") orelse return error.MissingOccluders;
+        try testing.expectEqual(gpu.max_occluders, boxes.type.elementCount);
+        try testing.expectEqual(@sizeOf(gpu.OccluderBox), boxes.binding.elementStride);
+        try expectMirrors(gpu.OccluderBox, boxes.type.elementType orelse return error.MissingOccluderType);
     }
 }
 
@@ -493,9 +499,8 @@ test "a light is the element the shader's array steps through" {
     const array = find((try block(lights)).fields, "lights") orelse return error.MissingLightArray;
 
     // The stride is what the block's own length cannot catch: a record shorter
-    // than the shader's element still fits inside the array's thousand and
-    // twenty-four bytes, and every light after the first is then read from the
-    // wrong offset.
+    // than the shader's element still fits inside the block, and every light
+    // after the first is then read from the wrong offset.
     try testing.expectEqual(
         @as(u32, @intCast(@sizeOf(gpu.LightUniform))),
         array.binding.elementStride,
@@ -1437,6 +1442,10 @@ test "the probe update reads what the host pushes and binds" {
     defer arena.deinit();
 
     const parsed = try parse(arena.allocator(), reflectionFor("probes"));
+    const lights = find(parsed.parameters, "probe_lights") orelse return error.MissingLightArray;
+    const element = lights.type.resultType orelse return error.NotAStructuredBuffer;
+    try expectMirrors(gpu.LightUniform, element);
+    try testing.expectEqual(@as(u32, @sizeOf(gpu.LightUniform)), try uniformSize(element));
     const push = find(parsed.parameters, "update") orelse return error.MissingProbePushConstants;
     try testing.expectEqualStrings("pushConstantBuffer", push.binding.kind);
     const contents = try block(push);

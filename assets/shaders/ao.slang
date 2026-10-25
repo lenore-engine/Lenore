@@ -2,14 +2,33 @@
 // estimated from the camera depth the prepass stored, at half the target's
 // resolution, and then blurred along each axis with the depth as the guide.
 //
-// The estimator is the obscurance of McGuire, Mara and Luebke, "Scalable
-// Ambient Obscurance", HPG 2012: samples on a spiral around the point, each
-// counted by how much it lies above the point's tangent plane and falling off
-// to nothing at the radius. So is the depth it reads, their section 2.2: the
-// distance in front of the eye at half resolution, and a chain of levels
-// below it, so that a tap far out on the disk reads a coarser level and the
-// taps of one pixel stay close in memory. Without the chain a wall close to
-// the eye spreads twelve taps over hundreds of texels.
+// GTAO: Jimenez, Wu, Pesce and Jarabo, "Practical Realtime Strategies for
+// Accurate Indirect Occlusion", 2016, equations 5-8. Each slice searches both
+// horizons and integrates cosine-weighted visibility with the projected normal,
+// following Intel's XeGTAO_MainPass. The distance chain is McGuire, Mara and
+// Luebke, "Scalable Ambient Obscurance", HPG 2012, section 2.2: distant taps
+// read coarser levels so the twelve samples stay close in memory near a wall.
+//
+// XeGTAO portions: Copyright (C) 2016-2021, Intel Corporation.
+// MIT License
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 //
 // Five entry points share one vertex stage, one set and one push block:
 // `distanceMain` writes level zero of the chain from the camera depth,
@@ -37,7 +56,6 @@ struct AoPushConstants
     float pixels_per_unit;
 
     float intensity;
-    float bias;
 
     // The blur's step, one texel along X or along Y.
     float2 direction;
@@ -156,11 +174,11 @@ float tapDistance(float2 uv, float pixels, int2 base, int levels)
     return distances.Load(int3(clamp(texel, int2(0, 0), last), level)).r;
 }
 
-static const uint sample_count = 12;
-// Turns of the spiral the samples are spread over, so neighbouring samples are
-// not neighbours in angle. Coprime with the count.
-static const float spiral_turns = 7.0;
-static const float two_pi = 6.28318530718;
+static const uint slice_count = 2;
+static const uint steps_per_side = 3;
+static const float pi = 3.14159265359;
+// XeGTAO.h's default falloff range; the rest of the radius has full weight.
+static const float falloff_share = 0.615;
 
 // Below this many pixels the whole disk sits inside the point's own texel and
 // the samples would only read the point itself back.
@@ -191,34 +209,71 @@ float4 occlusionMain(Varying varying) : SV_Target
     const float disk = ao.radius * ao.pixels_per_unit / distance;
     if (disk < min_disk_pixels) return float4(1.0, 1.0, 1.0, 1.0);
 
-    const float radius_squared = ao.radius * ao.radius;
-    // In world units squared, a hundredth of the radius's square, so a sample
-    // almost on the point cannot divide by almost nothing.
-    const float epsilon = 0.01 * radius_squared;
-    const float bias = ao.bias * distance;
-    const float spin = interleavedGradientNoise(varying.position.xy) * two_pi;
+    const float3 view = normalize(-centre);
+    const float noise_slice = interleavedGradientNoise(varying.position.xy);
+    const float noise_step = interleavedGradientNoise(varying.position.xy + float2(19.0, 47.0));
+    const float falloff_range = ao.radius * falloff_share;
+    // XeGTAO's minimum step keeps the rounded offset off the centre texel.
+    const float min_step = 1.3 / disk;
 
-    float sum = 0.0;
-    for (uint i = 0; i < sample_count; ++i)
+    float visibility = 0.0;
+    for (uint slice = 0; slice < slice_count; ++slice)
     {
-        const float alpha = (float(i) + 0.5) / float(sample_count);
-        const float angle = alpha * spiral_turns * two_pi + spin;
-        const float2 offset = float2(cos(angle), sin(angle)) * (alpha * disk);
-        const float2 uv = varying.uv + offset * ao.texel;
-        const float3 v = viewPoint(uv, tapDistance(uv, alpha * disk, base, int(levels))) - centre;
-        const float vv = dot(v, v);
-        const float vn = dot(v, normal);
-        // Zero at the radius and beyond, so a far surface behind the point
-        // does not darken it.
-        const float falloff = max(radius_squared - vv, 0.0);
-        sum += falloff * falloff * falloff * max((vn - bias) / (vv + epsilon), 0.0);
+        const float angle = (float(slice) + noise_slice) * pi / float(slice_count);
+        const float3 direction = float3(cos(angle), sin(angle), 0.0);
+        const float2 screen_direction = float2(direction.x, -direction.y);
+
+        // Paper equation 8, XeGTAO_MainPass: project the normal into the plane
+        // of this slice and the view, keeping its length as the slice weight.
+        const float3 ortho = direction - dot(direction, view) * view;
+        const float3 axis = normalize(cross(ortho, view));
+        const float3 projected_normal = normal - axis * dot(normal, axis);
+        const float projected_length = length(projected_normal);
+        // A normal perpendicular to the slice gives zero cosine weight. The
+        // slice still counts in the average; avoid dividing by its zero length.
+        if (projected_length < 1.0e-6) continue;
+        const float cos_normal = saturate(dot(projected_normal, view) / projected_length);
+        const float n = sign(dot(ortho, projected_normal)) * acos(cos_normal);
+
+        // Start at the normal's tangent horizons. Falloff blends each sample's
+        // cosine back to this low horizon, as in XeGTAO, before taking the max.
+        const float2 low_horizon = float2(cos(n + pi * 0.5), cos(n - pi * 0.5));
+        float2 horizon = low_horizon;
+        for (uint step = 0; step < steps_per_side; ++step)
+        {
+            const float step_noise = frac(noise_step + float(slice + step * steps_per_side) * 0.61803398875);
+            float s = (float(step) + step_noise) / float(steps_per_side);
+            // XeGTAO's default distribution power is two.
+            s = s * s + min_step;
+            const float pixels = s * disk;
+            const float2 offset = round(screen_direction * pixels) * ao.texel;
+            for (uint side = 0; side < 2; ++side)
+            {
+                const float2 uv = varying.uv + (side == 0 ? offset : -offset);
+                if (any(uv < 0.0) || any(uv > 1.0)) continue;
+                const float tap = tapDistance(uv, pixels, base, int(levels));
+                if (tap >= background_distance) continue;
+                const float3 delta = viewPoint(uv, tap) - centre;
+                const float sample_distance = length(delta);
+                if (sample_distance == 0.0) continue;
+                const float weight = saturate((ao.radius - sample_distance) / falloff_range);
+                const float sample_cos = dot(delta / sample_distance, view);
+                horizon[side] = max(horizon[side], lerp(low_horizon[side], sample_cos, weight));
+            }
+        }
+
+        // Paper equation 7, XeGTAO's iarc0 + iarc1: the analytic inner
+        // integral on either side of the view vector, with signed horizons.
+        const float h0 = -acos(clamp(horizon.y, -1.0, 1.0));
+        const float h1 = acos(clamp(horizon.x, -1.0, 1.0));
+        const float sin_normal = sin(n);
+        const float arc0 = (cos_normal + 2.0 * h0 * sin_normal - cos(2.0 * h0 - n)) * 0.25;
+        const float arc1 = (cos_normal + 2.0 * h1 * sin_normal - cos(2.0 * h1 - n)) * 0.25;
+        visibility += projected_length * (arc0 + arc1);
     }
 
-    // The falloff's cube is up to the radius to the sixth, so dividing by it
-    // keeps the scale of `intensity` independent of the radius; five is the
-    // normalization the paper's estimator carries.
-    const float scale = 5.0 * ao.intensity / (radius_squared * radius_squared * radius_squared * float(sample_count));
-    const float visibility = saturate(1.0 - sum * scale);
+    // XeGTAO's FinalValuePower, with unit intensity leaving the integral as is.
+    visibility = pow(saturate(visibility / float(slice_count)), ao.intensity);
     return float4(visibility, visibility, visibility, 1.0);
 }
 
