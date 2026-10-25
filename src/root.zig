@@ -39,6 +39,8 @@ pub const FsrLook = engine.FsrLook;
 pub const FsrTuning = engine.FsrTuning;
 pub const fsr_available = engine.fsr_available;
 pub const IndirectSource = engine.IndirectSource;
+pub const ProbeRay = @import("lenore-gpu").ProbeRay;
+pub const ProbeCoefficients = @import("lenore-gpu").ProbeCoefficients;
 pub const IndirectSettings = engine.IndirectSettings;
 pub const Hooks = engine.Hooks;
 
@@ -154,3 +156,5 @@ pub const LevelError = level.LevelError;
 pub const LevelTimings = level.Timings;
 pub const decoded_slots = images.decoded_slots;
 pub const imageIndex = images.imageIndex;
+
+pub const ProbeInspection = @import("lenore-gpu").ProbeInspection;

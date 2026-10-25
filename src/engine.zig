@@ -320,6 +320,8 @@ pub const IndirectSettings = struct {
     hysteresis: f32 = 0.98,
     // How far a ray looks before it counts as leaving the scene, in metres.
     max_distance: f32 = 60,
+    // Maximum Rec. 709 luminance returned by one probe ray.
+    max_ray_radiance: f32 = std.math.inf(f32),
 };
 
 // The directional light the sun's shadow cascades are fitted to, and the
@@ -655,6 +657,11 @@ pub const Engine = struct {
     // How long the last `buildIndirect` took on the host, waiting for the
     // device included: the acceleration structures and every settle update.
     indirect_build_ns: u64,
+    // One sentinel after the last source also bounds primitive lookups.
+    indirect_source_offsets: []usize,
+    indirect_lights: [gpu.max_lights]gpu.LightUniform,
+    indirect_light_count: usize,
+    indirect_lighting: gpu.Probes.Lighting,
 
     frame_clock: FrameClock,
     // Where the host time of a frame went and how fast the frames came. A
@@ -678,6 +685,10 @@ pub const Engine = struct {
     // metered frame has come back, and null for good in a run that does not
     // meter.
     last_meter: ?gpu.MeterCells,
+    last_probe_inspection: ?gpu.ProbeInspection = null,
+    probe_inspection_generation: u64 = 0,
+    probe_inspection_requested: bool = false,
+
     // Which bank of `sky_table_keys` the installed sky's tables are held
     // under, and the split-sum table, built once; null until `setAtmosphere`.
     sky_keys: ?u1,
@@ -691,6 +702,10 @@ pub const Engine = struct {
     // happened either way.
     recorded_frames: u64,
     presented_frames: u64,
+
+    pub fn requestProbeInspection(self: *Engine) void {
+        if (self.probe_grid.enabled != 0) self.probe_inspection_requested = true;
+    }
 
     // Initialization is in place because native callbacks retain &self.input.
     // The engine must not move after the window captures that address.
@@ -1045,6 +1060,9 @@ pub const Engine = struct {
         self.gpu_timer = null;
         self.last_gpu = null;
         self.last_meter = null;
+        self.last_probe_inspection = null;
+        self.probe_inspection_generation = 0;
+        self.probe_inspection_requested = false;
         self.sky_keys = null;
         self.sky_brdf = null;
         self.cloud_bank = null;
@@ -1087,6 +1105,9 @@ pub const Engine = struct {
         self.indirect_settings = undefined;
         self.indirect_completion = null;
         self.indirect_build_ns = 0;
+        self.indirect_source_offsets = &.{};
+        self.indirect_light_count = 0;
+        self.indirect_lighting = .{ .lights = &.{} };
         self.frame_clock = .start(self.clock);
         self.metrics = .init(options.fps_window_ns);
         self.recorded_frames = 0;
@@ -1106,6 +1127,7 @@ pub const Engine = struct {
         switch (self.init_phase) {
             .renderer => {
                 if (self.probe_field) |*field| field.deinit();
+                self.allocator.free(self.indirect_source_offsets);
                 if (self.gpu_timer) |*timer| timer.deinit(&self.context);
                 self.materials.deinit();
                 if (comptime fsr_available) {
@@ -1458,13 +1480,14 @@ pub const Engine = struct {
     // and the field updated `settings.iterations` times before this returns.
     // Call it after `install`. The light slice is consumed before returning.
     //
-    // Every mesh of every source is taken as static, at its model's
+    // Non-fixture meshes of every source are taken as static, at the model's
     // placement composed with the source's matrix, and lit by its material's
     // base colour factor: textures are not sampled by the update.
     pub fn buildIndirect(self: *Engine, sources: []const IndirectSource, settings: IndirectSettings, lighting: gpu.Probes.Lighting) !void {
         if (settings.iterations == 0 or settings.warm_iterations == 0 or settings.max_probes_per_frame == 0 or
             !std.math.isFinite(settings.hysteresis) or settings.hysteresis < 0 or settings.hysteresis >= 1 or
-            !std.math.isFinite(settings.max_distance) or settings.max_distance <= 0) return error.InvalidIndirectSettings;
+            !std.math.isFinite(settings.max_distance) or settings.max_distance <= 0 or
+            std.math.isNan(settings.max_ray_radiance) or settings.max_ray_radiance < 0) return error.InvalidIndirectSettings;
         const started = self.clock.now();
         const grid_fit = try scene.probe_grid.ProbeGrid.fit(settings.bounds, settings.spacing);
         const grid: gpu.ProbeGridUniform = .{
@@ -1476,13 +1499,22 @@ pub const Engine = struct {
 
         var triangle_count: usize = 0;
         for (sources) |source| {
-            for (source.model.meshes) |mesh| triangle_count += if (mesh.indices.len > 0) mesh.indices.len / 3 else mesh.vertices.len / 3;
+            // A fixture sits centimetres from its light; a probe ray landing
+            // on it carries that light at 1/d^2.
+            for (source.model.meshes) |mesh| {
+                if (mesh.fixture) continue;
+                triangle_count += if (mesh.indices.len > 0) mesh.indices.len / 3 else mesh.vertices.len / 3;
+            }
         }
         const triangles = try self.allocator.alloc(gpu.Probes.Triangle, triangle_count);
         defer self.allocator.free(triangles);
+        const offsets = try self.allocator.alloc(usize, sources.len + 1);
+        errdefer self.allocator.free(offsets);
         var written: usize = 0;
-        for (sources) |source| {
+        for (sources, 0..) |source, source_index| {
+            offsets[source_index] = written;
             for (source.model.meshes) |mesh| {
+                if (mesh.fixture) continue;
                 const colour = source.model.materials[mesh.material].factors.base_colour;
                 const corners = if (mesh.indices.len > 0) mesh.indices.len else mesh.vertices.len;
                 var corner: usize = 0;
@@ -1500,6 +1532,8 @@ pub const Engine = struct {
             }
         }
 
+        offsets[sources.len] = written;
+
         var field = try gpu.ProbeField.init(
             &self.context,
             &self.memory,
@@ -1512,6 +1546,7 @@ pub const Engine = struct {
         errdefer field.deinit();
         var key = lighting;
         key.max_distance = settings.max_distance;
+        key.max_ray_radiance = settings.max_ray_radiance;
         try field.settle(self.setup_pool.handle, key, settings.iterations, settings.hysteresis, .cold);
         field.shown_alone = true;
 
@@ -1519,6 +1554,8 @@ pub const Engine = struct {
         try self.context.waitIdle();
         self.dropIndirect();
         self.probe_field = field;
+        self.indirect_source_offsets = offsets;
+        self.rememberIndirectLighting(key);
         self.renderer.setProbeField(&self.probe_field.?);
         self.probe_grid = grid;
         self.indirect_settings = settings;
@@ -1545,10 +1582,12 @@ pub const Engine = struct {
         const settings = self.indirect_settings;
         var key = lighting;
         key.max_distance = settings.max_distance;
+        key.max_ray_radiance = settings.max_ray_radiance;
         const updates = if (mode == .cold) settings.iterations else settings.warm_iterations;
         const started = self.clock.now();
         try field.settle(self.setup_pool.handle, key, updates, settings.hysteresis, mode);
         self.indirect_completion = null;
+        self.rememberIndirectLighting(key);
         log.info("indirect settled ({t}): {d} updates, {d:.2} s", .{
             mode,
             updates,
@@ -1563,7 +1602,37 @@ pub const Engine = struct {
         const field = if (self.probe_field) |*field| field else return error.NoIndirectField;
         var key = lighting;
         key.max_distance = self.indirect_settings.max_distance;
+        key.max_ray_radiance = self.indirect_settings.max_ray_radiance;
         try field.prepare(key, self.indirect_settings.warm_iterations, self.indirect_settings.hysteresis);
+        self.rememberIndirectLighting(key);
+    }
+
+    fn rememberIndirectLighting(self: *Engine, lighting: gpu.Probes.Lighting) void {
+        @memcpy(self.indirect_lights[0..lighting.lights.len], lighting.lights);
+        self.indirect_light_count = lighting.lights.len;
+        self.indirect_lighting = lighting;
+        self.indirect_lighting.lights = &.{};
+    }
+
+    pub fn inspectProbeRays(self: *Engine, probe: u32, out: []gpu.ProbeRay) !usize {
+        const field = if (self.probe_field) |*field| field else return error.NoIndirectField;
+        var lighting = self.indirect_lighting;
+        lighting.lights = self.indirect_lights[0..self.indirect_light_count];
+        return field.inspectRays(self.setup_pool.handle, probe, lighting, out);
+    }
+
+    pub fn inspectProbeCoefficients(self: *Engine, probe: u32) !gpu.Probes.ProbeCoefficients {
+        const field = if (self.probe_field) |*field| field else return error.NoIndirectField;
+        return field.inspectCoefficients(self.setup_pool.handle, probe);
+    }
+
+    pub fn indirectSourceOf(self: *const Engine, primitive: u32) ?usize {
+        const offsets = self.indirect_source_offsets;
+        if (offsets.len < 2 or primitive >= offsets[offsets.len - 1]) return null;
+        for (offsets[1..], 0..) |end, i| {
+            if (primitive < end) return i;
+        }
+        return null;
     }
 
     // The prepared key is finished on the device and may be promoted.
@@ -1586,6 +1655,8 @@ pub const Engine = struct {
             field.deinit();
             self.probe_field = null;
         }
+        self.allocator.free(self.indirect_source_offsets);
+        self.indirect_source_offsets = &.{};
         self.probe_grid = .none;
         self.indirect_completion = null;
     }
@@ -1918,6 +1989,10 @@ pub const Engine = struct {
             // dispatch has completed and nothing has overwritten its buffer yet.
             // A slot no metered frame has reached answers null on its own.
             self.last_meter = self.renderer.meterCells(self.frame_index);
+            if (self.renderer.probeInspection(self.frame_index)) |inspection| {
+                self.last_probe_inspection = inspection;
+                self.probe_inspection_generation +%= 1;
+            }
             self.metrics.record(.wait, phase.split());
 
             // An acquire that fails this way has signalled nothing and consumed
@@ -2168,7 +2243,8 @@ pub const Engine = struct {
             self.renderer.recordProbeLight(commands, self.frame_index, if (self.probe_grid.enabled != 0) .{
                 .inverse_view_projection = gpu.mat4(zm.inverse(zmatOf(frame_camera.block.view_projection))),
                 .eye = eye,
-            } else null);
+            } else null, self.probe_inspection_requested);
+            self.probe_inspection_requested = false;
             self.mark(commands, .probe_light, .end);
 
             // The cloud layer, for the background to read. With no last

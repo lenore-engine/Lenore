@@ -110,6 +110,7 @@ pub const probe_light: gpu.ProbeLightShader = .{
     .spirv = gpu.spirvWords(@embedFile("probe_light")),
     .vertex_entry = "vertexMain",
     .fragment_entry = "probeLightMain",
+    .inspect_entry = "probeInspectMain",
 };
 
 // The low cloud layer: a march at one pixel of each 4x4 block a frame, then a
@@ -129,6 +130,7 @@ pub const probes: gpu.ProbesShader = .{
     .spirv = gpu.spirvWords(@embedFile("probes")),
     .update_entry = "updateMain",
     .blend_entry = "blendMain",
+    .rays_entry = "probeRaysMain",
 };
 
 // The overlay: a two-dimensional draw list composited onto the presentable
@@ -315,6 +317,7 @@ pub const all = [_]Module{
         .entry_points = &.{
             .{ .name = probe_light.vertex_entry, .stage = .vertex },
             .{ .name = probe_light.fragment_entry, .stage = .fragment },
+            .{ .name = probe_light.inspect_entry, .stage = .compute },
         },
     },
     .{
@@ -334,6 +337,7 @@ pub const all = [_]Module{
         .entry_points = &.{
             .{ .name = probes.update_entry, .stage = .compute },
             .{ .name = probes.blend_entry, .stage = .compute },
+            .{ .name = probes.rays_entry, .stage = .compute },
         },
     },
     .{

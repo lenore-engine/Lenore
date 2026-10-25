@@ -208,7 +208,14 @@ struct ProbeLookup
     float visible;
 };
 
-ProbeLookup lookUpProbes(ProbeGridParams grid, float3 position, float3 normal, float3 to_eye, float3 direction)
+struct ProbeCoordinates
+{
+    float3 biased;
+    uint3 base;
+    float3 fraction;
+};
+
+ProbeCoordinates probeCoordinates(ProbeGridParams grid, float3 position, float3 normal, float3 to_eye)
 {
     // Off the surface mostly along its normal. A bias mostly toward the eye,
     // as DDGI weights it, moved the point under a table out from under it at a
@@ -224,53 +231,120 @@ ProbeLookup lookUpProbes(ProbeGridParams grid, float3 position, float3 normal, f
     const float3 fraction = clamped - cell;
     const uint3 base = uint3(cell);
 
+    ProbeCoordinates result;
+    result.biased = biased;
+    result.base = base;
+    result.fraction = fraction;
+    return result;
+}
+
+struct ProbeCorner
+{
+    uint3 cell;
+    uint probe;
+    float3 position;
+    float backface_share;
+    uint skipped;
+    float wrap;
+    float mean_distance;
+    float variance;
+    float distance;
+    float chebyshev;
+    float crushed;
+    float trilinear;
+    float weight;
+    float3 irradiance;
+    float3 along;
+    float visible;
+    float4 coefficient_0;
+};
+
+ProbeCorner probeCorner(ProbeGridParams grid, float3 position, float3 normal, float3 direction, ProbeCoordinates coordinates, uint corner)
+{
+    ProbeCorner result = (ProbeCorner)0;
+    const uint3 base = coordinates.base;
+    const float3 biased = coordinates.biased;
+    const float3 fraction = coordinates.fraction;
+    const uint3 offset = uint3(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
+    const uint probe = probeIndex(grid, base + offset);
+    // Inside a wall or a prop: it sees backfaces, and its light and its
+    // distances describe nothing a point outside it receives.
+    result.cell = base + offset;
+    result.probe = probe;
+    result.position = grid.origin + float3(base + offset) * grid.spacing;
+    result.coefficient_0 = probeCoefficient(probe * probe_sh_count);
+    result.backface_share = result.coefficient_0.w;
+    // Rejected corners retain their identity and stored coefficient; terms
+    // the lookup never evaluates remain zero.
+    if ((probe_test & probe_test_validity) == 0 && result.backface_share > probe_invalid_share)
+    {
+        result.skipped = 1;
+        return result;
+    }
+    const float3 probe_position = grid.origin + float3(base + offset) * grid.spacing;
+
+    // A probe behind the surface lights it less, smoothly, rather than
+    // being cut off where the normal turns away.
+    const float3 to_probe = normalize(probe_position - position);
+    const float wrap = (dot(to_probe, normal) + 1.0) * 0.5;
+    float weight = wrap * wrap + 0.2;
+
+    result.wrap = weight;
+
+    // How likely the probe sees the lookup point: past its mean hit
+    // distance in that direction, by Chebyshev's inequality on the
+    // variance.
+    const float3 from_probe = biased - probe_position;
+    const float distance = length(from_probe);
+    const float2 moments = probeMoments(probe, from_probe / max(distance, 1.0e-4));
+    result.distance = distance;
+    result.mean_distance = moments.x;
+    result.variance = abs(moments.y - moments.x * moments.x);
+    result.chebyshev = 1.0;
+    if ((probe_test & probe_test_chebyshev) == 0 && distance > moments.x)
+    {
+        const float variance = abs(moments.y - moments.x * moments.x);
+        const float excess = distance - moments.x;
+        const float chebyshev = variance / (variance + excess * excess);
+        result.chebyshev = max(chebyshev * chebyshev * chebyshev, 0.05);
+        weight *= result.chebyshev;
+    }
+
+    // Below a fifth, fall off as the cube, so a nearly invisible probe is
+    // almost absent rather than contributing its last few percent. On the
+    // visibility alone, before the trilinear weight, as RTXGI's
+    // `DDGIGetVolumeIrradiance` (rtxgi-sdk/shaders/ddgi/Irradiance.hlsl)
+    // orders it: crushed after it, every weight of a cell's eight is
+    // under the threshold near its centre (0.5^3), and the cube turns the
+    // interpolation into the nearest probe, a flat square round each.
+    const float threshold = 0.2;
+    if (weight < threshold) weight *= weight * weight / (threshold * threshold);
+
+    result.crushed = weight;
+    const float3 trilinear = lerp(1.0 - fraction, fraction, float3(offset));
+    weight *= trilinear.x * trilinear.y * trilinear.z;
+
+    const ProbeSample sample = probeSample(probe, normal, direction);
+    result.trilinear = trilinear.x * trilinear.y * trilinear.z;
+    result.weight = weight;
+    result.irradiance = sample.irradiance;
+    result.along = sample.along;
+    result.visible = sample.visible;
+    return result;
+}
+
+ProbeLookup lookUpProbes(ProbeGridParams grid, float3 position, float3 normal, float3 to_eye, float3 direction)
+{
+    const ProbeCoordinates coordinates = probeCoordinates(grid, position, normal, to_eye);
     float3 total = float3(0.0, 0.0, 0.0);
     float3 along = float3(0.0, 0.0, 0.0);
     float visible = 0.0;
     float weight_sum = 0.0;
     for (uint corner = 0; corner < 8; ++corner)
     {
-        const uint3 offset = uint3(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
-        const uint probe = probeIndex(grid, base + offset);
-        // Inside a wall or a prop: it sees backfaces, and its light and its
-        // distances describe nothing a point outside it receives.
-        if ((probe_test & probe_test_validity) == 0 && probeCoefficient(probe * probe_sh_count).w > probe_invalid_share) continue;
-        const float3 probe_position = grid.origin + float3(base + offset) * grid.spacing;
-
-        // A probe behind the surface lights it less, smoothly, rather than
-        // being cut off where the normal turns away.
-        const float3 to_probe = normalize(probe_position - position);
-        const float wrap = (dot(to_probe, normal) + 1.0) * 0.5;
-        float weight = wrap * wrap + 0.2;
-
-        // How likely the probe sees the lookup point: past its mean hit
-        // distance in that direction, by Chebyshev's inequality on the
-        // variance.
-        const float3 from_probe = biased - probe_position;
-        const float distance = length(from_probe);
-        const float2 moments = probeMoments(probe, from_probe / max(distance, 1.0e-4));
-        if ((probe_test & probe_test_chebyshev) == 0 && distance > moments.x)
-        {
-            const float variance = abs(moments.y - moments.x * moments.x);
-            const float excess = distance - moments.x;
-            const float chebyshev = variance / (variance + excess * excess);
-            weight *= max(chebyshev * chebyshev * chebyshev, 0.05);
-        }
-
-        // Below a fifth, fall off as the cube, so a nearly invisible probe is
-        // almost absent rather than contributing its last few percent. On the
-        // visibility alone, before the trilinear weight, as RTXGI's
-        // `DDGIGetVolumeIrradiance` (rtxgi-sdk/shaders/ddgi/Irradiance.hlsl)
-        // orders it: crushed after it, every weight of a cell's eight is
-        // under the threshold near its centre (0.5^3), and the cube turns the
-        // interpolation into the nearest probe, a flat square round each.
-        const float threshold = 0.2;
-        if (weight < threshold) weight *= weight * weight / (threshold * threshold);
-
-        const float3 trilinear = lerp(1.0 - fraction, fraction, float3(offset));
-        weight *= trilinear.x * trilinear.y * trilinear.z;
-
-        const ProbeSample sample = probeSample(probe, normal, direction);
+        const ProbeCorner sample = probeCorner(grid, position, normal, direction, coordinates, corner);
+        if (sample.skipped != 0) continue;
+        const float weight = sample.weight;
         total += sample.irradiance * weight;
         along += sample.along * weight;
         visible += sample.visible * weight;
@@ -312,12 +386,17 @@ float3 interpolateProbes(ProbeGridParams grid, float3 position, float3 normal, f
 // past it, giving way over the same spacing to the open world, which sees
 // all of the environment and holds `open` along the direction and
 // `open_along` along the reflection.
-ProbeLookup sampleProbeReflection(ProbeGridParams grid, float3 position, float3 normal, float3 to_eye, float3 direction, float3 open, float3 open_along)
+float probeFadeShare(ProbeGridParams grid, float3 position)
 {
     const float3 lowest = grid.origin;
     const float3 highest = grid.origin + float3(grid.counts - 1) * grid.spacing;
     const float outside = length(max(max(lowest - position, position - highest), float3(0.0, 0.0, 0.0)));
-    const float share = saturate(outside / grid.spacing - 0.5);
+    return saturate(outside / grid.spacing - 0.5);
+}
+
+ProbeLookup sampleProbeReflection(ProbeGridParams grid, float3 position, float3 normal, float3 to_eye, float3 direction, float3 open, float3 open_along)
+{
+    const float share = probeFadeShare(grid, position);
     ProbeLookup lookup;
     lookup.irradiance = open;
     lookup.along = open_along;

@@ -47,7 +47,7 @@ struct UpdatePushConstants
     uint probe_count;
     // How far a ray looks before it counts as leaving the scene.
     float max_distance;
-    float padding;
+    float max_ray_radiance;
 };
 
 [[vk::push_constant]] ConstantBuffer<UpdatePushConstants> update;
@@ -111,10 +111,12 @@ bool occluded(float3 origin, float3 direction, float limit)
 // Irradiance from every light at a point facing `normal`, each shadowed by a
 // ray toward it. A rect light is taken as a point at its centre: the field is
 // coarse enough that its extent changes nothing a probe can resolve.
-float3 directIrradiance(float3 position, float3 normal)
+float3 directIrradiance(float3 position, float3 normal, out float3 sun, out float3 lamps)
 {
     const float3 start = position + normal * surface_offset;
     float3 total = float3(0.0, 0.0, 0.0);
+    sun = float3(0.0);
+    lamps = float3(0.0);
     for (uint i = 0; i < update.light_count; ++i)
     {
         const Light light = probe_lights[i];
@@ -141,9 +143,96 @@ float3 directIrradiance(float3 position, float3 normal)
         const float lambert = dot(normal, to_light);
         if (lambert <= 0.0 || attenuation <= 0.0) continue;
         if (occluded(start, to_light, limit)) continue;
-        total += light.colour * (light.intensity * attenuation * lambert);
+        const float3 contribution = light.colour * (light.intensity * attenuation * lambert);
+        total += contribution;
+        if (light.kind == 0) sun += contribution;
+        else lamps += contribution;
     }
     return total;
+}
+
+// Mirrors `probes.ProbeRay`; each vector starts on a sixteen-byte boundary.
+struct ProbeRay
+{
+    float3 direction;
+    float distance;
+    uint backface;
+    uint escaped;
+    uint primitive;
+    uint padding;
+    float3 position;
+    float position_padding;
+    float3 normal;
+    float normal_padding;
+    float3 albedo;
+    float albedo_padding;
+    float3 sun;
+    float sun_padding;
+    float3 lamps;
+    float lamps_padding;
+    float3 field;
+    float field_padding;
+    float3 radiance;
+    float radiance_padding;
+};
+
+[[vk::binding(0, 3)]] RWStructuredBuffer<ProbeRay> probe_rays;
+
+ProbeRay traceProbeRay(ProbeGridParams grid, float3 origin, float3 direction)
+{
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = 0.0;
+    ray.TMax = update.max_distance;
+    RayQuery<RAY_FLAG_NONE> query;
+    query.TraceRayInline(scene_acceleration, RAY_FLAG_NONE, 0xff, ray);
+    while (query.Proceed()) {}
+
+    ProbeRay result = (ProbeRay)0;
+    result.direction = direction;
+    result.primitive = ~0u;
+    if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    {
+        result.distance = query.CommittedRayT();
+        result.primitive = query.CommittedPrimitiveIndex();
+        const Triangle hit = triangles[result.primitive];
+        const float3 normal = normalize(cross(hit.b.xyz - hit.a.xyz, hit.c.xyz - hit.a.xyz));
+        if (dot(normal, direction) > 0.0)
+        {
+            // The back of a surface: the probe is inside something, or sees
+            // past an open edge. It sends nothing back, and the short distance
+            // is what keeps the field from reading this probe through it.
+            result.radiance = float3(0.0, 0.0, 0.0);
+            result.backface = 1;
+            result.position = origin + direction * result.distance;
+            result.albedo = float3(hit.a.w, hit.b.w, hit.c.w);
+        }
+        else
+        {
+            const float3 position = origin + direction * result.distance;
+            const float3 albedo = float3(hit.a.w, hit.b.w, hit.c.w);
+            const float3 open = pi * hemisphereIrradiance(update.sky, update.ground, normal);
+            const float3 direct = directIrradiance(position, normal, result.sun, result.lamps);
+            result.field = sampleProbeField(grid, position, normal, -direction, open);
+            const float3 irradiance = direct + result.field;
+            result.radiance = albedo / pi * irradiance;
+            result.position = position;
+            result.albedo = albedo;
+        }
+        result.normal = normal;
+    }
+    else
+    {
+        result.distance = update.max_distance;
+        result.radiance = lerp(update.ground, update.sky, direction.y * 0.5 + 0.5);
+        result.escaped = 1;
+    }
+
+    const float luminance = dot(result.radiance, float3(0.2126, 0.7152, 0.0722));
+    if (luminance > update.max_ray_radiance)
+        result.radiance *= update.max_ray_radiance / luminance;
+    return result;
 }
 
 groupshared uint ray_backface[rays_per_probe];
@@ -173,54 +262,12 @@ void updateMain(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     const float3 origin = grid.origin + float3(cell) * grid.spacing;
 
     const float3 direction = rotate(update.rotation, fibonacciDirection(thread, rays_per_probe));
-    RayDesc ray;
-    ray.Origin = origin;
-    ray.Direction = direction;
-    ray.TMin = 0.0;
-    ray.TMax = update.max_distance;
-    RayQuery<RAY_FLAG_NONE> query;
-    query.TraceRayInline(scene_acceleration, RAY_FLAG_NONE, 0xff, ray);
-    while (query.Proceed()) {}
-
-    float3 radiance;
-    float distance;
-    uint backface = 0;
-    float escaped = 0.0;
-    if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-    {
-        distance = query.CommittedRayT();
-        const Triangle hit = triangles[query.CommittedPrimitiveIndex()];
-        const float3 normal = normalize(cross(hit.b.xyz - hit.a.xyz, hit.c.xyz - hit.a.xyz));
-        if (dot(normal, direction) > 0.0)
-        {
-            // The back of a surface: the probe is inside something, or sees
-            // past an open edge. It sends nothing back, and the short distance
-            // is what keeps the field from reading this probe through it.
-            radiance = float3(0.0, 0.0, 0.0);
-            backface = 1;
-        }
-        else
-        {
-            const float3 position = origin + direction * distance;
-            const float3 albedo = float3(hit.a.w, hit.b.w, hit.c.w);
-            const float3 open = pi * hemisphereIrradiance(update.sky, update.ground, normal);
-            const float3 irradiance = directIrradiance(position, normal)
-                + sampleProbeField(grid, position, normal, -direction, open);
-            radiance = albedo / pi * irradiance;
-        }
-    }
-    else
-    {
-        distance = update.max_distance;
-        radiance = lerp(update.ground, update.sky, direction.y * 0.5 + 0.5);
-        escaped = 1.0;
-    }
-
-    ray_backface[thread] = backface;
-    ray_escaped[thread] = escaped;
+    const ProbeRay result = traceProbeRay(grid, origin, direction);
+    ray_backface[thread] = result.backface;
+    ray_escaped[thread] = float(result.escaped);
     ray_direction[thread] = direction;
-    ray_distance[thread] = distance;
-    ray_radiance[thread] = radiance;
+    ray_distance[thread] = result.distance;
+    ray_radiance[thread] = result.radiance;
     GroupMemoryBarrierWithGroupSync();
 
     // Nine threads project the radiance onto the harmonics, one coefficient
@@ -308,4 +355,21 @@ void blendMain(uint3 thread : SV_DispatchThreadID)
     const float4 blended = lerp(older_sh[slot], newer_sh[slot], update.hysteresis);
     const uint4 halves = f32tof16(blended);
     shown_sh[slot] = uint2(halves.x | (halves.y << 16), halves.z | (halves.w << 16));
+}
+
+// The diagnostic uses first_probe as its probe index and probe_count as its ray
+// count. The directions are fixed so separate captures can be compared.
+[shader("compute")]
+[require(spvRayQueryKHR)]
+[numthreads(64, 1, 1)]
+void probeRaysMain(uint3 thread : SV_DispatchThreadID)
+{
+    if (thread.x >= update.probe_count) return;
+    const ProbeGridParams grid = update.grid;
+    const uint probe = update.first_probe;
+    const uint3 cell = uint3(probe % grid.counts.x,
+        (probe / grid.counts.x) % grid.counts.y,
+        probe / (grid.counts.x * grid.counts.y));
+    const float3 origin = grid.origin + float3(cell) * grid.spacing;
+    probe_rays[thread.x] = traceProbeRay(grid, origin, fibonacciDirection(thread.x, update.probe_count));
 }

@@ -85,23 +85,23 @@ float distanceTo(float3 p)
     return length(p - probe_light.eye.xyz);
 }
 
-[shader("fragment")]
-ProbeLightOutput probeLightMain(Varying varying)
+struct ProbeSurface
 {
-    probe_test = lights.debug.y;
-    const int2 pixel = int2(varying.position.xy) * 2;
+    float3 position;
+    float3 normal;
+    float3 to_eye;
+    float depth;
+    float distance;
+};
+
+ProbeSurface probeSurface(int2 pixel)
+{
+    ProbeSurface surface = (ProbeSurface)0;
     float depth;
     const float3 centre = storedPoint(pixel, depth);
-    ProbeLightOutput output;
-    // The background: nothing is shaded there, and its distance matches no
-    // surface the main pass draws.
-    if (depth >= 1.0)
-    {
-        output.irradiance = float4(0.0, 0.0, 0.0, 1.0);
-        output.along = float4(0.0, 0.0, 0.0, 1.0e18);
-        return output;
-    }
-
+    surface.position = centre;
+    surface.depth = depth;
+    if (depth >= 1.0) return surface;
     float unused;
     const float3 right = storedPoint(pixel + int2(2, 0), unused);
     const float3 left = storedPoint(pixel - int2(2, 0), unused);
@@ -127,6 +127,33 @@ ProbeLightOutput probeLightMain(Varying varying)
     const float span = dot(across, across);
     float3 normal = span > 1.0e-20 ? across * rsqrt(span) : to_eye;
     if (dot(normal, to_eye) < 0.0) normal = -normal;
+    surface.normal = normal;
+    surface.to_eye = to_eye;
+    surface.distance = own;
+    return surface;
+}
+
+[shader("fragment")]
+ProbeLightOutput probeLightMain(Varying varying)
+{
+    probe_test = lights.debug.y;
+    const int2 pixel = int2(varying.position.xy) * 2;
+    const ProbeSurface surface = probeSurface(pixel);
+    const float depth = surface.depth;
+    const float3 centre = surface.position;
+    ProbeLightOutput output;
+    // The background: nothing is shaded there, and its distance matches no
+    // surface the main pass draws.
+    if (depth >= 1.0)
+    {
+        output.irradiance = float4(0.0, 0.0, 0.0, 1.0);
+        output.along = float4(0.0, 0.0, 0.0, 1.0e18);
+        return output;
+    }
+
+    const float3 normal = surface.normal;
+    const float3 to_eye = surface.to_eye;
+    const float own = surface.distance;
     const float3 reflection = normalize(reflect(-to_eye, normal));
 
     const float pi = 3.14159265358979;
@@ -136,4 +163,65 @@ ProbeLightOutput probeLightMain(Varying varying)
     output.irradiance = float4(lookup.irradiance * (1.0 / pi), lookup.visible);
     output.along = float4(lookup.along * (1.0 / pi), own);
     return output;
+}
+
+struct ProbeInspection
+{
+    uint2 pixel;
+    float depth;
+    uint background;
+    float3 position;
+    float weight_sum;
+    float3 normal;
+    float fade_share;
+    float3 to_eye;
+    uint probe_test;
+    float3 biased;
+    uint3 cell_base;
+    float3 fraction;
+    float3 open;
+    float3 irradiance;
+    float3 final_irradiance;
+    ProbeCorner corners[8];
+};
+
+[[vk::binding(9, 1)]] RWStructuredBuffer<ProbeInspection> inspection;
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void probeInspectMain()
+{
+    probe_test = lights.debug.y;
+    ProbeInspection result = (ProbeInspection)0;
+    result.pixel = uint2(probe_light.extent) / 2;
+    const ProbeSurface surface = probeSurface(int2(result.pixel));
+    result.depth = surface.depth;
+    result.background = surface.depth >= 1.0 ? 1 : 0;
+    if (result.background != 0)
+    {
+        inspection[0] = result;
+        return;
+    }
+    result.position = surface.position;
+    result.normal = surface.normal;
+    result.to_eye = surface.to_eye;
+    result.probe_test = probe_test;
+    const ProbeCoordinates coordinates = probeCoordinates(lights.probe_grid, surface.position, surface.normal, surface.to_eye);
+    result.biased = coordinates.biased;
+    result.cell_base = coordinates.base;
+    result.fraction = coordinates.fraction;
+    const float3 reflection = normalize(reflect(-surface.to_eye, surface.normal));
+    for (uint corner = 0; corner < 8; ++corner)
+    {
+        result.corners[corner] = probeCorner(lights.probe_grid, surface.position, surface.normal, reflection, coordinates, corner);
+        result.weight_sum += result.corners[corner].weight;
+    }
+    const float pi = 3.14159265358979;
+    result.fade_share = probeFadeShare(lights.probe_grid, surface.position);
+    result.open = hemisphereIrradiance(lights.ambient.sky, lights.ambient.ground, surface.normal);
+    const float3 open_along = hemisphereIrradiance(lights.ambient.sky, lights.ambient.ground, reflection);
+    result.irradiance = lookUpProbes(lights.probe_grid, surface.position, surface.normal, surface.to_eye, reflection).irradiance;
+    const ProbeLookup lookup = sampleProbeReflection(lights.probe_grid, surface.position, surface.normal, surface.to_eye, reflection, result.open * pi, open_along * pi);
+    result.final_irradiance = lookup.irradiance * (1.0 / pi);
+    inspection[0] = result;
 }

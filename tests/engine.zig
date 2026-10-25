@@ -174,3 +174,19 @@ test "box occlusion is off by default and the look borrows the configured boxes"
     try testing.expectEqual(&boxes[0], &look.box_occlusion.boxes[0]);
     try testing.expectEqual(@as(f32, 1), look.box_occlusion.radius);
 }
+
+test "indirect primitives map to sources across empty sources and bounds" {
+    var engine: lenore.Engine = undefined;
+    var offsets = [_]usize{ 0, 2, 2, 5, 5 };
+    engine.indirect_source_offsets = &offsets;
+    try testing.expectEqual(@as(?usize, 0), engine.indirectSourceOf(0));
+    try testing.expectEqual(@as(?usize, 0), engine.indirectSourceOf(1));
+    try testing.expectEqual(@as(?usize, 2), engine.indirectSourceOf(2));
+    try testing.expectEqual(@as(?usize, 2), engine.indirectSourceOf(4));
+    try testing.expectEqual(@as(?usize, null), engine.indirectSourceOf(5));
+    try testing.expectEqual(@as(?usize, null), engine.indirectSourceOf(std.math.maxInt(u32)));
+    engine.indirect_source_offsets = &.{};
+    try testing.expectEqual(@as(?usize, null), engine.indirectSourceOf(0));
+    _ = &lenore.Engine.inspectProbeRays;
+    _ = &lenore.Engine.inspectProbeCoefficients;
+}

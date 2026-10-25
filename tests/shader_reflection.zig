@@ -1450,6 +1450,7 @@ test "the probe update reads what the host pushes and binds" {
     try testing.expectEqualStrings("pushConstantBuffer", push.binding.kind);
     const contents = try block(push);
     try expectMirrors(gpu.Probes.PushConstants, contents);
+    _ = find(contents.fields, "max_ray_radiance") orelse return error.MissingRayRadianceCap;
     try testing.expectEqual(@as(u32, @sizeOf(gpu.Probes.PushConstants)), try uniformSize(contents));
     const grid = find(contents.fields, "grid") orelse return error.MissingField;
     try expectMirrors(gpu.Probes.GridParams, &grid.type);
@@ -1591,4 +1592,40 @@ test "the probe light pass reads what the host pushes and binds" {
         try testing.expectEqual(@as(u32, 1), parameter.binding.space);
         try testing.expectEqual(binding.slot, parameter.binding.index);
     }
+}
+
+test "probe inspection readback matches the shader storage layout" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parse(arena.allocator(), reflectionFor("probe_light"));
+    const output = find(parsed.parameters, "inspection") orelse return error.MissingInspection;
+    const element = output.type.resultType orelse return error.NotAStructuredBuffer;
+    try expectMirrors(gpu.ProbeInspection, element);
+    const corners = find(element.fields, "corners") orelse return error.MissingCorners;
+    try expectMirrors(gpu.ProbeCorner, corners.type.elementType orelse return error.NotAnArray);
+    try testing.expectEqual(@as(u32, @sizeOf(gpu.ProbeCorner)), corners.binding.elementStride);
+    try testing.expectEqual(@as(u32, 8), corners.type.elementCount);
+    const entry = entryPoint(parsed, std.mem.span(lenore.Shaders.probe_light.inspect_entry)) orelse return error.EntryPointMissing;
+    try testing.expectEqualStrings("compute", entry.stage);
+    try testing.expectEqualSlices(u32, &.{ 1, 1, 1 }, entry.threadGroupSize);
+    for (gpu.ProbeLight.inspect_bindings) |binding| {
+        const parameter = find(parsed.parameters, binding.name) orelse return error.MissingInspectBinding;
+        try testing.expectEqual(@as(u32, 1), parameter.binding.space);
+        try testing.expectEqual(binding.slot, parameter.binding.index);
+        try testing.expectEqual(binding.kind, try descriptorTypeOf(parameter));
+    }
+}
+
+test "probe ray readback matches the shader storage layout" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parse(arena.allocator(), reflectionFor("probes"));
+    const output = find(parsed.parameters, "probe_rays") orelse return error.MissingProbeRays;
+    try expectMirrors(gpu.ProbeRay, output.type.resultType orelse return error.NotAStructuredBuffer);
+    try testing.expectEqual(@as(u32, 3), output.binding.space);
+    try testing.expectEqual(@as(u32, 0), output.binding.index);
+    try testing.expectEqual(gpu.vk.DescriptorType.storage_buffer, try descriptorTypeOf(output));
+    const entry = entryPoint(parsed, std.mem.span(lenore.Shaders.probes.rays_entry)) orelse return error.EntryPointMissing;
+    try testing.expectEqualStrings("compute", entry.stage);
+    try testing.expectEqualSlices(u32, &.{ 64, 1, 1 }, entry.threadGroupSize);
 }
