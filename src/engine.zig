@@ -202,6 +202,12 @@ pub const CloudTextures = struct {
     flow_side: u32,
 };
 
+pub const StarMap = struct {
+    width: u32,
+    height: u32,
+    texels: []const [4]f16,
+};
+
 pub const HighCloudTexture = struct {
     fibres: []const [4]u8,
     fibre_side: u32,
@@ -235,6 +241,8 @@ pub const Look = struct {
     // default (a zero period). The engine writes its `frame`.
     clouds: gpu.Clouds = .{},
     high_clouds: gpu.HighClouds = .{},
+    stars: gpu.Stars = .{},
+    moon: gpu.Moon = .{},
     // One term of the main pass alone, for looking at it; the shaded frame
     // by default.
     debug_view: gpu.DebugView = .shaded,
@@ -697,6 +705,9 @@ pub const Engine = struct {
     // the scene set holds the black fallbacks.
     cloud_bank: ?u1,
     high_cloud_bank: ?u1,
+    star_bank: ?u1,
+    moon_bank: ?u1,
+    star_field: ?gpu.StarField,
     // Frames that reached `record`. Not the presented count: a present that
     // fails leaves the frame recorded, and everything the recording counted
     // happened either way.
@@ -963,6 +974,8 @@ pub const Engine = struct {
         // until the application installs both baked textures.
         const high_fallback = try self.textures.fallback(.black, gpu.highCloudMapSampler);
         self.renderer.setHighClouds(high_fallback, high_fallback);
+        self.renderer.setMoonMap(try self.textures.fallback(.white, gpu.moonMapSampler));
+        self.renderer.setStarMap(try self.textures.fallback(.black, gpu.starMapSampler));
         // Black is (0, 0, 0, 1): no cloud's light and the whole sky through.
         if (self.renderer.clouds == null)
             self.renderer.setCloudLayer(try self.textures.fallback(.black, .{})) catch unreachable;
@@ -1067,6 +1080,9 @@ pub const Engine = struct {
         self.sky_brdf = null;
         self.cloud_bank = null;
         self.high_cloud_bank = null;
+        self.star_bank = null;
+        self.moon_bank = null;
+        self.star_field = null;
         if (options.gpu_timing) {
             const support = self.context.timestampSupport();
             if (support.available()) {
@@ -1133,6 +1149,9 @@ pub const Engine = struct {
                 if (comptime fsr_available) {
                     if (self.fsr_state.upscaler) |upscaler| upscaler.deinit();
                 }
+                if (self.star_field) |*field| field.deinit();
+                if (self.star_bank) |bank| self.textures.release(star_keys[bank]);
+                if (self.moon_bank) |bank| self.textures.release(moon_keys[bank]);
                 self.renderer.deinit();
                 if (self.sky_keys) |bank| {
                     self.textures.release(sky_table_keys[bank].transmittance);
@@ -1349,6 +1368,7 @@ pub const Engine = struct {
             .{ a.ozone_constant_1, a.aerosol, a.ozone, a.mie_g },
             .{ a.sky_samples_min, a.sky_samples_max, (a.bottom_radius + scene.planet_radius_offset) - a.bottom_radius, 0 },
             .{ a.ground_albedo[0], a.ground_albedo[1], a.ground_albedo[2], 0 },
+            .{ a.bottom_radius + a.airglow_bottom, a.bottom_radius + a.airglow_top, a.airglow_field, 0 },
         } };
     }
 
@@ -1398,6 +1418,37 @@ pub const Engine = struct {
         self.cloud_bank = bank;
     }
 
+    // Catalogue and map share a frame; only the background reads them.
+    // Scene descriptors change after all earlier submissions have finished.
+    pub fn setStars(self: *Engine, stars: []const scene.Star, map: StarMap) !void {
+        const source: gpu.Raw = .{ .width = map.width, .height = map.height, .bytes = std.mem.sliceAsBytes(map.texels) };
+        try gpu.TextureCache.validateRaw(source, .r16g16b16a16_sfloat);
+        for (map.texels) |texel| for (texel) |c| {
+            if (!std.math.isFinite(c) or c < 0) return error.InvalidStarMap;
+        };
+        var field = try scene.stars.build(self.allocator, stars, 128, std.math.degreesToRadians(0.5));
+        defer field.deinit(self.allocator);
+        var densest: u32 = 0;
+        for (field.offsets[0 .. field.offsets.len - 1], field.offsets[1..]) |first, end| densest = @max(densest, end - first);
+        std.log.info("star field: {d} stars, densest cell {d} records (shader cap 160)", .{ stars.len, densest });
+        try self.context.waitIdle();
+        var uploaded = try gpu.StarField.init(&self.context, &self.memory, std.mem.sliceAsBytes(field.offsets), std.mem.sliceAsBytes(field.stars));
+        errdefer uploaded.deinit();
+        const bank: u1 = if (self.star_bank) |old| old ^ 1 else 0;
+        var transfer: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
+        defer transfer.deinit();
+        const bound = try self.textures.acquireRaw(star_keys[bank], source, .r16g16b16a16_sfloat, gpu.starMapSampler, &transfer);
+        errdefer if (!transfer.abandoned()) self.textures.release(star_keys[bank]);
+        try transfer.finish();
+        self.renderer.setStars(&uploaded, bound);
+        if (self.star_field) |*old| old.deinit();
+        if (self.star_bank) |old| self.textures.release(star_keys[old]);
+        self.star_field = uploaded;
+        self.star_bank = bank;
+        self.look.stars.cells_per_face = field.cells_per_face;
+        self.look.stars.count = @intCast(stars.len);
+    }
+
     // Installs producer-filtered high strands and fibres at load time. Both banks stay
     // alive until the upload finishes and the idle scene set can be written.
     pub fn setHighClouds(self: *Engine, texture: HighCloudTexture) !void {
@@ -1432,11 +1483,41 @@ pub const Engine = struct {
         self.high_cloud_bank = bank;
     }
 
+    // The night sky's airglow in the installed sky: `zenith` is the radiance
+    // it shows straight up before extinction, in the cube's units and not
+    // scaled by the sun (`scene.airglowRadiance`). Zero, the default, is none.
+    // The next frame draws the cube again.
+    pub fn setAirglow(self: *Engine, zenith: [3]f32) !void {
+        if (self.renderer.atmosphere_shader == null) return error.AtmosphereDisabled;
+        try self.renderer.setAirglow(zenith);
+    }
+
     // Moves the sun in the installed sky: the next frame draws the cube again,
     // before its main pass samples it. `toward_sun` need not be of unit
     // length and `top` is the sun's irradiance above the atmosphere; a
     // direction that is zero or not finite, or a negative irradiance, is
     // refused and the sky keeps its sun.
+    pub fn relightMoon(self: *Engine, toward_moon: [3]f32, top: f32) !void {
+        try self.renderer.relightMoon(.{ .toward_sun = toward_moon, .top = top });
+    }
+
+    // RGBA8 sRGB albedo, longitude zero at the centre column and north up.
+    // Descriptor replacement and release happen only after all readers finish.
+    pub fn setMoonMap(self: *Engine, width: u32, height: u32, texels: []const u8) !void {
+        const source: gpu.Raw = .{ .width = width, .height = height, .bytes = texels };
+        try gpu.TextureCache.validateRaw(source, .r8g8b8a8_srgb);
+        try self.context.waitIdle();
+        const bank: u1 = if (self.moon_bank) |old| old ^ 1 else 0;
+        var transfer: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
+        defer transfer.deinit();
+        const bound = try self.textures.acquireRaw(moon_keys[bank], source, .r8g8b8a8_srgb, gpu.moonMapSampler, &transfer);
+        errdefer if (!transfer.abandoned()) self.textures.release(moon_keys[bank]);
+        try transfer.finish();
+        self.renderer.setMoonMap(bound);
+        if (self.moon_bank) |old| self.textures.release(moon_keys[old]);
+        self.moon_bank = bank;
+    }
+
     pub fn relightSky(self: *Engine, toward_sun: [3]f32, top: f32) !void {
         try self.renderer.relightSky(.{ .toward_sun = toward_sun, .top = top });
     }
@@ -2146,6 +2227,8 @@ pub const Engine = struct {
                 .halo = look.halo,
                 .clouds = withFrame(look.clouds, time.index),
                 .high_clouds = look.high_clouds,
+                .stars = look.stars,
+                .moon = look.moon,
             });
 
             self.metrics.record(.rings, phase.split());
@@ -2946,3 +3029,7 @@ fn withFrame(clouds: gpu.Clouds, index: u64) gpu.Clouds {
     stamped.frame = @truncate(index);
     return stamped;
 }
+
+const star_keys = [2][]const u8{ "lenore.stars.0", "lenore.stars.1" };
+
+const moon_keys = [2][]const u8{ "lenore.moon.0", "lenore.moon.1" };

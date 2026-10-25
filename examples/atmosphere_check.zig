@@ -1,4 +1,4 @@
-// The device's sky against the host's: renders the atmosphere cube for four
+// The device's sky against the host's: renders the atmosphere cube for five
 // heights of the sun, reads level zero back, and compares texels in chosen
 // directions and on a grid over every face with `scene.skyRadiance` along
 // each texel's exact direction. It proves the shader's port of the march, the
@@ -51,16 +51,21 @@ fn compare(
     pixels: []const [4]f16,
     sun: [3]f32,
     top: f32,
+    zenith: [3]f32,
+    moon: [3]f32,
+    moon_top: f32,
     index: usize,
     label: []const u8,
 ) !f32 {
     const d = try direction(index);
     const unit = try scene.skyRadiance(tables, a, scene.planet_radius_offset, d, sun);
+    const lunar = try scene.skyRadiance(tables, a, scene.planet_radius_offset, d, moon);
+    const glow = try scene.airglowRadiance(tables, a, scene.planet_radius_offset, d, zenith);
     var expected: [3]f32 = undefined;
     var actual: [3]f32 = undefined;
     var relative: f32 = 0;
     for (0..3) |c| {
-        expected[c] = unit[c] * top;
+        expected[c] = unit[c] * top + lunar[c] * moon_top + glow[c];
         actual[c] = @floatCast(pixels[index][c]);
         if (!std.math.isFinite(actual[c])) return error.NonFiniteSky;
         relative = @max(relative, @abs(actual[c] - expected[c]) / @max(@abs(expected[c]), 1e-5 * top));
@@ -92,11 +97,23 @@ pub fn main() !void {
     try engine.setAtmosphere(a, tables);
     const pixels = try allocator.alloc([4]f16, 6 * side * side);
     defer allocator.free(pixels);
-    const top: f32 = 10000;
     var maximum: f32 = 0;
-    for ([_]f32{ 55, 10, 2, -3 }) |elevation| {
+    for ([_]f32{ 55, 10, 2, -3, -30, -30 }, 0..) |elevation, case| {
+        const top: f32 = if (elevation == -30) 1 else 10000;
         const angle = elevation * std.math.pi / 180;
         const sun = [3]f32{ 0, @sin(angle), @cos(angle) };
+        var zenith: [3]f32 = .{ 0, 0, 0 };
+        if (elevation == -30) {
+            // Horizon transmittance is the upper hemisphere's minimum; the
+            // shell path factor is at least one. Keep twice the required floor.
+            const minimum = try scene.transmittance(tables, a, scene.planet_radius_offset, .{ 1, 0, 0 });
+            for (0..3) |c| zenith[c] = 200 * 1e-5 * top / minimum[c];
+        }
+        const moon_angle = 40.0 * std.math.pi / 180.0;
+        const moon = [3]f32{ 0, @sin(moon_angle), @cos(moon_angle) };
+        const moon_top: f32 = if (case == 5) 1 else 0;
+        try engine.relightMoon(moon, moon_top);
+        try engine.setAirglow(zenith);
         try engine.relightSky(sun, top);
         try engine.readSkyCube(pixels);
         std.debug.print("sun elevation={d} degrees; top={d}\n", .{ elevation, top });
@@ -107,12 +124,12 @@ pub fn main() !void {
             .{ .name = "45 degrees up", .d = .{ 0, 0.70710678, 0.70710678 } },
             .{ .name = "below horizon", .d = .{ 0, -0.5, 0.8660254 } },
         };
-        for (targets) |target| maximum = @max(maximum, try compare(tables, a, pixels, sun, top, try nearest(target.d), target.name));
+        for (targets) |target| maximum = @max(maximum, try compare(tables, a, pixels, sun, top, zenith, moon, moon_top, try nearest(target.d), target.name));
         // All faces and corners test signs that a zenith/horizon-only check
         // would miss. Read exactly the stored level-zero texels, without a
         // cube sampler or filtering hiding a face convention error.
         for (0..6) |face| for ([_]usize{ 0, 64, 127 }) |y| for ([_]usize{ 0, 64, 127 }) |x| {
-            maximum = @max(maximum, try compare(tables, a, pixels, sun, top, face * side * side + y * side + x, "face grid"));
+            maximum = @max(maximum, try compare(tables, a, pixels, sun, top, zenith, moon, moon_top, face * side * side + y * side + x, "face grid"));
         };
     }
     std.debug.print("max relative error={d:.5}; tolerance={d:.5}\n", .{ maximum, tolerance });

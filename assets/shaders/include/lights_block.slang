@@ -91,6 +91,8 @@ struct HighClouds
     float fibre_contrast;
     float padding_fibres;
     float4 bend[18];
+    float3 toward_sun;
+    float padding_direction;
 };
 
 static const uint max_occluders = 32;
@@ -108,6 +110,30 @@ struct BoxOcclusionParams
     uint count;
     float radius;
     uint2 padding;
+};
+
+// Mirrors uniforms.Moon.
+struct Moon
+{
+    float3 toward_moon;
+    uint light_index;
+    float3 toward_sun;
+    float earthshine;
+    float3 north;
+    float albedo_mean;
+    float3 radiance;
+    float sin_radius;
+};
+
+struct Stars
+{
+    float4 to_sky[3];
+    float3 zenith_transmittance;
+    float gain;
+    float map_gain;
+    float sigma_pixels;
+    uint cells_per_face;
+    uint count;
 };
 
 struct LightsUbo
@@ -128,6 +154,8 @@ struct LightsUbo
     HighClouds high_clouds;
     BoxOcclusionParams box_occlusion;
     OccluderBox occluders[max_occluders];
+    Stars stars;
+    Moon moon;
 };
 
 [[vk::binding(2, 0)]] ConstantBuffer<LightsUbo> lights;

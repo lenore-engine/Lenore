@@ -48,6 +48,7 @@ struct Atmosphere
     float4 knobs;      // upper intercept, aerosol, ozone, Mie g
     float4 samples;    // least and most samples, the viewer's altitude
     float4 ground;     // ground albedo
+    float4 airglow;    // bottom and top shell radii, scattered field
 };
 
 [[vk::binding(0, 0)]]
@@ -139,6 +140,22 @@ Medium medium(Atmosphere a, float3 p)
         : a.ozone_tent.w * h + a.knobs.x);
     m.extinction = m.ray + a.extinction.rgb * density + a.absorption.rgb * (a.knobs.z * ozone);
     return m;
+}
+
+// The airglow seen along `d` for a zenith radiance of one: the path through
+// the shell over its thickness, through the transmittance from the viewer to
+// the top of the atmosphere (the air between the shell and the top is
+// neglected), plus what the air scatters in, taken as the view relaxing
+// toward a uniform field of `airglow.z` zenith radiances; zero where the ray
+// ends on the ground. Same arithmetic as `atmosphere.airglowRadiance`. Not
+// modelled: the ground it lights, so the ground term stays the sun's.
+float3 airglow(Atmosphere a, float3 d)
+{
+    const float3 p = float3(0.0, a.samples.z, 0.0);
+    if (sphere(a, p, d, a.radii.x) >= 0.0) return float3(0.0);
+    const float path = sphere(a, p, d, a.airglow.y) - sphere(a, p, d, a.airglow.x);
+    const float3 passed = sampleTransmittance(a, a.samples.z, d.y);
+    return path / (a.airglow.y - a.airglow.x) * passed + (1.0 - passed) * a.airglow.z;
 }
 
 // IntegrateScatteredLuminance as SkyViewLutPS calls it, for a sun of unit

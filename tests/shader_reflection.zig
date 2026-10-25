@@ -282,7 +282,7 @@ test "the background samples the cube the surfaces reflect" {
         try testing.expectEqual(binding.kind, try descriptorTypeOf(high));
         try testing.expectEqualStrings("texture2D", high.type.baseShape);
     }
-    try testing.expectEqual(@as(usize, 6), parsed.parameters.len);
+    try testing.expectEqual(@as(usize, 10), parsed.parameters.len);
 }
 
 // The surfaces and the background read one block from one include, which is
@@ -301,6 +301,10 @@ test "the lights block is what the shaders read, field by field" {
         try expectMirrors(gpu.LocalShadowUniform, &local.type);
         const ambient = find(contents.fields, "ambient") orelse return error.MissingAmbient;
         try expectMirrors(gpu.AmbientUniform, &ambient.type);
+        const stars = find(contents.fields, "stars") orelse return error.MissingStars;
+        try expectMirrors(gpu.Stars, &stars.type);
+        const moon = find(contents.fields, "moon") orelse return error.MissingMoon;
+        try expectMirrors(gpu.Moon, &moon.type);
         const high = find(contents.fields, "high_clouds") orelse return error.MissingHighClouds;
         try expectMirrors(gpu.HighClouds, &high.type);
         const occlusion = find(contents.fields, "box_occlusion") orelse return error.MissingBoxOcclusion;
@@ -630,7 +634,7 @@ test "the descriptor sets are split by how often they are written" {
     // the layout reserves and nothing reads; the reverse is a read of a
     // descriptor that was never written. The cloud pass's result and high
     // map are read only by the background.
-    try testing.expectEqual(gpu.SceneSetBindings.len - gpu.CloudPass.scene_bindings.len - gpu.high_cloud_map_bindings.len, scene_binding_count);
+    try testing.expectEqual(gpu.SceneSetBindings.len - gpu.CloudPass.scene_bindings.len - gpu.high_cloud_map_bindings.len - gpu.star_bindings.len - gpu.moon_bindings.len, scene_binding_count);
     try testing.expect(find(parsed.parameters, gpu.CloudPass.scene_bindings[0].name) == null);
     try testing.expect(find(parsed.parameters, gpu.high_cloud_map_bindings[0].name) == null);
 }
@@ -1503,7 +1507,7 @@ test "motion is sampled from the scene slot and keeps the shaded varying locatio
     }
 }
 
-test "atmosphere resources, parameter rows and sun match the compute interface" {
+test "atmosphere resources, parameter rows and push match the compute interface" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const parsed = try parse(arena.allocator(), reflectionFor("atmosphere"));
@@ -1521,15 +1525,16 @@ test "atmosphere resources, parameter rows and sun match the compute interface" 
     const model = find(parsed.parameters, "model") orelse return error.MissingAtmosphereModel;
     const contents = model.type.resultType orelse return error.MissingAtmosphereModel;
     try testing.expectEqual(@as(u32, @sizeOf(gpu.AtmosphereParameters)), try uniformSize(contents));
-    const rows = [_][]const u8{ "radii", "ray", "mie", "extinction", "absorption", "ozone_tent", "knobs", "samples" };
+    const rows = [_][]const u8{ "radii", "ray", "mie", "extinction", "absorption", "ozone_tent", "knobs", "samples", "ground", "airglow" };
     for (rows, 0..) |name, index| {
         const field = find(contents.fields, name) orelse return error.MissingAtmosphereRow;
         try testing.expectEqual(@as(u32, @intCast(index * 16)), field.binding.offset);
         try testing.expectEqual(@as(u32, 16), field.binding.size);
     }
-    const sun = find(parsed.parameters, "sun") orelse return error.MissingAtmosphereSun;
-    try testing.expectEqualStrings("pushConstantBuffer", sun.binding.kind);
-    try expectMirrors(gpu.AtmosphereSun, try block(sun));
+    const push = find(parsed.parameters, "push") orelse return error.MissingAtmospherePush;
+    try testing.expectEqualStrings("pushConstantBuffer", push.binding.kind);
+    try expectMirrors(gpu.AtmospherePush, try block(push));
+    try testing.expectEqual(@as(u32, @sizeOf(gpu.AtmospherePush)), try uniformSize(try block(push)));
 }
 
 test "sky storage format is RGBA16F without unrequested formatless access" {
@@ -1628,4 +1633,28 @@ test "probe ray readback matches the shader storage layout" {
     const entry = entryPoint(parsed, std.mem.span(lenore.Shaders.probes.rays_entry)) orelse return error.EntryPointMissing;
     try testing.expectEqualStrings("compute", entry.stage);
     try testing.expectEqualSlices(u32, &.{ 64, 1, 1 }, entry.threadGroupSize);
+}
+
+test "background star resources match the scene layout and record stride" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parse(arena.allocator(), reflectionFor("sky"));
+    const records = find(parsed.parameters, "star_records") orelse return error.MissingStars;
+    try expectMirrors(@import("lenore-scene").Star, records.type.resultType orelse return error.NotAStructuredBuffer);
+    for (gpu.star_bindings) |binding| {
+        const parameter = find(parsed.parameters, binding.name) orelse return error.MissingStars;
+        try testing.expectEqual(@as(u32, 1), parameter.binding.space);
+        try testing.expectEqual(binding.slot, parameter.binding.index);
+    }
+}
+
+test "moon sampler matches scene binding" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parse(arena.allocator(), reflectionFor("sky"));
+    const binding = gpu.moon_bindings[0];
+    const parameter = find(parsed.parameters, binding.name) orelse return error.MissingMoon;
+    try testing.expectEqual(@as(u32, 1), parameter.binding.space);
+    try testing.expectEqual(binding.slot, parameter.binding.index);
+    try testing.expectEqual(gpu.vk.DescriptorType.combined_image_sampler, try descriptorTypeOf(parameter));
 }

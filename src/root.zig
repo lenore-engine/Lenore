@@ -121,6 +121,7 @@ pub const WorldOptions = world.World.Options;
 pub const PropSource = world.PropSource;
 pub const checkProp = world.checkProp;
 
+pub const DecodedImage = images.DecodedImage;
 pub const ImageLoader = images.ImageLoader;
 pub const ImageError = images.ImageError;
 pub const ImageRecord = images.ImageRecord;
@@ -158,3 +159,5 @@ pub const decoded_slots = images.decoded_slots;
 pub const imageIndex = images.imageIndex;
 
 pub const ProbeInspection = @import("lenore-gpu").ProbeInspection;
+
+pub const StarMap = engine.StarMap;

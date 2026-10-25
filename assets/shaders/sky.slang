@@ -1,3 +1,4 @@
+#include "include/stars.slang"
 // The background: the environment the scene lights itself from, drawn wherever
 // no opaque surface stands.
 //
@@ -56,6 +57,8 @@ struct CameraUbo
 // where the pass's is the target's size; either way the sky passes whole.
 [[vk::binding(16, 1)]] Sampler2D cloud_layer;
 
+[[vk::binding(22, 1)]] Sampler2D moon_map;
+
 static const float pi = 3.14159265358979;
 
 // The sine of the sun's angular radius, 0.267 degrees, which is the disc every
@@ -72,6 +75,20 @@ static const float sun_sin_radius = 0.0046600;
 // exposure's white, so the disc stays the brightest thing in the sky and
 // glows through the bloom, and its edge has a range the resolve can carry.
 static const float disc_over_white = 50.0;
+
+
+// How much of the albedo map's contrast about its mean the disc keeps.
+static const float moon_contrast = 0.35;
+
+// The glow round the moon, in its disc's mean radiance, per unit of lit face:
+// a lobe falling over 0.4 degrees, a thin rim as in photographs (wider, it
+// spread over the dark side), and a faint wide one. It follows the disc
+// as drawn, not the moon's light, which the app may divert from the direct
+// beam.
+static const float moon_glow_near = 0.5;
+static const float moon_glow_near_degrees = 0.4;
+static const float moon_glow_far = 0.02;
+static const float moon_glow_far_degrees = 10.0;
 
 // The largest value the HDR attachment holds in its narrowest channel, the
 // unsigned 10-bit float's 63488 (see `min_roughness` in scene.slang). The disc
@@ -120,6 +137,36 @@ float4 fragmentMain(Varying varying) : SV_Target
     float3 sky = ggx_environment.SampleLevel(direction, 0.0).rgb + lights.ambient.reflected * ambientRadiance(direction);
 
     const float3 air = sky;
+    const float pixel = max(0.5 * (length(ddx(direction)) + length(ddy(direction))), 1.0e-7);
+    if (lights.stars.count > 0u && direction.y > 0.0)
+    {
+        const Stars field = lights.stars;
+        const float3 s = normalize(float3(dot(field.to_sky[0].xyz, direction),
+            dot(field.to_sky[1].xyz, direction), dot(field.to_sky[2].xyz, direction)));
+        const float h = asin(clamp(direction.y, 0.0, 1.0));
+        // Kasten and Young (1989), Applied Optics 28, 4735, eq. 3:
+        // relative optical air mass for apparent elevation above the horizon.
+        const float m = 1.0 / (sin(h) + 0.50572 * pow(h * (180.0 / pi) + 6.07995, -1.6364));
+        const float3 T = pow(saturate(field.zenith_transmittance), m);
+        const float2 uv = float2(frac(atan2(s.y, s.x) / (2.0 * pi)),
+            0.5 - asin(clamp(s.z, -1.0, 1.0)) / pi);
+        float3 stars = field.map_gain * star_map.SampleLevel(uv, 0.0).rgb * T;
+        const uint cell = starCellOf(s, field.cells_per_face);
+        const uint first = star_offsets[cell];
+        const uint end = first + min(star_offsets[cell + 1u] - first, 160u);
+        const float sigma = max(field.sigma_pixels * pixel, 1.0e-7);
+        // Normalising the angular Gaussian makes facing-surface irradiance
+        // flux * gain independent of resolution and field of view (small angles).
+        for (uint i = first; i < end; ++i)
+        {
+            const Star star = star_records[i];
+            const float sine = length(cross(s, star.direction));
+            const float a = atan2(sine, dot(s, star.direction));
+            stars += min(field.gain * star.flux * exp(-a * a / (2.0 * sigma * sigma))
+                / (2.0 * pi * sigma * sigma) * T, hdr_largest);
+        }
+        sky += min(stars, hdr_largest);
+    }
 
     // A disc of uniform radiance L and angular radius r gives a surface facing
     // it L pi sin^2 r, so the light's irradiance E over that is the radiance
@@ -136,7 +183,8 @@ float4 fragmentMain(Varying varying) : SV_Target
     for (uint i = 0; i < lights.count.x; ++i)
     {
         const Light light = lights.lights[i];
-        if (light.kind != 0) continue;
+        // The moon draws its own disc and glow below.
+        if (light.kind != 0 || i == lights.moon.light_index) continue;
         const float3 to_light = -light.direction;
         const float off_centre = length(cross(direction, to_light));
         const float edge = max(fwidth(off_centre), 1.0e-7);
@@ -154,6 +202,85 @@ float4 fragmentMain(Varying varying) : SV_Target
         const float glow = lights.halo.narrow * exp(-degrees / lights.halo.narrow_degrees) +
             lights.halo.wide * exp(-degrees / lights.halo.wide_degrees);
         sky += min(light.colour * (light.intensity * glow / pi), hdr_largest);
+    }
+
+    if (lights.moon.light_index < lights.count.x)
+    {
+        const Moon moon = lights.moon;
+        const float r = moon.sin_radius;
+        const float3 c = moon.toward_moon;
+        const float off = length(cross(direction, c));
+        // The glow is the air in front scattering the lit part's light: the
+        // two lobes summed over 17 points spread evenly over the visible
+        // face, each weighted by its own Lommel-Seeliger brightness. So a
+        // crescent glows round the crescent only, and the terminator, where
+        // the brightness falls to nothing, has no glow of its own. It goes
+        // over the disc, as air does.
+        const float3 face_up = normalize(moon.north - c * dot(moon.north, c));
+        const float3 face_east = cross(c, face_up);
+        float glow_sum = 0.0;
+        for (uint k = 0; k < 17u; ++k)
+        {
+            // The centre, then rings of 6 and 10 at radii holding equal
+            // areas of the disc.
+            const float ring_radius = k == 0u ? 0.0 : (k < 7u ? 0.55 : 0.88);
+            const float ring_angle = k == 0u ? 0.0 : (k < 7u ? float(k) * (pi / 3.0) : float(k - 7u) * (pi / 5.0) + pi / 10.0);
+            const float2 at = ring_radius * float2(cos(ring_angle), sin(ring_angle));
+            const float3 face_normal = face_east * at.x + face_up * at.y - c * sqrt(max(1.0 - dot(at, at), 0.0));
+            const float sun_cos = max(dot(face_normal, moon.toward_sun), 0.0);
+            const float view_cos = max(dot(face_normal, -c), 1.0e-4);
+            const float bright = 2.0 * sun_cos / (sun_cos + view_cos);
+            const float3 point_at = normalize(c + (face_east * at.x + face_up * at.y) * r);
+            const float apart = atan2(length(cross(direction, point_at)), dot(direction, point_at)) * (180.0 / pi);
+            glow_sum += bright * (moon_glow_near * exp(-apart / moon_glow_near_degrees)
+                + moon_glow_far * exp(-apart / moon_glow_far_degrees));
+        }
+        const float3 white = dot(moon.radiance, float3(0.2126, 0.7152, 0.0722)).xxx;
+        const float3 glow = min(white * (glow_sum / 17.0), hdr_largest);
+        const float edge = max(fwidth(off), 1.0e-7);
+        const float coverage = dot(direction, c) > 0.0
+            ? saturate((r - off) / edge + 0.5) : 0.0;
+        if (coverage > 0.0)
+        {
+            float3 x = (direction - c * dot(direction, c)) / r;
+            // Covered edge pixels can have their centre outside the sphere.
+            x /= max(length(x), 1.0);
+            const float3 n = x - c * sqrt(max(1.0 - dot(x, x), 0.0));
+            const float3 f = -c;
+            const float3 up = moon.north;
+            // East-positive lunar longitude is screen-right with north up:
+            // Mare Crisium (+59, +17) lies toward the western sky.
+            const float3 east = cross(c, up);
+            const float longitude = atan2(dot(n, east), dot(n, f));
+            const float latitude = asin(clamp(dot(n, up), -1.0, 1.0));
+            const float2 uv = float2(0.5 + longitude / (2.0 * pi), 0.5 - latitude / pi);
+            // The map is a stretched mosaic, its range tens of times the
+            // Moon's: maria and highlands differ by about two in albedo, so
+            // its contrast about the mean is cut to `moon_contrast`.
+            const float albedo = lerp(1.0, moon_map.SampleLevel(uv, 0.0).r / max(moon.albedo_mean, 1.0e-7), moon_contrast);
+            // Lommel-Seeliger, 2 mu0 / (mu0 + mu), the regolith's single
+            // scattering: a full disc is flat to its limb, as photographs
+            // show, where Lambert darkened the limb and made it a rendered
+            // ball. Its mean over a full disc is one. It and Allen's
+            // integrated phase law differ away from full; that is accepted.
+            const float mu0 = max(dot(n, moon.toward_sun), 0.0);
+            const float mu = max(dot(n, f), 1.0e-4);
+            const float lit = 2.0 * mu0 / (mu0 + mu) + moon.earthshine;
+            // `radiance` is the full disc's mean as drawn, which the app sets
+            // for the picture rather than from the moon's light: the real
+            // surface is about 1e5 times its moonlit ground, past any
+            // exposure. Whiter than its light, as the eye and the camera see
+            // it, not the warm tint its reflectance gives the ground.
+            const float3 shaded = moon.radiance * albedo * lit;
+            const float3 L = min(lerp(dot(shaded, float3(0.2126, 0.7152, 0.0722)).xxx, shaded, 0.3), hdr_largest);
+            // The moon hides what lies behind it (the stars, the Milky Way),
+            // not the air in front of it: `air` is the atmosphere's own light
+            // along the view, which stays over the disc. Replacing it all made
+            // the unlit part a dark hole in the day sky, an object a few
+            // kilometres up rather than the moon.
+            sky = air + (sky - air) * (1.0 - coverage) + L * coverage;
+        }
+        sky += glow;
     }
 
     const HighClouds layer = lights.high_clouds;
@@ -175,7 +302,7 @@ float4 fragmentMain(Varying varying) : SV_Target
             const float3 up = normalize(q + float3(0.0, radius, 0.0));
             const float mu = max(dot(direction, up), 0.02);
             const float T = exp(-tau_v / mu);
-            const float3 toward_sun = normalize(lights.clouds.toward_sun);
+            const float3 toward_sun = normalize(layer.toward_sun);
             const float mu_s = dot(toward_sun, up);
             const float cosine = dot(direction, toward_sun);
             const float denominator = 1.0 + 0.8 * 0.8 - 2.0 * 0.8 * cosine;

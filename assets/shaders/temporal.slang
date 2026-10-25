@@ -192,6 +192,8 @@ Resolved fragmentMain(Varying varying)
     float nearest_weight = 0.0;
     float3 first_moment = float3(0.0, 0.0, 0.0);
     float3 second_moment = float3(0.0, 0.0, 0.0);
+    float3 darkest = float3(1.0e9, 1.0e9, 1.0e9);
+    float3 brightest = float3(-1.0e9, -1.0e9, -1.0e9);
     float closest_depth = 2.0;
     int2 closest = nearest;
 
@@ -209,6 +211,8 @@ Resolved fragmentMain(Varying varying)
             const float3 ycocg = toYCoCg(colour);
             first_moment += ycocg;
             second_moment += ycocg * ycocg;
+            darkest = min(darkest, ycocg);
+            brightest = max(brightest, ycocg);
 
             // Depth runs from 0 at the near plane, so the nearest surface is the
             // smallest value.
@@ -246,9 +250,15 @@ Resolved fragmentMain(Varying varying)
     {
         const float3 mean = first_moment / 9.0;
         const float3 spread = sqrt(max(second_moment / 9.0 - mean * mean, float3(0.0, 0.0, 0.0)));
-        const float3 low = mean - box_spread * spread;
-        const float3 high = mean + box_spread * spread;
-        const float3 before = compress(sampleHistory(history_uv));
+        // The spread's box cut to the neighbourhood's own extremes. A point
+        // of light (a star) widens the spread so far that the box reached
+        // below anything in the 3x3, and the Catmull-Rom's negative lobes
+        // round it then survived the clip and gathered, frame on frame,
+        // into a dark ring darker than the sky.
+        const float3 low = max(mean - box_spread * spread, darkest);
+        const float3 high = min(mean + box_spread * spread, brightest);
+        // The spline can undershoot below zero next to a bright texel.
+        const float3 before = compress(max(sampleHistory(history_uv), float3(0.0, 0.0, 0.0)));
         const float3 kept = fromYCoCg(clipToBox(toYCoCg(before), low, high));
         result = lerp(kept, now, temporal.blend * nearest_weight);
     }
