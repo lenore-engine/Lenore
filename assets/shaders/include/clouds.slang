@@ -140,23 +140,51 @@ static const uint cloud_shadow_steps = 6;
 // at `world`, toward `to_light` (unit). One where there is no layer or the
 // light is below the point's horizon. Past `cloud_fade_to` along the ray the
 // layer is left out, as it is drawn.
-float cloudShadow(Clouds layer, float3 world, float3 to_light)
+float cloudOpticalDepth(Clouds layer, float3 world, float3 to_light, uint steps)
 {
-    if (layer.period <= 0.0 || to_light.y <= 0.0) return 1.0;
+    if (layer.period <= 0.0 || to_light.y <= 0.0) return 0.0;
     const float radius = layer.planet_radius;
     const float h = world.y;
     const float top_altitude = layer.base + layer.thickness;
-    if (h >= top_altitude) return 1.0;
+    if (h >= top_altitude) return 0.0;
     const float enter = h < layer.base ? shellRoots(radius, h, to_light.y, layer.base).y : 0.0;
     const float leave = min(shellRoots(radius, h, to_light.y, top_altitude).y, cloud_fade_to);
-    if (enter < 0.0 || leave <= enter) return 1.0;
+    if (enter < 0.0 || leave <= enter) return 0.0;
 
-    const float step = (leave - enter) / float(cloud_shadow_steps);
+    const float step = (leave - enter) / float(steps);
     float depth = 0.0;
-    for (uint i = 0; i < cloud_shadow_steps; ++i)
+    for (uint i = 0; i < steps; ++i)
     {
         const float3 p = float3(0.0, h, 0.0) + to_light * (enter + (float(i) + 0.5) * step);
         depth += cloudExtinction(layer, world.xz + p.xz, cloudHeight(radius, p), false) * step;
     }
-    return exp(-depth);
+    return depth;
+}
+
+// Water droplets' forward scattering asymmetry, for the two-stream transport.
+static const float cloud_water_g = 0.85;
+static const float cloud_shadow_side = 12800.0;
+static const float cloud_shadow_texel = 25.0;
+
+float2 cloudTransmission(float tau)
+{
+    const float beam = exp(-tau);
+    const float total = 1.0 / (1.0 + 0.75 * (1.0 - cloud_water_g) * tau);
+    return float2(beam, max(total - beam, 0.0));
+}
+
+float2 cloudShadowKey(Clouds layer, float3 world, float3 to_light)
+{
+    return world.xz + to_light.xz * (layer.base - world.y) / to_light.y;
+}
+
+float2 cloudShadowOrigin(Clouds layer, float3 eye, float3 to_light)
+{
+    const float2 centre = cloudShadowKey(layer, eye, to_light);
+    return floor(centre / cloud_shadow_texel) * cloud_shadow_texel - cloud_shadow_side * 0.5;
+}
+
+float cloudShadow(Clouds layer, float3 world, float3 to_light)
+{
+    return exp(-cloudOpticalDepth(layer, world, to_light, cloud_shadow_steps));
 }

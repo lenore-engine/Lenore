@@ -121,6 +121,9 @@ pub const clouds: gpu.CloudShader = .{
     .vertex_entry = "vertexMain",
     .march_entry = "marchMain",
     .resolve_entry = "resolveMain",
+    .shadow_spirv = gpu.spirvWords(@embedFile("cloud_shadow")),
+    .shadow_vertex_entry = "vertexMain",
+    .shadow_entry = "fragmentMain",
 };
 
 // The probe field's update, one workgroup per probe tracing its rays with
@@ -318,6 +321,15 @@ pub const all = [_]Module{
             .{ .name = probe_light.vertex_entry, .stage = .vertex },
             .{ .name = probe_light.fragment_entry, .stage = .fragment },
             .{ .name = probe_light.inspect_entry, .stage = .compute },
+        },
+    },
+    .{
+        .name = "cloud_shadow",
+        .spirv = clouds.shadow_spirv,
+        .reflection = @embedFile("cloud_shadow_reflection"),
+        .entry_points = &.{
+            .{ .name = clouds.shadow_vertex_entry, .stage = .vertex },
+            .{ .name = clouds.shadow_entry, .stage = .fragment },
         },
     },
     .{

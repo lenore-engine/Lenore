@@ -13,6 +13,7 @@ const lenore = @import("lenore");
 
 test "the device-facing surface is compiled" {
     _ = &lenore.Engine.init;
+    _ = &lenore.Engine.setRenderScale;
     _ = &lenore.Engine.deinit;
     _ = &lenore.Engine.install;
     _ = &lenore.Engine.frameCamera;
@@ -32,6 +33,7 @@ test "the device-facing surface is compiled" {
     _ = &lenore.Engine.buildIndirect;
     _ = &lenore.Engine.settleIndirect;
     _ = &lenore.Engine.prepareIndirect;
+    _ = &lenore.Engine.abandonIndirect;
     _ = &lenore.Engine.promoteIndirect;
     // The scale it reads comes off the window, so the body needs one. The
     // arithmetic it hands that scale to is `fontPixelsFor`, tested on its own.

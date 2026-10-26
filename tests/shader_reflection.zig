@@ -1658,3 +1658,22 @@ test "moon sampler matches scene binding" {
     try testing.expectEqual(binding.slot, parameter.binding.index);
     try testing.expectEqual(gpu.vk.DescriptorType.combined_image_sampler, try descriptorTypeOf(parameter));
 }
+
+test "cloud shadow map uses the scene sampler and the frame light selection" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const shadow = try parse(arena.allocator(), reflectionFor("cloud_shadow"));
+    const push = find(shadow.parameters, "push") orelse return error.MissingCloudPushConstants;
+    try expectMirrors(gpu.CloudPass.ShadowPushConstants, try block(push));
+    for ([_][]const u8{ "scene", "cloud_shadow" }) |name| {
+        const parsed = try parse(arena.allocator(), reflectionFor(name));
+        const camera = find(parsed.parameters, "camera") orelse return error.MissingCameraBlock;
+        try expectMirrors(gpu.CameraUniform, try block(camera));
+    }
+    const scene = try parse(arena.allocator(), reflectionFor("scene"));
+    const binding = gpu.CloudPass.shadow_bindings[0];
+    const parameter = find(scene.parameters, binding.name) orelse return error.MissingCloudBinding;
+    try testing.expectEqual(@as(u32, gpu.scene_set_index), parameter.binding.space);
+    try testing.expectEqual(binding.slot, parameter.binding.index);
+    try testing.expectEqual(binding.kind, try descriptorTypeOf(parameter));
+}

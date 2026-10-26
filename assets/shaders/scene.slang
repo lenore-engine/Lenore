@@ -172,6 +172,30 @@ struct MaterialData
 // The low cloud layer, for the shadow it casts.
 #include "include/clouds.slang"
 
+[[vk::binding(23, 1)]] Sampler2D cloud_shadow;
+
+// The sun shadow map's light through the low clouds: its direct beam and
+// the share scattered through toward the ground (`cloudTransmission`). From
+// the map when the point's key falls inside it, else marched here.
+float2 cloudLight(float3 position, float3 to_light)
+{
+    if (lights.clouds.period <= 0.0 || to_light.y <= 0.0) return float2(1.0, 0.0);
+    if (position.y >= lights.clouds.base)
+        return cloudTransmission(cloudOpticalDepth(lights.clouds, position, to_light, 16));
+    const float2 key = cloudShadowKey(lights.clouds, position, to_light);
+    uint width, height;
+    cloud_shadow.GetDimensions(width, height);
+    if (width == 512)
+    {
+        const float2 origin = cloudShadowOrigin(lights.clouds, camera.position.xyz, to_light);
+        const float2 uv = (key - origin) / cloud_shadow_side;
+        // Keep the whole bilinear footprint within the map.
+        if (all(uv >= 0.5 / 512.0) && all(uv <= 1.0 - 0.5 / 512.0))
+            return cloud_shadow.SampleLevel(uv, 0.0).rg;
+    }
+    return cloudTransmission(cloudOpticalDepth(lights.clouds, float3(key.x, lights.clouds.base, key.y), to_light, 16));
+}
+
 static const uint debug_view_motion = 4;
 
 [[vk::binding(0, 2)]] Sampler2D base_colour;
@@ -1177,18 +1201,18 @@ float3 iblFresnel(float3 f0, float roughness, float n_dot_v, float2 f_ab)
 }
 
 // The ambient over the cosine lobe around `normal`, over pi.
-float3 ambientIrradiance(float3 normal)
+float3 ambientIrradiance(float3 normal, float3 extra = float3(0.0))
 {
-    return hemisphereIrradiance(lights.ambient.sky, lights.ambient.ground, normal);
+    return hemisphereIrradiance(lights.ambient.sky + extra, lights.ambient.ground, normal);
 }
 
 // What the surroundings send a diffuse surface, over pi: the probe field where
 // there is one, fading into the ambient past its edge, and the ambient alone
 // where there is none. The ambient is what an open point receives, which is
 // what a point the probes do not reach is taken to be.
-float3 surroundingIrradiance(float3 position, float3 normal, float3 to_eye)
+float3 surroundingIrradiance(float3 position, float3 normal, float3 to_eye, float3 extra)
 {
-    const float3 open = ambientIrradiance(normal);
+    const float3 open = ambientIrradiance(normal, extra);
     if (lights.probe_grid.enabled == 0) return open;
     const float pi = 3.14159265358979;
     return sampleProbeField(lights.probe_grid, position, normal, to_eye, open * pi) * (1.0 / pi);
@@ -1279,7 +1303,8 @@ float3 imageBasedLight(
     float3 to_eye,
     float2 uv1,
     float2 pixel,
-    bool screen)
+    bool screen,
+    float3 extra)
 {
     const float n_dot_v = max(dot(normal, to_eye), 0.0);
 
@@ -1308,7 +1333,7 @@ float3 imageBasedLight(
     float3 surroundings;
     if (lights.probe_grid.enabled == 0)
     {
-        surroundings = ambientIrradiance(normal);
+        surroundings = ambientIrradiance(normal, extra);
     }
     else
     {
@@ -1325,12 +1350,14 @@ float3 imageBasedLight(
         // room it is near zero and the room reflects itself, blurred to the
         // probes' second-order harmonics.
         const float pi = 3.14159265358979;
-        const float3 open = ambientIrradiance(normal);
+        const float3 open = ambientIrradiance(normal, extra);
         const float3 open_along = ambientIrradiance(reflection);
         const ProbeLookup lookup = screen
             ? probeLightAt(pixel, position)
             : sampleProbeReflection(lights.probe_grid, position, normal, to_eye, reflection, open * pi, open_along * pi);
         surroundings = lookup.irradiance * (1.0 / pi);
+        if (screen)
+            surroundings += probeFadeShare(lights.probe_grid, position) * hemisphereIrradiance(extra, float3(0.0), normal);
         const float3 room = max(lookup.along * (1.0 / pi) - lookup.visible * open_along, float3(0.0, 0.0, 0.0));
         if ((probe_test & probe_test_reflection) == 0)
             specular = specular * lookup.visible + room;
@@ -1521,10 +1548,21 @@ float4 shade(Varying varying, float4 vertex_colour, bool front_facing)
     const float3 to_eye = normalize(camera.position.xyz - varying.world_position);
 
     float3 radiance = float3(0.0);
+    float3 extra = float3(0.0);
     const uint live = min(lights.count.x, max_lights);
     for (uint index = 0; index < live; ++index)
     {
         const Light light = lights.lights[index];
+        // The light scattered through the clouds arrives from above whatever
+        // the surface faces, so it is taken before the tests that skip the
+        // light. It joins the sky's radiance, hence over pi, and falls on the
+        // ground at the sun's own slant.
+        float2 cloud = float2(1.0, 0.0);
+        if (light.kind == 0 && index == sun_shadow.light)
+        {
+            cloud = cloudLight(varying.world_position, -light.direction);
+            extra += light.colour * (light.intensity * cloud.y * max(-light.direction.y, 0.0) / 3.14159265358979);
+        }
         if (outsideClip(light, varying.world_position)) continue;
 
         // Toward the source, which is the direction a dot against the normal
@@ -1564,7 +1602,7 @@ float4 shade(Varying varying, float4 vertex_colour, bool front_facing)
         // Every directional light stands above the clouds: how much of the
         // light gets here at all, after the cheaper tests that can refuse it.
         if (light.kind == 0)
-            attenuation *= cloudShadow(lights.clouds, varying.world_position, to_light);
+            attenuation *= index == sun_shadow.light ? cloud.x : cloudShadow(lights.clouds, varying.world_position, to_light);
         // Only a point or a spot is ever given a layer; the frame refuses
         // anything else.
         if (light.shadow_layer != no_shadow_layer)
@@ -1588,7 +1626,7 @@ float4 shade(Varying varying, float4 vertex_colour, bool front_facing)
     if (view == 2) return float4(radiance, 1.0);
     if (view == 1)
     {
-        const float3 surroundings = surroundingIrradiance(varying.world_position, normal, to_eye);
+        const float3 surroundings = surroundingIrradiance(varying.world_position, normal, to_eye, extra);
         return float4(surroundings, 1.0);
     }
 
@@ -1628,7 +1666,7 @@ float4 shade(Varying varying, float4 vertex_colour, bool front_facing)
         to_eye,
         varying.uv1,
         varying.position.xy,
-        alpha_mode != alpha_mode_blend);
+        alpha_mode != alpha_mode_blend, extra);
 
     // Radiance the surface adds on its own, so it is outside the light loop and
     // unlit by construction. Section 3.9.3 makes the decoded linear sample a

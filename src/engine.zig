@@ -1688,6 +1688,13 @@ pub const Engine = struct {
         self.rememberIndirectLighting(key);
     }
 
+    // No frame in flight may still read the preparation's lights. The caller
+    // must drain those readers before abandoning and preparing another key.
+    pub fn abandonIndirect(self: *Engine) void {
+        if (self.probe_field) |*field| field.abandon();
+        self.indirect_completion = null;
+    }
+
     fn rememberIndirectLighting(self: *Engine, lighting: gpu.Probes.Lighting) void {
         @memcpy(self.indirect_lights[0..lighting.lights.len], lighting.lights);
         self.indirect_light_count = lighting.lights.len;
@@ -1926,6 +1933,14 @@ pub const Engine = struct {
     // the surface's own extent and not this one.
     pub fn renderExtent(self: *const Engine) platform.Extent2D {
         return scaledExtent(self.swapchain.currentExtent(), self.renderer_options.render_scale);
+    }
+
+    pub fn setRenderScale(self: *Engine, scale: f32) !void {
+        if (!(scale > 0) or scale > 1) return error.InvalidRenderScale;
+        if (scale == self.renderer_options.render_scale) return;
+        self.renderer_options.render_scale = scale;
+        // The swapchain path drains users and rebuilds targets and the upscaler together.
+        self.swapchain_stale = true;
     }
 
     // A camera cut: the next frame's resolve takes that frame alone, and the
@@ -2334,6 +2349,9 @@ pub const Engine = struct {
             // frame to move from (the first, after a resize or a reset) the
             // pass drops its history, as the temporal resolve does.
             const clouds = self.cloudFrame(look.clouds, time.index);
+            self.mark(commands, .cloud_shadow, .begin);
+            self.renderer.recordCloudShadow(commands, self.frame_index, if (clouds != null) (if (self.sun) |sun| sun.index else null) else null);
+            self.mark(commands, .cloud_shadow, .end);
             self.mark(commands, .clouds, .begin);
             self.renderer.recordCloudMarch(commands, self.frame_index, clouds);
             self.mark(commands, .clouds, .end);
