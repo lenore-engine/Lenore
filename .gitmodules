@@ -28,3 +28,6 @@
 [submodule "lenore-fsr"]
 	path = lenore-fsr
 	url = https://github.com/lenore-engine/lenore-fsr.git
+[submodule "lenore-audio"]
+	path = lenore-audio
+	url = https://github.com/lenore-engine/lenore-audio.git
