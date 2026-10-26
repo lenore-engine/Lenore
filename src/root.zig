@@ -161,3 +161,8 @@ pub const imageIndex = images.imageIndex;
 pub const ProbeInspection = @import("lenore-gpu").ProbeInspection;
 
 pub const StarMap = engine.StarMap;
+
+// Device lifetime and clip playback composed by the engine.
+pub const Audio = @import("audio.zig").Audio;
+pub const AudioOptions = @import("audio.zig").Options;
+pub const AudioError = @import("audio.zig").Error;

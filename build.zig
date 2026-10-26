@@ -33,6 +33,8 @@ pub fn build(b: *std.Build) void {
     // a KTX2 image it is handed, which is format support rather than policy.
     const ktx = b.dependency("lenore_ktx", .{ .target = target, .optimize = optimize });
     const ktx_import: std.Build.Module.Import = .{ .name = "lenore-ktx", .module = ktx.module("lenore-ktx") };
+    const audio = b.dependency("lenore_audio", .{ .target = target, .optimize = optimize });
+    const audio_import: std.Build.Module.Import = .{ .name = "lenore-audio", .module = audio.module("lenore-audio") };
     // A genre module: first-person movement and weapon handling. Nothing in
     // `src/` imports it; it is here to be re-exported to the games and the
     // examples, like the converter above.
@@ -69,6 +71,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .imports = &.{
             .{ .name = "build_options", .module = engine_options.createModule() },
+            audio_import,
             gltf_import,
             gpu_import,
             platform_import,
@@ -102,6 +105,7 @@ pub fn build(b: *std.Build) void {
     // `addModule` is exactly this put, so nothing here is a private mechanism;
     // what it adds is that the module already exists and must not be recreated.
     for ([_]std.Build.Module.Import{
+        audio_import,
         fps_import,
         gltf_import,
         gpu_import,
@@ -131,6 +135,7 @@ pub fn build(b: *std.Build) void {
     // is its `tests/reach.zig`, not an example.
     const imports = [_]std.Build.Module.Import{
         engine_import,
+        audio_import,
         fps_import,
         gltf_import,
         ktx_import,
