@@ -1636,3 +1636,570 @@ test "a hidden draw shown again starts motion at its new placement" {
             try testing.expectEqual(gpu.mat4(zm.translation(0, 0, 8)), instance.previous_model);
     }
 }
+
+// Read for its two counts and its streams and nothing else: a streamed region
+// checks ranges against the counts and refuses a skinned mesh, and nothing
+// here draws. Every test sets it through `readyStreamedMesh`, so none depends
+// on another having run first.
+var streamed_mesh: gpu.Mesh = undefined;
+
+// Six hundred indices over four hundred vertices, with no joint stream.
+fn readyStreamedMesh() *const gpu.Mesh {
+    streamed_mesh.index_count = 600;
+    streamed_mesh.vertex_count = 400;
+    streamed_mesh.streams = .{};
+    return &streamed_mesh;
+}
+
+// A level of one solid mesh at the origin and one blended mesh in front of it,
+// and a streamed region over `streamed_mesh` drawn with the level's third
+// material, which is solid.
+const WithStreamed = struct {
+    world: lenore.World,
+    vertices: [2][2]res.Vertex3D,
+    meshes: [2]gltf.importer.Mesh,
+    materials: [3]res.MaterialInfo,
+    model: gltf.importer.Model,
+
+    fn init(self: *WithStreamed, allocator: std.mem.Allocator, region_capacity: u32) !void {
+        self.vertices = .{
+            .{ vertexAt(.{ -1, -1, -1 }), vertexAt(.{ 1, 1, 1 }) },
+            .{ vertexAt(.{ -1, -1, 4 }), vertexAt(.{ 1, 1, 6 }) },
+        };
+        self.meshes = .{ meshAt(&self.vertices[0], 0), meshAt(&self.vertices[1], 1) };
+        self.materials = .{ material(.@"opaque"), material(.blend), material(.@"opaque") };
+        self.model = .{
+            .meshes = &self.meshes,
+            .materials = &self.materials,
+            .images = &.{},
+            .lights = &.{},
+            .skins = &.{},
+            .node_animation = null,
+            .morph_templates = &.{},
+        };
+        const resident = [_]*const gpu.Mesh{ &mesh_a, &mesh_a };
+        self.world = try lenore.World.init(allocator, &self.model, &resident, &.{ null, null }, .{
+            .capacity = capacity,
+            .streamed = .{ .mesh = readyStreamedMesh(), .material = 2, .capacity = region_capacity },
+        });
+    }
+
+    fn rebuild(self: *WithStreamed, view: zm.Mat, casters: ?zm.Mat) !void {
+        try self.world.plan.rebuild(self.world.meshes, null, self.world.placement, &.{}, .{ 0, 0, 0 }, view, casters);
+    }
+};
+
+// Six indices over four vertices starting at `first`, in a unit-wide box
+// running along z from `near` to `far`, or from x 5 to 6 when `aside`.
+fn streamedDraw(first: u32, near: f32, far: f32, aside: bool) lenore.StreamedDraw {
+    const x: res.Vec3 = if (aside) .{ 5, 0, 0 } else .{ -1, 0, 0 };
+    return .{
+        .range = .{ .first_index = first, .index_count = 6, .vertex_offset = @intCast(first), .vertex_count = 4 },
+        .bounds = .{ .min = x + res.Vec3{ 0, -1, near }, .max = x + res.Vec3{ 1, 1, far } },
+    };
+}
+
+// The ranges of the first streamed batch the plan records, or none.
+fn streamedRanges(plan: *const lenore.DrawPlan) []const gpu.DrawRange {
+    for (plan.records) |record| {
+        if (record.mesh == &streamed_mesh) return record.ranges;
+    }
+    return &.{};
+}
+
+// The cascade box of the tests below: the near half's square, from z 8.1 on.
+fn castsFromEight() zm.Mat {
+    return zm.mul(zm.translation(0, 0, -8), zm.orthographicLh(4, 4, 0.1, 1.0e6));
+}
+
+test "a failure while a region is built releases everything built before it" {
+    // Every allocation in turn, as for a skinned world, with the region's four
+    // last. The bound is above the number init makes, which the final round
+    // succeeding confirms.
+    var fail_at: usize = 0;
+    var built = false;
+    while (fail_at < 48) : (fail_at += 1) {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_at });
+        var fixture: WithStreamed = undefined;
+        if (fixture.init(failing.allocator(), 16)) {
+            fixture.world.deinit();
+            built = true;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            built = false;
+        }
+    }
+    try testing.expect(built);
+}
+
+test "a streamed region draws nothing until it is given a set" {
+    var fixture: WithStreamed = undefined;
+    try fixture.init(testing.allocator, 16);
+    defer fixture.world.deinit();
+
+    try fixture.rebuild(seesEverything(), null);
+    const plan = &fixture.world.plan;
+    // The level's two draws and nothing else, in the order a world without a
+    // region records them: the solid one, which casts with no cascade given,
+    // then the blended one, which never casts.
+    try testing.expectEqual(@as(usize, 2), plan.records.len);
+    for (plan.records) |record| try testing.expectEqual(@as(usize, 0), record.ranges.len);
+    try testing.expectEqual(@as(u32, 0), plan.records[0].material_index);
+    try testing.expectEqual(@as(u32, 1), plan.records[1].material_index);
+    try testing.expectEqual(@as(usize, 2), plan.visible_records);
+    try testing.expectEqual(@as(usize, 1), plan.caster_runs.visible);
+    try testing.expectEqual(@as(usize, 0), plan.caster_runs.culled);
+    // The region's one record is written all the same: identity, the
+    // region's material.
+    try testing.expectEqual(plan.ordered.len + 1, plan.instance_count);
+    const shared = plan.instances[plan.ordered.len];
+    try testing.expectEqual(gpu.mat4(zm.identity()), shared.model);
+    try testing.expectEqual(gpu.mat4(zm.identity()), shared.previous_model);
+    try testing.expectEqual(@as(u32, 2), shared.material_index);
+}
+
+test "streamed draws go to their half, casters first, and the plan they make is one the renderer takes" {
+    var fixture: WithStreamed = undefined;
+    try fixture.init(testing.allocator, 16);
+    defer fixture.world.deinit();
+
+    // One draw for each answer to the two tests: seen and casting, seen and
+    // not, out of view and casting, neither. Given in an order none of them
+    // is recorded in.
+    const seen_only = streamedDraw(0, 4, 6, false);
+    const seen_casting = streamedDraw(6, 9, 11, false);
+    const neither = streamedDraw(12, 4, 6, true);
+    const casting_only = streamedDraw(18, 30, 32, false);
+    try fixture.world.setStreamed(&.{ seen_only, neither, casting_only, seen_casting });
+    try fixture.rebuild(seesNearHalf(), castsFromEight());
+
+    const plan = &fixture.world.plan;
+    // Both level draws are in view and neither casts from z 8.1: the solid
+    // one lies behind it and the blended one never casts. So the visible half
+    // is the streamed casters, the streamed others, then the level's solid
+    // and blended draws; the culled half is the streamed caster, then the
+    // streamed draw that is neither.
+    try testing.expectEqual(@as(usize, 6), plan.records.len);
+    try testing.expectEqual(@as(usize, 4), plan.visible_records);
+    try testing.expectEqual(@as(usize, 1), plan.caster_runs.visible);
+    try testing.expectEqual(@as(usize, 1), plan.caster_runs.culled);
+    const expected = [_]?lenore.StreamedDraw{ seen_casting, seen_only, null, null, casting_only, neither };
+    for (plan.records, expected) |record, draw| {
+        if (draw) |streamed| {
+            try testing.expectEqual(@as(*const gpu.Mesh, &streamed_mesh), record.mesh);
+            try testing.expectEqual(@as(usize, 1), record.ranges.len);
+            try testing.expectEqual(streamed.range, record.ranges[0]);
+            try testing.expectEqual(@as(u32, 2), record.material_index);
+            try testing.expectEqual(@as(u32, @intCast(plan.ordered.len)), record.first_instance);
+            try testing.expectEqual(@as(u32, 1), record.instance_count);
+            try testing.expect(record.cull_mode.back_bit and !record.cull_mode.front_bit);
+            try testing.expect(record.front_face == .counter_clockwise);
+        } else {
+            try testing.expectEqual(@as(*const gpu.Mesh, &mesh_a), record.mesh);
+            try testing.expectEqual(@as(usize, 0), record.ranges.len);
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), plan.records[2].material_index);
+    try testing.expectEqual(@as(u32, 1), plan.records[3].material_index);
+
+    // The renderer's own checks take the spliced list: solid before blended
+    // in view, both caster runs inside their halves, every range inside the
+    // mesh, and the shared record inside the frame's instances. That the
+    // runs hold every caster rests on the order asserted above.
+    const records = [_]?gpu.MaterialRecord{
+        .{ .alpha = .@"opaque", .mask = .{ .alpha_cutoff = 0.5, .factor_alpha = 1 } },
+        .{ .alpha = .blend, .mask = .{ .alpha_cutoff = 0.5, .factor_alpha = 1 } },
+        .{ .alpha = .@"opaque", .mask = .{ .alpha_cutoff = 0.5, .factor_alpha = 1 } },
+    };
+    const counts = [_]usize{plan.instance_count};
+    const planned = try gpu.planRecording(.{
+        .material_records = &records,
+        .frame_instance_counts = &counts,
+        .material_buffer_ready = true,
+        .environment_ready = true,
+        .lightmap_ready = true,
+        .bloom_levels = 5,
+    }, .{
+        .frame_index = 0,
+        .batches = plan.records,
+        .visible = plan.visible_records,
+        .casters = plan.caster_runs,
+        .background = .environment,
+        .bloom = null,
+        .post = .{},
+    });
+    // The background goes where the blended run opens, after everything solid
+    // in view, the streamed batches included.
+    try testing.expectEqual(@as(?usize, 3), planned.background_slot);
+    try testing.expectEqual(&plan.records[0], &planned.casters[0][0]);
+    try testing.expectEqual(&plan.records[4], &planned.casters[1][0]);
+}
+
+test "several streamed draws of one half share one batch" {
+    var fixture: WithStreamed = undefined;
+    try fixture.init(testing.allocator, 16);
+    defer fixture.world.deinit();
+
+    try fixture.world.setStreamed(&.{
+        streamedDraw(0, 4, 6, false),
+        streamedDraw(6, 5, 7, false),
+        streamedDraw(12, 6, 8, false),
+    });
+    try fixture.rebuild(seesEverything(), null);
+    // Everything is in view and everything casts with no cascade given, so
+    // the three are one batch, right after the level's solid draw, which casts
+    // too, and ahead of its blended one.
+    const plan = &fixture.world.plan;
+    try testing.expectEqual(@as(usize, 3), plan.records.len);
+    try testing.expectEqual(@as(*const gpu.Mesh, &streamed_mesh), plan.records[1].mesh);
+    try testing.expectEqual(@as(usize, 3), plan.records[1].ranges.len);
+    try testing.expectEqual(@as(usize, 2), plan.caster_runs.visible);
+}
+
+test "a shorter set drops the draws past it" {
+    var fixture: WithStreamed = undefined;
+    try fixture.init(testing.allocator, 16);
+    defer fixture.world.deinit();
+
+    try fixture.world.setStreamed(&.{ streamedDraw(0, 4, 6, false), streamedDraw(6, 4, 6, false) });
+    try fixture.world.setStreamed(&.{streamedDraw(12, 4, 6, false)});
+    try fixture.rebuild(seesEverything(), null);
+    const drawn = streamedRanges(&fixture.world.plan);
+    try testing.expectEqual(@as(usize, 1), drawn.len);
+    try testing.expectEqual(@as(u32, 12), drawn[0].first_index);
+
+    try fixture.world.setStreamed(&.{});
+    try fixture.rebuild(seesEverything(), null);
+    try testing.expectEqual(@as(usize, 2), fixture.world.plan.records.len);
+}
+
+test "a set given after the plan is built leaves that plan's draws as they were" {
+    var fixture: WithStreamed = undefined;
+    try fixture.init(testing.allocator, 16);
+    defer fixture.world.deinit();
+
+    try fixture.world.setStreamed(&.{ streamedDraw(0, 4, 6, false), streamedDraw(6, 4, 6, false) });
+    try fixture.rebuild(seesEverything(), null);
+    const planned = streamedRanges(&fixture.world.plan);
+    try testing.expectEqual(@as(usize, 2), planned.len);
+    var before: [2]gpu.DrawRange = undefined;
+    @memcpy(&before, planned);
+
+    // As from a hook after `World.update`: the frame being recorded was planned
+    // with the set before, and still draws it.
+    try fixture.world.setStreamed(&.{ streamedDraw(12, 4, 6, false), streamedDraw(18, 4, 6, false) });
+    try testing.expectEqualSlices(gpu.DrawRange, &before, streamedRanges(&fixture.world.plan));
+
+    try fixture.rebuild(seesEverything(), null);
+    const next = streamedRanges(&fixture.world.plan);
+    try testing.expectEqual(@as(usize, 2), next.len);
+    try testing.expectEqual(@as(u32, 12), next[0].first_index);
+    try testing.expectEqual(@as(u32, 18), next[1].first_index);
+}
+
+test "a refused set leaves the one before it drawn" {
+    var fixture: WithStreamed = undefined;
+    try fixture.init(testing.allocator, 2);
+    defer fixture.world.deinit();
+
+    // Near the end of the indices and well inside the vertices, which is
+    // accepted only if the indices are checked against the index count and the
+    // vertices against the vertex count, and not the other way round.
+    var near_the_last_index = streamedDraw(0, 4, 6, false);
+    near_the_last_index.range.first_index = 590;
+    try fixture.world.setStreamed(&.{near_the_last_index});
+
+    // The second is flat, as a level stretch of ground is: a box whose minimum
+    // meets its maximum on an axis is not inverted.
+    var flat = streamedDraw(6, 4, 6, false);
+    flat.bounds.max[1] = flat.bounds.min[1];
+    const kept = [_]lenore.StreamedDraw{ streamedDraw(0, 4, 6, false), flat };
+    try fixture.world.setStreamed(&kept);
+
+    // Each refused set opens with a draw that would have been accepted, so a
+    // set written as it is checked would leave that one behind.
+    var past_the_indices = streamedDraw(0, 4, 6, false);
+    past_the_indices.range.first_index = 597;
+    try testing.expectError(error.DrawRangeOutOfMesh, fixture.world.setStreamed(&.{ streamedDraw(12, 4, 6, false), past_the_indices }));
+    // Past the vertices but inside the index count, the converse of the one
+    // accepted above.
+    var past_the_vertices = streamedDraw(0, 4, 6, false);
+    past_the_vertices.range.vertex_offset = 398;
+    try testing.expectError(error.DrawRangeOutOfMesh, fixture.world.setStreamed(&.{ streamedDraw(12, 4, 6, false), past_the_vertices }));
+    var not_finite = streamedDraw(0, 4, 6, false);
+    not_finite.bounds.max[1] = std.math.nan(f32);
+    try testing.expectError(error.StreamedBoundsInvalid, fixture.world.setStreamed(&.{ streamedDraw(12, 4, 6, false), not_finite }));
+    var unbounded = streamedDraw(0, 4, 6, false);
+    unbounded.bounds.min[0] = -std.math.inf(f32);
+    try testing.expectError(error.StreamedBoundsInvalid, fixture.world.setStreamed(&.{ streamedDraw(12, 4, 6, false), unbounded }));
+    var far_not_finite = streamedDraw(0, 4, 6, false);
+    far_not_finite.bounds.min[2] = std.math.nan(f32);
+    try testing.expectError(error.StreamedBoundsInvalid, fixture.world.setStreamed(&.{ streamedDraw(12, 4, 6, false), far_not_finite }));
+    // Corners swapped on one axis: finite, and a box the frustum test would
+    // read the wrong corner of.
+    var inverted = streamedDraw(0, 4, 6, false);
+    inverted.bounds.min[2] = 6;
+    inverted.bounds.max[2] = 4;
+    try testing.expectError(error.StreamedBoundsInvalid, fixture.world.setStreamed(&.{ streamedDraw(12, 4, 6, false), inverted }));
+    try testing.expectError(error.StreamedCapacityExceeded, fixture.world.setStreamed(&.{
+        streamedDraw(12, 4, 6, false),
+        streamedDraw(18, 4, 6, false),
+        streamedDraw(24, 4, 6, false),
+    }));
+
+    try fixture.rebuild(seesEverything(), null);
+    const drawn = streamedRanges(&fixture.world.plan);
+    try testing.expectEqual(@as(usize, 2), drawn.len);
+    try testing.expectEqual(kept[0].range, drawn[0]);
+    try testing.expectEqual(kept[1].range, drawn[1]);
+}
+
+test "a world built without a region refuses a set and keeps no record for one" {
+    var fixture: Ordered = undefined;
+    try fixture.init(testing.allocator, zm.identity(), &.{ null, null, null });
+    defer fixture.world.deinit();
+
+    try testing.expectError(error.NoStreamedRegion, fixture.world.setStreamed(&.{streamedDraw(0, 4, 6, false)}));
+    try fixture.world.plan.rebuild(fixture.world.meshes, null, zm.identity(), &.{}, .{ 0, 0, 0 }, seesEverything(), null);
+    try testing.expectEqual(fixture.world.plan.ordered.len, fixture.world.plan.instance_count);
+}
+
+test "the region costs the instance ring one record whatever its capacity" {
+    var vertices = [_]res.Vertex3D{ vertexAt(.{ 0, 0, 0 }), vertexAt(.{ 1, 1, 1 }) };
+    var meshes: [8]gltf.importer.Mesh = @splat(meshAt(&vertices, 0));
+    var materials = [_]res.MaterialInfo{material(.@"opaque")};
+    var model: gltf.importer.Model = .{
+        .meshes = &meshes,
+        .materials = &materials,
+        .images = &.{},
+        .lights = &.{},
+        .skins = &.{},
+        .node_animation = null,
+        .morph_templates = &.{},
+    };
+    const resident: [8]*const gpu.Mesh = @splat(&mesh_a);
+    const registrations: [8]?u32 = @splat(null);
+    const region: lenore.WorldStreamed = .{ .mesh = readyStreamedMesh(), .material = 0, .capacity = 100_000 };
+
+    // Seven draws and the region's record fill the room for eight.
+    model.meshes = meshes[0..7];
+    var fits = try lenore.World.init(testing.allocator, &model, resident[0..7], registrations[0..7], .{
+        .capacity = capacity,
+        .streamed = region,
+    });
+    fits.deinit();
+
+    // Eight draws fill it alone, so the region's record does not fit.
+    model.meshes = &meshes;
+    try testing.expectError(error.InstanceCapacityExceeded, lenore.World.init(testing.allocator, &model, &resident, &registrations, .{
+        .capacity = capacity,
+        .streamed = region,
+    }));
+}
+
+test "the region's material is found across the whole table and must be solid" {
+    var fixture: WithProp = undefined;
+    // The level's material 0 is solid, the prop's two follow it: 1 blends and
+    // 2 is solid.
+    try fixture.init(testing.allocator);
+    fixture.world.deinit();
+    fixture.prop_materials[1].rendering.double_sided = true;
+
+    const level_resident = [_]*const gpu.Mesh{&mesh_a};
+    const prop_resident = [_]*const gpu.Mesh{ &mesh_a, &mesh_a };
+    const props = [_]lenore.PropSource{.{ .model = &fixture.prop, .meshes = &prop_resident }};
+    const mesh = readyStreamedMesh();
+    var world = try lenore.World.init(testing.allocator, &fixture.level, &level_resident, &.{null}, .{
+        .capacity = capacity,
+        .props = &props,
+        .streamed = .{ .mesh = mesh, .material = 2, .capacity = 4 },
+    });
+    // The prop's second material is double-sided, so nothing is culled.
+    const batch = world.plan.streamed.?.batch;
+    try testing.expectEqual(@as(u32, 2), batch.material_index);
+    try testing.expect(!batch.cull_mode.back_bit and !batch.cull_mode.front_bit);
+    world.deinit();
+
+    try testing.expectError(error.StreamedMaterialBlended, lenore.World.init(testing.allocator, &fixture.level, &level_resident, &.{null}, .{
+        .capacity = capacity,
+        .props = &props,
+        .streamed = .{ .mesh = mesh, .material = 1, .capacity = 4 },
+    }));
+    try testing.expectError(error.StreamedMaterialOutOfRange, lenore.World.init(testing.allocator, &fixture.level, &level_resident, &.{null}, .{
+        .capacity = capacity,
+        .props = &props,
+        .streamed = .{ .mesh = mesh, .material = 3, .capacity = 4 },
+    }));
+}
+
+test "a region over a skinned mesh or a mesh without indices is refused" {
+    var fixture: WithProp = undefined;
+    try fixture.init(testing.allocator);
+    fixture.world.deinit();
+
+    var skinned: gpu.Mesh = undefined;
+    skinned.streams = .{ .skinned = true };
+    try testing.expectError(error.StreamedMeshSkinned, lenore.World.init(testing.allocator, &fixture.level, &.{&mesh_a}, &.{null}, .{
+        .capacity = capacity,
+        .streamed = .{ .mesh = &skinned, .material = 0, .capacity = 4 },
+    }));
+
+    var unindexed: gpu.Mesh = undefined;
+    unindexed.streams = .{};
+    unindexed.vertex_count = 400;
+    unindexed.index_count = 0;
+    try testing.expectError(error.StreamedMeshWithoutIndices, lenore.World.init(testing.allocator, &fixture.level, &.{&mesh_a}, &.{null}, .{
+        .capacity = capacity,
+        .streamed = .{ .mesh = &unindexed, .material = 0, .capacity = 4 },
+    }));
+}
+
+test "the culled half splices like the visible one, and the shared record follows only what is kept" {
+    // Four level draws giving three answers to the camera and cascade tests:
+    // in view and not casting (solid at the origin, and a blended one in front
+    // of it), out of view and casting (solid from z 30), and neither (solid
+    // off to the side). None is in view and casting, so the visible half has
+    // no slot casters here; that case is the one-batch test's. Then a prop of
+    // two meshes whose one copy stays hidden, so two planned draws are never
+    // ordered.
+    var vertices = [4][2]res.Vertex3D{
+        .{ vertexAt(.{ -1, -1, -1 }), vertexAt(.{ 1, 1, 1 }) },
+        .{ vertexAt(.{ -1, -1, 4 }), vertexAt(.{ 1, 1, 6 }) },
+        .{ vertexAt(.{ -1, -1, 30 }), vertexAt(.{ 1, 1, 32 }) },
+        .{ vertexAt(.{ 5, -1, 4 }), vertexAt(.{ 6, 1, 6 }) },
+    };
+    var meshes = [_]gltf.importer.Mesh{
+        meshAt(&vertices[0], 0),
+        meshAt(&vertices[1], 1),
+        meshAt(&vertices[2], 0),
+        meshAt(&vertices[3], 0),
+    };
+    var materials = [_]res.MaterialInfo{ material(.@"opaque"), material(.blend), material(.@"opaque") };
+    var model: gltf.importer.Model = .{
+        .meshes = &meshes,
+        .materials = &materials,
+        .images = &.{},
+        .lights = &.{},
+        .skins = &.{},
+        .node_animation = null,
+        .morph_templates = &.{},
+    };
+    var prop_vertices = [_]res.Vertex3D{ vertexAt(.{ 0, 0, 0 }), vertexAt(.{ 1, 1, 1 }) };
+    var prop_meshes = [_]gltf.importer.Mesh{ meshAt(&prop_vertices, 0), meshAt(&prop_vertices, 0) };
+    var prop_materials = [_]res.MaterialInfo{material(.@"opaque")};
+    var prop = model;
+    prop.meshes = &prop_meshes;
+    prop.materials = &prop_materials;
+    const resident: [4]*const gpu.Mesh = @splat(&mesh_a);
+    const registrations: [4]?u32 = @splat(null);
+    const prop_resident: [2]*const gpu.Mesh = @splat(&mesh_a);
+    var world = try lenore.World.init(testing.allocator, &model, &resident, &registrations, .{
+        .capacity = capacity,
+        .props = &.{.{ .model = &prop, .meshes = &prop_resident }},
+        .streamed = .{ .mesh = readyStreamedMesh(), .material = 2, .capacity = 16 },
+    });
+    defer world.deinit();
+
+    const seen_only = streamedDraw(0, 4, 6, false);
+    const seen_casting = streamedDraw(6, 9, 11, false);
+    const neither = streamedDraw(12, 4, 6, true);
+    const casting_only = streamedDraw(18, 30, 32, false);
+    try world.setStreamed(&.{ seen_only, neither, casting_only, seen_casting });
+    try world.plan.rebuild(world.meshes, null, world.placement, world.prop_placements, .{ 0, 0, 0 }, seesNearHalf(), castsFromEight());
+
+    const plan = &world.plan;
+    // The hidden copy's two draws were compacted away, so the shared record
+    // sits right after the four kept ones and not after every planned draw.
+    try testing.expectEqual(@as(usize, 4), plan.ordered.len);
+    try testing.expect(plan.ordered.len < plan.candidates.len);
+    try testing.expectEqual(@as(usize, 5), plan.instance_count);
+    try testing.expectEqual(gpu.mat4(zm.identity()), plan.instances[4].model);
+    try testing.expectEqual(@as(u32, 2), plan.instances[4].material_index);
+
+    // In view: the streamed caster and the streamed other, then the level's
+    // solid and blended draws. Behind the boundary: the level's culled
+    // caster, the streamed caster and the streamed other, then the level's
+    // culled draw that is neither. Each half's casters lead it.
+    try testing.expectEqual(@as(usize, 8), plan.records.len);
+    try testing.expectEqual(@as(usize, 4), plan.visible_records);
+    try testing.expectEqual(@as(usize, 1), plan.caster_runs.visible);
+    try testing.expectEqual(@as(usize, 2), plan.caster_runs.culled);
+    const expected = [_]?lenore.StreamedDraw{ seen_casting, seen_only, null, null, null, casting_only, neither, null };
+    for (plan.records, expected) |record, draw| {
+        if (draw) |streamed| {
+            try testing.expectEqual(@as(*const gpu.Mesh, &streamed_mesh), record.mesh);
+            try testing.expectEqual(streamed.range, record.ranges[0]);
+            try testing.expectEqual(@as(u32, 4), record.first_instance);
+        } else {
+            try testing.expectEqual(@as(*const gpu.Mesh, &mesh_a), record.mesh);
+            try testing.expectEqual(@as(usize, 0), record.ranges.len);
+        }
+    }
+    // The level's draws by their boxes: the origin and the blended one in
+    // view, the one from z 30 and the one aside behind the boundary.
+    try testing.expectEqual(@as(u32, 0), plan.records[2].material_index);
+    try testing.expectEqual(@as(u32, 1), plan.records[3].material_index);
+    try testing.expectEqual(@as(u32, 2), plan.ordered[plan.records[4].first_instance]);
+    try testing.expectEqual(@as(u32, 3), plan.ordered[plan.records[7].first_instance]);
+
+    const records = [_]?gpu.MaterialRecord{
+        .{ .alpha = .@"opaque", .mask = .{ .alpha_cutoff = 0.5, .factor_alpha = 1 } },
+        .{ .alpha = .blend, .mask = .{ .alpha_cutoff = 0.5, .factor_alpha = 1 } },
+        .{ .alpha = .@"opaque", .mask = .{ .alpha_cutoff = 0.5, .factor_alpha = 1 } },
+        .{ .alpha = .@"opaque", .mask = .{ .alpha_cutoff = 0.5, .factor_alpha = 1 } },
+    };
+    const counts = [_]usize{plan.instance_count};
+    const planned = try gpu.planRecording(.{
+        .material_records = &records,
+        .frame_instance_counts = &counts,
+        .material_buffer_ready = true,
+        .environment_ready = true,
+        .lightmap_ready = true,
+        .bloom_levels = 5,
+    }, .{
+        .frame_index = 0,
+        .batches = plan.records,
+        .visible = plan.visible_records,
+        .casters = plan.caster_runs,
+        .background = .environment,
+        .bloom = null,
+        .post = .{},
+    });
+    try testing.expectEqual(@as(usize, 2), planned.casters[1].len);
+    try testing.expectEqual(&plan.records[4], &planned.casters[1][0]);
+}
+
+test "the level's placement moves the level's draws and not the streamed ones" {
+    var fixture: WithStreamed = undefined;
+    try fixture.init(testing.allocator, 16);
+    defer fixture.world.deinit();
+
+    // Carried 100 m along z, the level leaves the near half, and a streamed
+    // draw where the level was stays in it, drawn with the identity record.
+    fixture.world.placement = zm.translation(0, 0, 100);
+    try fixture.world.setStreamed(&.{streamedDraw(0, 4, 6, false)});
+    try fixture.rebuild(seesNearHalf(), null);
+    const plan = &fixture.world.plan;
+    try testing.expectEqual(@as(usize, 1), plan.visible_records);
+    try testing.expectEqual(@as(*const gpu.Mesh, &streamed_mesh), plan.records[0].mesh);
+    const shared = plan.instances[plan.ordered.len];
+    try testing.expectEqual(gpu.mat4(zm.identity()), shared.model);
+    try testing.expectEqual(gpu.mat4(zm.identity()), shared.previous_model);
+}
+
+test "a streamed set moves no caster and leaves the bounds to the level" {
+    var fixture: WithStreamed = undefined;
+    try fixture.init(testing.allocator, 16);
+    defer fixture.world.deinit();
+
+    var morph_pass: gpu.MorphPass = undefined;
+    const time: lenore.FrameTime = .{ .elapsed_ns = 0, .interval_ns = 0, .delta = 0, .index = 0 };
+    try fixture.world.setStreamed(&.{ streamedDraw(0, 40, 60, false), streamedDraw(6, 4, 6, true) });
+    const state = try fixture.world.update(&morph_pass, 0, time, .{ 0, 0, 0 }, seesEverything(), null);
+    try testing.expect(!fixture.world.castersMove());
+    try testing.expectEqual(res.Vec3{ -1, -1, -1 }, fixture.world.bounds.min);
+    try testing.expectEqual(res.Vec3{ 1, 1, 6 }, fixture.world.bounds.max);
+    // The frame hands the renderer the shared record with the level's two.
+    try testing.expectEqual(@as(usize, 3), state.instances.len);
+    try testing.expectEqual(@as(u32, 2), state.instances[2].material_index);
+}

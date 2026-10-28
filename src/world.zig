@@ -37,6 +37,120 @@ pub const WorldError = error{
     TooManyMaterials,
     NoSuchProp,
     NoSuchPropInstance,
+    // The streamed region's material blends. The region has no depth to order
+    // a blended draw by, so it holds solid geometry only.
+    StreamedMaterialBlended,
+    // The streamed region's mesh carries joint indices. Its draws would read
+    // the frame's joint array through the shared record, which has no pose of
+    // its own, so a region is refused one as a prop is.
+    StreamedMeshSkinned,
+    // The streamed region's mesh has no index buffer. Every streamed draw is a
+    // window of the indices, so such a region could take no set but an empty
+    // one; refused at init rather than at every set.
+    StreamedMeshWithoutIndices,
+    // The streamed region's material is past the end of the table it indexes,
+    // the level model's materials and then every prop's. Its own name, so that
+    // a region set up wrongly is not mistaken for a model that is.
+    StreamedMaterialOutOfRange,
+};
+
+// What `setStreamed` refuses. Nothing of the set it was given is written.
+pub const StreamedError = gpu.DrawRangeError || error{
+    // The world was built without a streamed region.
+    NoStreamedRegion,
+    StreamedCapacityExceeded,
+    // A box with a NaN or an infinity in it, or with its minimum past its
+    // maximum on an axis. The frustum test reads one corner of the box against
+    // each plane: a NaN disables every plane that reads it, which then cannot
+    // reject the draw, and an inverted box hands a plane the wrong corner,
+    // which can reject a draw that is in view. Either culls the draw wrongly.
+    StreamedBoundsInvalid,
+};
+
+// One streamed draw: a range of the region's mesh, and the box in world space
+// its vertices lie in, which is all a draw placed at identity is culled on.
+pub const StreamedDraw = struct {
+    range: gpu.DrawRange,
+    bounds: res.Aabb,
+};
+
+// Geometry streamed in while the world runs, drawn beside the level model and
+// the props: ranges of one mesh, each where its vertices already are in the
+// world, all solid and of one material. Terrain made resident chunk by chunk is
+// what it is shaped by.
+//
+// A region of the plan of its own rather than more slots in the arrays the
+// plan keeps per draw, because what a slot pays for every frame is what such
+// geometry does not need. Placed at identity, it has no matrix, no winding to
+// settle and no motion history; solid, it has no depth to order; ranges of one
+// mesh, it batches into at most four record batches, two to a half and
+// adjacent within it, so a pass binds the mesh once for each half it records
+// rather than once a draw. A range costs two box tests a frame, a check of its
+// counts when the renderer plans the frame, and a draw call in each pass that
+// records it, and every range reads one shared instance record. A slot costs
+// its matrix, its depth and both ordering passes every frame whether anything
+// is in it or not, and while it is present an instance record and, as a
+// distinct mesh, a record batch of its own.
+pub const StreamedRegion = struct {
+    // What every streamed batch is copied from: the mesh, the material and its
+    // face culling, the front face identity placement gives, one instance.
+    // `first_instance` and `ranges` are filled in each frame.
+    batch: gpu.RecordBatch,
+    // The draws `setStreamed` last gave, `live` of them. Every slice here is
+    // as long as the region's capacity.
+    ranges: []gpu.DrawRange,
+    bounds: []res.Aabb,
+    live: usize = 0,
+    // This frame's draws: the ones the camera can see in `visible` and the
+    // rest in `culled`. Casters are written from the front of each and the
+    // others from the back, so one pass over the live draws leaves each half
+    // as two runs.
+    visible: []gpu.DrawRange,
+    culled: []gpu.DrawRange,
+    runs: Runs = .{},
+
+    pub const Runs = struct {
+        visible_casters: usize = 0,
+        visible_others: usize = 0,
+        culled_casters: usize = 0,
+        culled_others: usize = 0,
+    };
+
+    // The four runs the last `sort` left, in the order the plan records them:
+    // casters then others, the camera's half then the culled one.
+    pub fn sorted(self: *const StreamedRegion) [4][]const gpu.DrawRange {
+        const end = self.ranges.len;
+        return .{
+            self.visible[0..self.runs.visible_casters],
+            self.visible[end - self.runs.visible_others ..],
+            self.culled[0..self.runs.culled_casters],
+            self.culled[end - self.runs.culled_others ..],
+        };
+    }
+
+    fn sort(self: *StreamedRegion, frustum: scene.Frustum, casters: ?scene.Frustum) void {
+        const end = self.ranges.len;
+        var runs: Runs = .{};
+        for (self.ranges[0..self.live], self.bounds[0..self.live]) |range, box| {
+            const caster = if (casters) |cascade| cascade.intersectsAabb(box) else true;
+            if (frustum.intersectsAabb(box)) {
+                if (caster) {
+                    self.visible[runs.visible_casters] = range;
+                    runs.visible_casters += 1;
+                } else {
+                    runs.visible_others += 1;
+                    self.visible[end - runs.visible_others] = range;
+                }
+            } else if (caster) {
+                self.culled[runs.culled_casters] = range;
+                runs.culled_casters += 1;
+            } else {
+                runs.culled_others += 1;
+                self.culled[end - runs.culled_others] = range;
+            }
+        }
+        self.runs = runs;
+    }
 };
 
 // A model drawn at a matrix the application sets every frame: a held weapon, a
@@ -192,9 +306,20 @@ pub const DrawPlan = struct {
     // By mesh index, rewritten whenever the frame slot changes.
     vertex_sources: []?gpu.MeshVertexSource,
 
+    // Null for a world built without one. Its batches are in `records` and
+    // not in `batches`, and its one instance record follows the ordered
+    // draws' records.
+    streamed: ?StreamedRegion = null,
+
     // The last rebuild's output.
     ordered: []const u32 = &.{},
+    // How much of `instances` the frame uses: one record per ordered draw, and
+    // the streamed region's after them.
+    instance_count: usize = 0,
     batches: []const RecordPlan.Batch = &.{},
+    // `batches` translated, with the streamed region's batches, up to four,
+    // spliced in after each half's casters. The two correspond index for index
+    // only in a world without a region.
     records: []const gpu.RecordBatch = &.{},
     // How many of `records` the camera can see. They are a prefix, so a camera
     // pass records that much and a local bake records all of them: a caster
@@ -302,6 +427,24 @@ pub const DrawPlan = struct {
                 .material_index = self.candidates[draw_index].material,
             };
         }
+        self.instance_count = self.ordered.len;
+
+        var streamed: [4][]const gpu.DrawRange = @splat(&.{});
+        if (self.streamed) |*region| {
+            region.sort(frustum, caster_frustum);
+            streamed = region.sorted();
+            // Every streamed range draws with this one record: identity in
+            // this frame and the last, since the vertices are already where
+            // they are drawn and do not move.
+            self.instances[self.ordered.len] = .{
+                .model = gpu.mat4(zm.identity()),
+                .previous_model = gpu.mat4(zm.identity()),
+                .joint_base = translate.jointBase(scene.no_joint_base),
+                .material_index = region.batch.material_index,
+            };
+            self.instance_count += 1;
+        }
+        const template: ?gpu.RecordBatch = if (self.streamed) |region| region.batch else null;
 
         // The culled casters' run counts only what was kept: a hidden copy is
         // never a caster, since `present` is false for it and the culled
@@ -319,18 +462,56 @@ pub const DrawPlan = struct {
             self.batch_storage,
         );
         self.batches = built.batches;
-        self.visible_records = built.visible;
-        self.caster_runs = .{ .visible = built.cuts[0], .culled = built.cuts[2] - built.cuts[1] };
-        self.records = try translate.recordBatches(
-            built.batches,
-            self.ordered,
-            self.vertex_sources,
-            self.record_storage,
-        );
+
+        // The slots' batches in the four runs the cuts make, with the streamed
+        // ones between them: each half's streamed casters right after its own
+        // casters, so both caster runs stay whole, and its other streamed
+        // batches after those, still ahead of every blended batch in view.
+        // With no region the streamed runs are empty and this is the slots'
+        // batches as built.
+        const cuts = built.cuts;
+        var written = try self.recordRun(built.batches[0..cuts[0]], 0);
+        written += self.streamedBatch(template, streamed[0], written);
+        const visible_caster_records = written;
+        written += self.streamedBatch(template, streamed[1], written);
+        written += try self.recordRun(built.batches[cuts[0]..cuts[1]], written);
+        const visible_records = written;
+        written += try self.recordRun(built.batches[cuts[1]..cuts[2]], written);
+        written += self.streamedBatch(template, streamed[2], written);
+        const culled_caster_records = written - visible_records;
+        written += self.streamedBatch(template, streamed[3], written);
+        written += try self.recordRun(built.batches[cuts[2]..], written);
+        self.records = self.record_storage[0..written];
+        self.visible_records = visible_records;
+        self.caster_runs = .{ .visible = visible_caster_records, .culled = culled_caster_records };
         if (self.previous_present.len > 0) {
             @memcpy(self.previous_matrices, self.matrices);
             @memcpy(self.previous_present, self.present);
         }
+    }
+
+    // Translates a run of the slots' batches into the records at `at`, and
+    // returns how many it wrote.
+    fn recordRun(self: *DrawPlan, batches: []const RecordPlan.Batch, at: usize) !usize {
+        const records = try translate.recordBatches(
+            batches,
+            self.ordered,
+            self.vertex_sources,
+            self.record_storage[at..],
+        );
+        return records.len;
+    }
+
+    // Writes one streamed batch over `ranges` at `at`, reading the instance
+    // record after the ordered draws' and drawing every range with it, and
+    // returns how many it wrote: none for an empty run.
+    fn streamedBatch(self: *DrawPlan, template: ?gpu.RecordBatch, ranges: []const gpu.DrawRange, at: usize) usize {
+        var batch = template orelse return 0;
+        if (ranges.len == 0) return 0;
+        batch.first_instance = @intCast(self.ordered.len);
+        batch.ranges = ranges;
+        self.record_storage[at] = batch;
+        return 1;
     }
 };
 
@@ -341,6 +522,8 @@ pub const DrawPlan = struct {
 // Only `World.update` returns one, and it returns one only after it has advanced
 // every animator, resolved this frame's vertex sources and rebuilt the plan.
 pub const FrameState = struct {
+    // One per ordered draw, and with a streamed region one more after them,
+    // which every streamed batch reads.
     instances: []const gpu.Instance,
     joints: []const gpu.Joint,
     previous_joints: []const gpu.Joint,
@@ -413,7 +596,9 @@ pub const World = struct {
     // The level model's bind pose, which is what a camera frames on and a
     // shadow fit is built from. An animation can carry a draw outside it. No
     // prop is in it, because a prop has no extent until it is placed, so a prop
-    // carried outside this sphere is outside the sun's fit as well.
+    // carried outside this sphere is outside the sun's fit as well. Nor is any
+    // streamed draw, which comes and goes while the world runs: an application
+    // that streams beyond these bounds gives the sun a sphere of its own.
     bounds: res.Aabb,
     sphere: res.Sphere,
 
@@ -431,6 +616,25 @@ pub const World = struct {
         // Drawn beside the model, each at the matrix `placeProp` last gave it.
         // Their materials follow the model's in the table, in this order.
         props: []const PropSource = &.{},
+        // Geometry streamed in while the world runs, or null for none. See
+        // `StreamedRegion`.
+        streamed: ?Streamed = null,
+    };
+
+    pub const Streamed = struct {
+        // Every streamed draw is a range of this mesh. Borrowed, as the
+        // level's meshes are, and read by `setStreamed` for its two counts,
+        // which are all the extent of its buffers the checks know. Rigid:
+        // a skinned one is refused at init.
+        mesh: *const gpu.Mesh,
+        // Into the whole table: the level model's materials, then every
+        // prop's. Its layer and face culling are read from it at init, as a
+        // slot's are from its mesh's material.
+        material: u32,
+        // The most draws `setStreamed` may hold at once. Allocated at init and
+        // never grown; the instance ring pays one record for the whole region
+        // whatever this is.
+        capacity: u32,
     };
 
     // A world with nothing in it, for an application whose picture is not made
@@ -522,9 +726,20 @@ pub const World = struct {
             materials += prop.model.materials.len;
             copies += prop.instances;
         }
-        if (draws > options.capacity.instances) return error.InstanceCapacityExceeded;
+        // One record serves every streamed range, so the region costs the
+        // instance ring one entry whatever its capacity.
+        const records = draws + @intFromBool(options.streamed != null);
+        if (records > options.capacity.instances) return error.InstanceCapacityExceeded;
         if (draws > std.math.maxInt(u32)) return error.InstanceCapacityExceeded;
         if (materials > std.math.maxInt(u32)) return error.TooManyMaterials;
+        if (options.streamed) |source| {
+            if (source.mesh.streams.skinned) return error.StreamedMeshSkinned;
+            if (source.mesh.index_count == 0) return error.StreamedMeshWithoutIndices;
+        }
+        const streamed: ?struct { Streamed, *const res.MaterialInfo } = if (options.streamed) |source|
+            .{ source, try streamedMaterial(model, options.props, source.material) }
+        else
+            null;
 
         // Every owning field starts empty rather than undefined, because the
         // errdefer below is `deinit` and it reads all of them. A field left
@@ -591,7 +806,8 @@ pub const World = struct {
                 return error.AnchoredMeshWithoutAnimator;
         }
 
-        try self.buildPlan(model, meshes, options.props, draws, options.capacity);
+        try self.buildPlan(model, meshes, options.props, draws, streamed != null, options.capacity);
+        if (streamed) |region| try self.buildStreamed(region[0], region[1]);
 
         // Started last, so nothing is playing while the bounds above are taken:
         // those describe the bind pose, and a camera framed on a mid-clip pose
@@ -611,6 +827,12 @@ pub const World = struct {
     pub fn deinit(self: *World) void {
         const allocator = self.allocator;
 
+        if (self.plan.streamed) |region| {
+            allocator.free(region.culled);
+            allocator.free(region.visible);
+            allocator.free(region.bounds);
+            allocator.free(region.ranges);
+        }
         allocator.free(self.prop_slots);
         allocator.free(self.prop_placements);
         allocator.free(self.plan.prop_runs);
@@ -709,7 +931,7 @@ pub const World = struct {
 
         self.packJoints();
         return .{
-            .instances = self.plan.instances[0..self.plan.ordered.len],
+            .instances = self.plan.instances[0..self.plan.instance_count],
             .joints = self.joint_storage[0..self.joint_total],
             .previous_joints = self.previous_joint_storage[0..self.joint_total],
             .records = self.plan.records,
@@ -844,6 +1066,45 @@ pub const World = struct {
         self.props_moved = true;
     }
 
+    // Replaces the streamed draws from the next `World.update` on. Timed as
+    // `placeProp` is: a set given before it, from a component's `update` hook,
+    // is drawn in that frame; one given after it, from a later hook, is drawn
+    // from the next frame, the frame being built having already been planned
+    // with the set before.
+    //
+    // The set this one replaces is last recorded by the frame before the first
+    // that draws this one, so what its ranges name has to stay where it is
+    // until that frame's slot has been waited on again. Every draw is checked
+    // before any is written, so a refused set leaves the one before it drawn,
+    // in every frame until a set is taken, and what its ranges name has to
+    // stay where it is for all of them.
+    //
+    // DECIDE: a new set is not a caster move, so it rebakes nothing. Counting
+    // it would rebake every cascade and every local layer on every frame a
+    // streamer delivers, which in flight is every frame. Not counting it leaves
+    // a sun cascade baked before the set showing the previous geometry's
+    // shadow until it refits, which the near cascades do as the camera walks
+    // and the last, scene-wide one only when the sun turns or its sphere
+    // changes; and it leaves a local layer, which refits only when its light
+    // moves, with the set of its last bake until a caster moves. Closed by
+    // flying with `gpu_timing` on and looking at the far shadows after a change
+    // of detail, and by standing under a shadowed lamp over streamed terrain
+    // with the clock stopped and nothing held.
+    pub fn setStreamed(self: *World, draws: []const StreamedDraw) StreamedError!void {
+        const region = if (self.plan.streamed) |*region| region else return error.NoStreamedRegion;
+        if (draws.len > region.ranges.len) return error.StreamedCapacityExceeded;
+        const mesh = region.batch.mesh;
+        for (draws) |draw| {
+            try gpu.validateDrawRanges(mesh.index_count, mesh.vertex_count, &.{draw.range});
+            if (!validBox(draw.bounds)) return error.StreamedBoundsInvalid;
+        }
+        for (draws, region.ranges[0..draws.len], region.bounds[0..draws.len]) |draw, *range, *box| {
+            range.* = draw.range;
+            box.* = draw.bounds;
+        }
+        region.live = draws.len;
+    }
+
     fn propSlot(self: *World, prop: usize, copy: u32) WorldError!*?zm.Mat {
         if (prop >= self.prop_slots.len) return error.NoSuchProp;
         const slots = self.prop_slots[prop];
@@ -955,6 +1216,9 @@ pub const World = struct {
         meshes: []const *const gpu.Mesh,
         props: []const PropSource,
         count: usize,
+        // Whether a streamed region is drawn beside the slots, which costs one
+        // more instance record and up to four more record batches.
+        streamed: bool,
         capacity: gpu.FrameCapacity,
     ) !void {
         const allocator = self.allocator;
@@ -982,10 +1246,10 @@ pub const World = struct {
         @memset(self.plan.present, true);
         self.plan.keys = try allocator.alloc(scene.DrawKey, count);
         self.plan.order = try allocator.alloc(u32, count);
-        self.plan.instances = try allocator.alloc(gpu.Instance, count);
+        self.plan.instances = try allocator.alloc(gpu.Instance, count + @intFromBool(streamed));
         self.plan.vertex_sources = try allocator.alloc(?gpu.MeshVertexSource, count);
         self.plan.batch_storage = try allocator.alloc(RecordPlan.Batch, count);
-        self.plan.record_storage = try allocator.alloc(gpu.RecordBatch, count);
+        self.plan.record_storage = try allocator.alloc(gpu.RecordBatch, count + @as(usize, if (streamed) 4 else 0));
         self.plan.ordered = &.{};
         self.plan.batches = &.{};
         self.plan.records = &.{};
@@ -1100,7 +1364,65 @@ pub const World = struct {
         self.joint_storage = try allocator.alloc(gpu.Joint, capacity.joints);
         self.previous_joint_storage = try allocator.alloc(gpu.Joint, self.joint_total);
     }
+
+    fn buildStreamed(self: *World, source: Streamed, material: *const res.MaterialInfo) !void {
+        const allocator = self.allocator;
+        // Every slice starts empty and is replaced as it is allocated, so a
+        // failure part way through leaves `deinit` freeing what exists.
+        self.plan.streamed = .{
+            .batch = .{
+                .mesh = source.mesh,
+                .material_index = source.material,
+                // As `drawFor` reads it for a slot: doubleSided false means the
+                // back faces are culled.
+                .cull_mode = if (material.rendering.double_sided) .{} else .{ .back_bit = true },
+                // Identity placement mirrors nothing.
+                .front_face = .counter_clockwise,
+                .first_instance = 0,
+                .instance_count = 1,
+            },
+            .ranges = &.{},
+            .bounds = &.{},
+            .visible = &.{},
+            .culled = &.{},
+        };
+        const region = &self.plan.streamed.?;
+        region.ranges = try allocator.alloc(gpu.DrawRange, source.capacity);
+        region.bounds = try allocator.alloc(res.Aabb, source.capacity);
+        region.visible = try allocator.alloc(gpu.DrawRange, source.capacity);
+        region.culled = try allocator.alloc(gpu.DrawRange, source.capacity);
+    }
 };
+
+// The streamed region's material, from the one table the renderer holds: the
+// level model's materials, then every prop's in prop order. Refused past the
+// table's end, and refused when it blends.
+fn streamedMaterial(
+    model: *const gltf.importer.Model,
+    props: []const PropSource,
+    index: u32,
+) WorldError!*const res.MaterialInfo {
+    var rest: usize = index;
+    const material = found: {
+        if (rest < model.materials.len) break :found &model.materials[rest];
+        rest -= model.materials.len;
+        for (props) |prop| {
+            if (rest < prop.model.materials.len) break :found &prop.model.materials[rest];
+            rest -= prop.model.materials.len;
+        }
+        return error.StreamedMaterialOutOfRange;
+    };
+    if (material.rendering.alpha_mode == .blend) return error.StreamedMaterialBlended;
+    return material;
+}
+
+fn validBox(box: res.Aabb) bool {
+    inline for (0..3) |axis| {
+        if (!std.math.isFinite(box.min[axis]) or !std.math.isFinite(box.max[axis])) return false;
+        if (box.min[axis] > box.max[axis]) return false;
+    }
+    return true;
+}
 
 // One draw's fixed state, from its mesh and the material table it indexes.
 // `material_base` is where that table starts in the one the renderer holds.

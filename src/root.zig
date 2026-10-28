@@ -120,6 +120,10 @@ pub const skinForIndex = world.skinForIndex;
 pub const WorldOptions = world.World.Options;
 pub const PropSource = world.PropSource;
 pub const checkProp = world.checkProp;
+pub const WorldStreamed = world.World.Streamed;
+pub const StreamedDraw = world.StreamedDraw;
+pub const StreamedError = world.StreamedError;
+pub const StreamedRegion = world.StreamedRegion;
 
 pub const DecodedImage = images.DecodedImage;
 pub const ImageLoader = images.ImageLoader;

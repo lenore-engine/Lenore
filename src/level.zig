@@ -69,6 +69,11 @@ pub const Options = struct {
     // materials follow this model's in the one table the renderer indexes, and
     // their draws share its plan and its instance capacity.
     props: []const Prop = &.{},
+    // Geometry the application streams in while the level runs, drawn as
+    // ranges of one mesh through `World.setStreamed`. The mesh is the
+    // application's and nothing here uploads it; the material is an index into
+    // the same table, this model's materials then every prop's.
+    streamed: ?world_module.World.Streamed = null,
 };
 
 pub const Prop = struct {
@@ -288,6 +293,7 @@ pub const Level = struct {
                 .placement = options.placement,
                 .clip = options.clip,
                 .props = prop_sources,
+                .streamed = options.streamed,
             },
         );
         world_built = true;
