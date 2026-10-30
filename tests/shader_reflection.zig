@@ -699,6 +699,28 @@ test "the prefiltered level count is queried from the descriptor" {
     try testing.expectEqual(@as(usize, 2), queries);
 }
 
+test "scene blend specialization is a boolean defaulting to false at id zero" {
+    const words = lenore.Shaders.scene.spirv;
+    var constant: ?u32 = null;
+    var index: usize = 5;
+    while (index < words.len) : (index += words[index] >> 16) {
+        // OpDecorate, SpecId: the host specializes the numeric ID, not the name.
+        if ((words[index] & 0xffff) == 71 and words[index] >> 16 == 4 and
+            words[index + 2] == 1 and words[index + 3] == 0)
+        {
+            try testing.expect(constant == null);
+            constant = words[index + 1];
+        }
+    }
+    const id = constant orelse return error.MissingBlendSpecialization;
+    index = 5;
+    while (index < words.len) : (index += words[index] >> 16) {
+        // OpSpecConstantFalse retains the default for pipelines with no override.
+        if ((words[index] & 0xffff) == 49 and words[index + 2] == id) return;
+    }
+    return error.BlendSpecializationNotFalse;
+}
+
 test "the material record strides at the size the host packs" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -932,6 +954,8 @@ test "the frame set declares exactly what set zero of the shader holds" {
     // that disagrees with the shader draws nothing and reports nothing.
     var counted: usize = 0;
     for (parsed.parameters) |parameter| {
+        // A specialization constant is a global parameter, not a descriptor of any set.
+        if (std.mem.eql(u8, parameter.binding.kind, "specializationConstant")) continue;
         if (parameter.binding.space != 0) continue;
         counted += 1;
 

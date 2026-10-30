@@ -591,8 +591,12 @@ uint localFace(float3 from_light)
     return 2 * axis + (from_light[axis] < 0.0 ? 1 : 0);
 }
 
-// Taps in the filter, and gathers (four texels each) in the blocker search.
+// Tap budget in the filter, and gathers (four texels each) in the blocker search.
 static const uint soft_taps = 16;
+// Four texels of sun filter radius fill the tap budget without crowding the disk.
+static const float full_sun_filter_texels = 4.0;
+// Four taps keep even the narrowest sun filter spread across its disk.
+static const uint least_sun_filter_taps = 4;
 static const uint search_gathers = 8;
 
 // DECIDE: below this irradiance from a light at a point, in the light block's
@@ -817,7 +821,10 @@ float sunLayerVisibility(float3 lookup, float3 geometric_normal, float4x4 view_p
     const float depth = point.z - blockers.depth;
     const float2 at = point.xy + parallax * depth;
     const float radius = clamp(tangent * depth, least, widest);
-    return sunFiltered(point, gradient, at, layer, coarse, radius, taps, spin);
+    const float radius_texels = radius / texel;
+    const float fraction = radius_texels / full_sun_filter_texels;
+    const uint used = clamp(uint(ceil(float(taps) * fraction * fraction)), least_sun_filter_taps, taps);
+    return sunFiltered(point, gradient, at, layer, coarse, radius, used, spin);
 }
 
 // One cascade's newer map alone, for a fade that starts from it.
@@ -839,9 +846,9 @@ float sunNewerVisibility(float3 world_position, float3 geometric_normal, uint ca
 // into the new one. Both follow the current sun, so they place every edge
 // alike but for each map's rasterization, which the fade spreads over time.
 // Each layer is evaluated whole, search included, before they are mixed: an
-// answer one layer settles alone is not the other's. Each takes half the taps,
-// so a fade costs the comparisons one map does; the per-pixel turn and the
-// temporal resolve average the sparser disks.
+// answer one layer settles alone is not the other's. Each has half the tap
+// budget, with the same floor; the per-pixel turn and the temporal resolve
+// average the sparser disks.
 float sunCascadeVisibility(float3 world_position, float3 geometric_normal, uint cascade, uint taps, float spin)
 {
     const float3 lookup = world_position + geometric_normal * sun_shadow.normal_offsets[cascade];
@@ -852,7 +859,7 @@ float sunCascadeVisibility(float3 world_position, float3 geometric_normal, uint 
     if (share >= 1.0)
         return sunLayerVisibility(lookup, geometric_normal, sun_shadow.view_projections[cascade], sun_shadow.layers[cascade], coarse, sun_shadow.parallax[cascade].xy, texel, ratio, taps, spin);
 
-    const uint each = max(taps / 2, 4u);
+    const uint each = max(taps / 2, least_sun_filter_taps);
     const float visible = sunLayerVisibility(lookup, geometric_normal, sun_shadow.view_projections[cascade], sun_shadow.layers[cascade], coarse, sun_shadow.parallax[cascade].xy, texel, ratio, each, spin);
     // A cascade that moved its square holds points its older map never did.
     // Read there, the older map would answer lit and the shadow would fade in
@@ -883,7 +890,7 @@ static const float sun_cascade_blend = 0.1;
 // one, so the texel grows across a band rather than at a line. Past the last
 // cascade read the point is lit: the last one covers the scene, and a long
 // shadow past its far plane is still whatever the casters above make it
-// (`sunLayerVisibility`). A blend reads two cascades, each with half the taps.
+// (`sunLayerVisibility`). A blend reads two cascades, each with half the tap budget.
 float sunVisibility(float3 world_position, float3 geometric_normal, float2 pixel)
 {
     if (sun_shadow.strength <= 0.0) return 1.0;
@@ -1051,6 +1058,11 @@ float2 transformedUv(TexTransform transform, float2 uv0, float2 uv1)
 // material_storage.zig packs into the first flag lane and pins with asserts.
 // OPAQUE is zero and is never compared against, because it is what every branch
 // below falls through to.
+// Register allocation is per shader: a probe lookup selected by material would
+// set the occupancy of opaque pixels too. The pipeline fixes this choice so
+// opaque shaders can discard the lookup used only by blended surfaces.
+[vk::constant_id(0)] const bool blended_scene = false;
+
 static const uint alpha_mode_mask = 1u;
 static const uint alpha_mode_blend = 2u;
 
@@ -1666,7 +1678,7 @@ float4 shade(Varying varying, float4 vertex_colour, bool front_facing)
         to_eye,
         varying.uv1,
         varying.position.xy,
-        alpha_mode != alpha_mode_blend, extra);
+        !blended_scene, extra);
 
     // Radiance the surface adds on its own, so it is outside the light loop and
     // unlit by construction. Section 3.9.3 makes the decoded linear sample a

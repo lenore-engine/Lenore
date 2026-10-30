@@ -71,12 +71,38 @@ struct CloudPushConstants
 [[vk::push_constant]]
 ConstantBuffer<CloudPushConstants> push;
 
-// No cloud and the sky seen whole: what a texel with no sky behind it holds.
+// No cloud and the sky seen whole: what a block with no sky within its margin holds.
 static const float4 no_cloud = float4(0.0, 0.0, 0.0, 1.0);
 
 bool skyAt(int2 texel)
 {
     return scene_depth.Load(int3(clamp(texel, int2(0), int2(push.extent) - 1), 0)).r >= 1.0;
+}
+
+bool skyInBlock(int2 corner)
+{
+    for (int y = 0; y < 4; y += 2)
+    {
+        for (int x = 0; x < 4; x += 2)
+        {
+            const int2 texel = corner + int2(x, y);
+            if (all(texel >= 0) && all(texel + 1 < int2(push.extent)))
+            {
+                // The boundary between four texel centres selects the 2x2 group.
+                const float2 uv = (float2(texel) + 1.0) / float2(push.extent);
+                if (any(scene_depth.GatherRed(uv) >= 1.0)) return true;
+            }
+            else
+            {
+                // Keep skyAt's clamping independent of the sampler's address mode.
+                if (skyAt(texel)) return true;
+                if (skyAt(texel + int2(1, 0))) return true;
+                if (skyAt(texel + int2(0, 1))) return true;
+                if (skyAt(texel + int2(1, 1))) return true;
+            }
+        }
+    }
+    return false;
 }
 
 static const float pi = 3.14159265358979;
@@ -255,10 +281,11 @@ struct Varying
 [shader("vertex")]
 Varying vertexMain(uint index : SV_VertexID)
 {
-    // The covering triangle of fullscreen.slang.
+    // Far plane for the resolve's sky-only depth test. The march has no
+    // depth attachment, so its coverage is unchanged.
     const float2 uv = float2((index << 1) & 2, index & 2);
     Varying varying;
-    varying.position = float4(uv * 2.0 - 1.0, 0.0, 1.0);
+    varying.position = float4(uv * 2.0 - 1.0, 1.0, 1.0);
     return varying;
 }
 
@@ -277,14 +304,19 @@ struct Marched
 [shader("fragment")]
 Marched marchMain(Varying varying)
 {
-    // A block with no sky in any of its sixteen pixels is not marched: the
-    // resolve writes no cloud wherever it finds no sky, and its clamp range
-    // only widens by the value written here.
+    // March every block within one block of sky so the resolve reads real
+    // marches throughout its 3x3 clamp and 2x2 bilinear filter footprints.
+    // Neither reads farther, so one block of margin is enough.
+    // Test this block's sixteen pixels first for an early exit in open sky.
     const int2 corner = int2(floor(varying.position.xy)) * 4;
-    bool sky = false;
-    for (int y = 0; y < 4; ++y)
+    bool sky = skyInBlock(corner);
+    for (int y = -1; y <= 1 && !sky; ++y)
     {
-        for (int x = 0; x < 4; ++x) sky = sky || skyAt(corner + int2(x, y));
+        for (int x = -1; x <= 1 && !sky; ++x)
+        {
+            if (x == 0 && y == 0) continue;
+            sky = skyInBlock(corner + int2(x, y) * 4);
+        }
     }
     if (!sky)
     {
@@ -328,20 +360,14 @@ struct Resolved
     float4 history : SV_Target1;
 };
 
+// Hidden pixels keep the negative-alpha clear marker, so disocclusions use
+// the march rather than stale history. Early tests skip shading and both
+// colour writes for hidden pixels without a depth fetch.
 [shader("fragment")]
+[earlydepthstencil]
 Resolved resolveMain(Varying varying)
 {
     const uint2 pixel = uint2(varying.position.xy);
-    // Nothing reads the layer where the sky is hidden. The history there is
-    // no cloud too: a pixel that later shows sky reprojects it and the clamp
-    // below pulls it into the march's range, as for any disocclusion.
-    if (!skyAt(int2(pixel)))
-    {
-        Resolved hidden;
-        hidden.layer = no_cloud;
-        hidden.history = no_cloud;
-        return hidden;
-    }
     const int2 block = int2(pixel / 4u);
     const bool refreshed = all(pixel % 4u == push.refresh);
     const int2 last_block = int2(push.march_size) - 1;
@@ -363,7 +389,7 @@ Resolved resolveMain(Varying varying)
     }
 
     float4 previous = 0.0;
-    bool reprojected = false;
+    bool history_usable = false;
     if (push.history_valid != 0u)
     {
         // Where this pixel's cloud was last frame: the point at the marched
@@ -382,8 +408,10 @@ Resolved resolveMain(Varying varying)
             const float2 uv = clip.xy / clip.w * 0.5 + 0.5;
             if (all(uv >= 0.0) && all(uv <= 1.0))
             {
-                previous = clamp(history.SampleLevel(uv, 0.0), low, high);
-                reprojected = true;
+                const float4 sampled = history.SampleLevel(uv, 0.0);
+                // Bilinear mixing with the -1024 marker also rejects the sky boundary.
+                history_usable = sampled.a >= 0.0;
+                if (history_usable) previous = clamp(sampled, low, high);
             }
         }
     }
@@ -392,9 +420,9 @@ Resolved resolveMain(Varying varying)
     if (refreshed)
     {
         const float4 fresh = marched.Load(int3(block, 0));
-        value = reprojected ? lerp(previous, fresh, refresh_weight) : fresh;
+        value = history_usable ? lerp(previous, fresh, refresh_weight) : fresh;
     }
-    else if (reprojected)
+    else if (history_usable)
     {
         value = previous;
     }

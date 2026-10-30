@@ -154,11 +154,11 @@ float3 sampleHistory(float2 uv)
     return max(total / weight, float3(0.0, 0.0, 0.0));
 }
 
-// How much a sample `offset` render pixels from the output pixel's centre
-// counts toward it: a Gaussian whose weight falls to a tenth at a pixel.
-float sampleWeight(float2 offset)
+// Each axis of the Gaussian falls to a tenth at a pixel; their product
+// weights the sample by its distance from the output pixel's centre.
+float sampleWeight(float offset)
 {
-    return exp(-2.3 * dot(offset, offset));
+    return exp(-2.3 * offset * offset);
 }
 
 // How far past its spread the neighbourhood's box reaches, in standard
@@ -187,9 +187,15 @@ Resolved fragmentMain(Varying varying)
     const int2 nearest = int2(floor(point));
     const int2 last = int2(temporal.render_size) - 1;
 
+    // Shift the window at the border so each read is a distinct render texel.
+    const int2 base = clamp(nearest, int2(1, 1), last - 1);
+    const float2 offset = float2(base) + 0.5 - point;
+    const float3 wx = float3(sampleWeight(offset.x - 1.0), sampleWeight(offset.x), sampleWeight(offset.x + 1.0));
+    const float3 wy = float3(sampleWeight(offset.y - 1.0), sampleWeight(offset.y), sampleWeight(offset.y + 1.0));
+    const float nearest_weight = max(wx.x, max(wx.y, wx.z)) * max(wy.x, max(wy.y, wy.z));
+
     float3 gathered = float3(0.0, 0.0, 0.0);
     float gathered_weight = 0.0;
-    float nearest_weight = 0.0;
     float3 first_moment = float3(0.0, 0.0, 0.0);
     float3 second_moment = float3(0.0, 0.0, 0.0);
     float3 darkest = float3(1.0e9, 1.0e9, 1.0e9);
@@ -201,12 +207,11 @@ Resolved fragmentMain(Varying varying)
     {
         for (int x = -1; x <= 1; ++x)
         {
-            const int2 texel = clamp(nearest + int2(x, y), int2(0, 0), last);
+            const int2 texel = base + int2(x, y);
             const float3 colour = compress(current.Load(int3(texel, 0)).rgb);
-            const float w = sampleWeight(float2(texel) + 0.5 - point);
+            const float w = wx[x + 1] * wy[y + 1];
             gathered += colour * w;
             gathered_weight += w;
-            nearest_weight = max(nearest_weight, w);
 
             const float3 ycocg = toYCoCg(colour);
             first_moment += ycocg;
