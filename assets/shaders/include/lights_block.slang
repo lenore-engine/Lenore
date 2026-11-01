@@ -68,6 +68,10 @@ struct Clouds
     float2 wind;
     float stretch;
     float shear;
+    uint steps;
+    uint least_steps;
+    uint light_steps;
+    uint padding;
 };
 
 // Mirrors uniforms.HighClouds.

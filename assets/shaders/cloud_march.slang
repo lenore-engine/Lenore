@@ -76,7 +76,7 @@ static const float4 no_cloud = float4(0.0, 0.0, 0.0, 1.0);
 
 bool skyAt(int2 texel)
 {
-    return scene_depth.Load(int3(clamp(texel, int2(0), int2(push.extent) - 1), 0)).r >= 1.0;
+    return scene_depth.Load(int3(clamp(texel, int2(0), int2(push.extent) - 1), 0)).r <= 0.0;
 }
 
 bool skyInBlock(int2 corner)
@@ -90,7 +90,7 @@ bool skyInBlock(int2 corner)
             {
                 // The boundary between four texel centres selects the 2x2 group.
                 const float2 uv = (float2(texel) + 1.0) / float2(push.extent);
-                if (any(scene_depth.GatherRed(uv) >= 1.0)) return true;
+                if (any(scene_depth.GatherRed(uv) <= 0.0)) return true;
             }
             else
             {
@@ -107,13 +107,12 @@ bool skyInBlock(int2 corner)
 
 static const float pi = 3.14159265358979;
 
-// Steps along the view ray through the shell, and toward the sun from each
-// sample that is in a cloud: Guerrilla's 64 to 128 and 6 (SIGGRAPH 2015), at
-// the low end. Fewer where the shell is short, so a step is never much under
-// `cloud_least_step`: overhead the slab is 1.2 km and needs no 64. The start
-// is jittered and turned every frame, so the frames between marches of one
-// pixel average what lies between steps.
-static const uint cloud_steps = 64;
+// How many steps the view ray takes through the shell, and toward the sun
+// from each sample in a cloud, is the layer's (`Clouds.steps`, `least_steps`,
+// `light_steps`). Fewer where the shell is short, so a step is never much
+// under `cloud_least_step`: overhead the slab is 1.2 km and needs no 64. The
+// start is jittered and turned every frame, so the frames between marches of
+// one pixel average what lies between steps.
 static const float cloud_least_step = 60.0;
 
 // Octaves of the multiple scattering below. Three, as first written, left
@@ -122,7 +121,6 @@ static const float cloud_least_step = 60.0;
 // octaves carry most of what arrives. Each costs an exponential and nothing
 // fetched.
 static const uint cloud_octaves = 6;
-static const uint cloud_light_steps = 6;
 
 // How far along the ray the march looks past where it enters the layer.
 // Toward the horizon the shell is tens of kilometres long and 64 steps over
@@ -190,7 +188,7 @@ float4 cloudLayer(Clouds layer, float3 eye, float3 direction, float2 pixel, out 
     leave = min(min(leave, enter + cloud_reach), cloud_fade_to);
     const float fade = 1.0 - smoothstep(cloud_fade_from, cloud_fade_to, enter);
 
-    const uint steps = clamp(uint((leave - enter) / cloud_least_step), 16u, cloud_steps);
+    const uint steps = clamp(uint((leave - enter) / cloud_least_step), layer.least_steps, layer.steps);
     const float step = (leave - enter) / float(steps);
     const float start = interleavedGradient(pixel + 5.588238 * float(layer.frame % 64u));
 
@@ -226,7 +224,7 @@ float4 cloudLayer(Clouds layer, float3 eye, float3 direction, float2 pixel, out 
         float depth = 0.0;
         float along = 0.0;
         float light_step = 30.0;
-        for (uint j = 0; j < cloud_light_steps; ++j)
+        for (uint j = 0; j < layer.light_steps; ++j)
         {
             const float3 q = p + to_sun * (along + 0.5 * light_step);
             depth += cloudExtinction(layer, eye.xz + q.xz, cloudHeight(radius, q), false) * light_step;
@@ -285,7 +283,7 @@ Varying vertexMain(uint index : SV_VertexID)
     // depth attachment, so its coverage is unchanged.
     const float2 uv = float2((index << 1) & 2, index & 2);
     Varying varying;
-    varying.position = float4(uv * 2.0 - 1.0, 1.0, 1.0);
+    varying.position = float4(uv * 2.0 - 1.0, 0.0, 1.0);
     return varying;
 }
 

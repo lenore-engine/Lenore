@@ -251,6 +251,7 @@ pub const Look = struct {
     // How much of that ambient reaches each pixel, estimated from the depth.
     // Off by default.
     ambient_occlusion: scene.AmbientOcclusionSettings = .{},
+    screen_shadows: scene.ScreenShadowSettings = .{},
     box_occlusion: gpu.BoxOcclusion = .{},
     background: gpu.Background = .clear,
     // Null runs no chain and composites none. Not a look with everything at
@@ -434,12 +435,14 @@ pub const Options = struct {
     // recorded.
     shadow_map_size: u32 = 2048,
 
-    // The sun's middle and far cascades share one map of this size, two layers
-    // each. A scene smaller than the near cascade uses only the map above.
+    // The sun's coarser cascades share one map of this size, two layers each.
+    // A scene smaller than the near cascade uses only the map above.
     sun_coarse_map_size: u32 = 2048,
-    // The world widths of the near and middle cascades' squares; see
+    // The world widths of the three cascades' squares, nearest first; see
     // `SunCascadeSettings` in lenore-scene.
-    sun_cascade_widths: [2]f32 = .{ 24, 128 },
+    sun_cascade_widths: [scene.max_sun_cascades - 1]f32 = .{ 24, 128, 1024 },
+    // The most cascades kept; see `SunCascadeSettings.count`.
+    sun_cascade_count: u32 = scene.max_sun_cascades,
 
     // The local lights' shadow layers: their extent, square, and how many. A
     // spot takes one layer and a point light six. Zero layers is no local
@@ -636,10 +639,13 @@ pub const Engine = struct {
     // installed, or a setting the bake reads changed. Every cascade is baked
     // again, one per frame, and nothing is faded across it.
     shadow_dirty: bool,
-    sun_cascade_widths: [2]f32,
-    // Bakes of each sun cascade since init, nearest first. Diagnostic: a
-    // window's difference says which cascade cost its bakes.
+    sun_cascade_widths: [scene.max_sun_cascades - 1]f32,
+    sun_cascade_count: u32,
+    // Bakes of each sun cascade since init, nearest first, and of every
+    // cascade by what made it wait. Diagnostic: a window's difference says
+    // which cascade cost its bakes and why.
     sun_cascade_bakes: [gpu.max_sun_cascades]u64,
+    sun_bake_reasons: std.EnumArray(scene.SunCascadeBakeReason, u64),
     // What the previous frame decided, so the off-to-on edge is detectable. A
     // level or a look can change between any two frames.
     shadows_were_on: bool,
@@ -854,7 +860,9 @@ pub const Engine = struct {
             return error.InvalidRenderScale;
 
         self.sun_cascade_widths = options.sun_cascade_widths;
+        self.sun_cascade_count = options.sun_cascade_count;
         self.sun_cascade_bakes = @splat(0);
+        self.sun_bake_reasons = .initFill(0);
         self.renderer_options = .{
             .render_scale = options.render_scale,
             .frame_capacity = .{
@@ -1239,7 +1247,7 @@ pub const Engine = struct {
         self.sun = null;
         // Until the application refits from its camera, the cascades are
         // centred on the scene.
-        self.refitSun(level.world.sphere, level.world.sphere.centre);
+        self.refitSun(level.world.bounds, level.world.sphere.centre);
         _ = self.frameCamera(level.world.sphere);
     }
 
@@ -1774,13 +1782,15 @@ pub const Engine = struct {
     // or the camera has walked a quarter of its square, so a nudge of either
     // costs nothing.
     //
-    // `sphere` holds everything that casts, props included: the cascades reach
-    // back toward the sun to its edge, and the last one covers it whole. `at`
-    // is where the near cascades are centred, the camera's position as a rule.
+    // `box` holds everything that casts, props included: the cascades reach
+    // back toward the sun to its edge, and the last one covers the sphere
+    // around it. `at` is the eye: the near squares are centred ahead of it
+    // along the camera's view, on the slice of it each can hold; the
+    // camera's position as a rule.
     //
     // The light block itself is the caller's, and moving a light there changes
     // the shading with no fit and no bake at all. Only the maps need this.
-    pub fn refitSun(self: *Engine, sphere: res.Sphere, at: res.Vec3) void {
+    pub fn refitSun(self: *Engine, box: res.Aabb, at: res.Vec3) void {
         // The first directional light, so the index carried to the device and
         // the direction the fits were built from name the same entry rather
         // than two that agree by order.
@@ -1794,8 +1804,16 @@ pub const Engine = struct {
             var sun: Sun = if (self.sun) |current| current else .{ .index = @intCast(index), .cascades = .{} };
             // Another light's maps are nothing to fade from.
             if (sun.index != index) sun = .{ .index = @intCast(index), .cascades = .{} };
-            sun.cascades.refit(sphere, toward, at, .{
+            // The camera's look, for squares centred on what it sees; the
+            // eye alone when the camera has no valid projection.
+            const view: scene.SunCascadeView = if (self.camera.rayBasis(self.aspect())) |basis| .{
+                .eye = at,
+                .forward = basis.front,
+                .spread = @sqrt(@reduce(.Add, basis.right * basis.right) + @reduce(.Add, basis.up * basis.up)),
+            } else |_| .{ .eye = at, .forward = .{ 0, 0, 0 }, .spread = 1 };
+            sun.cascades.refitView(box, toward, view, .{
                 .widths = self.sun_cascade_widths,
+                .count = self.sun_cascade_count,
                 .fine_size = self.renderer.shadowMapSize(),
                 .coarse_size = self.renderer.shadowCoarseMapSize(),
             }) catch |err| {
@@ -2129,7 +2147,10 @@ pub const Engine = struct {
             self.metrics.record(.update, phase.split());
             // After the update, which may have refitted the sun and started a
             // fade, so the frame of the bake shows the older map whole.
-            if (self.sun) |*sun| sun.cascades.advance(time.delta);
+            if (self.sun) |*sun| {
+                if (level.world.takeStreamedChange()) |changed| sun.cascades.recast(changed);
+                sun.cascades.advance(time.delta);
+            }
 
             const ratio = self.aspect();
             const view_projection = try self.camera.viewProjection(ratio);
@@ -2326,6 +2347,9 @@ pub const Engine = struct {
 
             // Between the prepass and the shaded pass: the stored depth is
             // complete there and not yet loaded again.
+            self.mark(commands, .screen_shadow, .begin);
+            self.renderer.recordScreenShadow(commands, self.screenShadowFrame(look, frame_camera));
+            self.mark(commands, .screen_shadow, .end);
             const occlusion = self.occlusionFrame(look, ratio);
             self.mark(commands, .occlusion, .begin);
             self.renderer.recordOcclusionEstimate(commands, occlusion);
@@ -2740,8 +2764,10 @@ pub const Engine = struct {
             .view_projection = gpu.mat4(fit.view_proj),
             .bias_clamp = look.sun_shadow.biasClampDepth(&fit),
         };
+        const reason = cascade.reason;
         _ = sun.cascades.serve(index);
         self.sun_cascade_bakes[index] += 1;
+        self.sun_bake_reasons.getPtr(reason).* += 1;
         return bake;
     }
 
@@ -2785,6 +2811,7 @@ pub const Engine = struct {
         }
         const upscaler = try fsr.Upscaler.init(self.allocator, &self.context, &self.memory, .{
             .max_render = images.colour.extent,
+            .depth_inverted = true,
             .max_output = images.resolved.extent,
             .frames = frames_in_flight,
             .tuning = self.look.fsr.tuning,
@@ -2901,6 +2928,35 @@ pub const Engine = struct {
             },
             .reset = self.previous_view_projection == null,
         };
+    }
+
+    // Screen-space sun visibility from the prepass camera, or null when no
+    // shadowed sun or usable settings are present.
+    fn screenShadowFrame(self: *const Engine, look: Look, camera: gpu.FramebufferCamera) ?gpu.ScreenShadow.Frame {
+        const settings = look.screen_shadows;
+        if (!settings.enabled or !(settings.surface_thickness > 0) or
+            !std.math.isFinite(settings.surface_thickness) or
+            !(settings.bilinear_threshold >= 0) or !std.math.isFinite(settings.bilinear_threshold) or
+            !(settings.contrast >= 1) or !std.math.isFinite(settings.contrast)) return null;
+        const sun_index = if (self.sun) |*sun| sun.index else return null;
+        const toward = towardLight(look.lights[sun_index]);
+        const projected = zm.mul(zm.f32x4(toward[0], toward[1], toward[2], 0), zmatOf(camera.block.view_projection));
+        // This is the prepass's device matrix, including jitter. Bend takes
+        // clip Y up, so undo only the Vulkan Y flip, after the projection.
+        const light = [4]f32{ projected[0], -projected[1], projected[2], projected[3] };
+        const size = [2]i32{ @intCast(self.renderer.depth.width), @intCast(self.renderer.depth.height) };
+        const list = scene.screen_shadow.buildDispatchList(light, size, .{ 0, 0 }, size);
+        var frame: gpu.ScreenShadow.Frame = .{
+            .light_coordinate = list.light_coordinate,
+            .dispatches = undefined,
+            .count = list.count,
+            .surface_thickness = settings.surface_thickness,
+            .bilinear_threshold = settings.bilinear_threshold,
+            .contrast = settings.contrast,
+            .ignore_edges = settings.ignore_edges,
+        };
+        for (list.dispatches[0..list.count], frame.dispatches[0..list.count]) |from, *to| to.* = .{ .wave_count = from.wave_count, .wave_offset = from.wave_offset };
+        return frame;
     }
 
     // The occlusion pass's values for this frame, or null when it is off or
