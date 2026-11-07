@@ -108,6 +108,11 @@ pub const StreamedRegion = struct {
     visible: []gpu.DrawRange,
     culled: []gpu.DrawRange,
     runs: Runs = .{},
+    // The ranges of the set before, to tell which draws a new set adds: a
+    // draw kept from one set to the next keeps its range. Sized at build.
+    known: std.AutoHashMapUnmanaged(gpu.DrawRange, void) = .empty,
+    // The box of every draw added since the sun last asked, or null.
+    changed: ?res.Aabb = null,
 
     pub const Runs = struct {
         visible_casters: usize = 0,
@@ -182,6 +187,18 @@ pub const PropSource = struct {
     // this is a capacity and not a count: the instance capacity pays for all of
     // them whether they are shown or not. Zero is a prop that is never drawn.
     instances: u32 = 1,
+    shadow: PropShadow = .casts,
+};
+
+// Which of the camera's passes and the shadow bakes draw a prop.
+pub const PropShadow = enum {
+    // Both, as every level mesh is.
+    casts,
+    // The camera only. Placing or hiding such a prop bakes no shadow again.
+    none,
+    // The shadow bakes only: a coarse stand-in for the shadow of props
+    // drawn with `none`, such as a crown's for its leaves.
+    only,
 };
 
 // What a prop's model is refused for. Asked before a device is reached, so the
@@ -280,6 +297,9 @@ pub const DrawPlan = struct {
     // every pose and every weight rather than one frame's. A false negative here
     // is a limb that vanishes, so the conservative answer is the only one.
     cullable: []const bool,
+    // Whether the camera's passes draw it. False only for the meshes of a
+    // prop that is a shadow's stand-in (`PropShadow.only`).
+    drawn: []const bool,
     joint_bases: []const u32,
 
     // Written in mesh order. Only `depth` of a key changes per frame; the layer
@@ -329,10 +349,74 @@ pub const DrawPlan = struct {
     // prefix and how many open the rest after it.
     caster_runs: gpu.CasterRuns = .{ .visible = 0, .culled = 0 },
 
+    // Levels of detail of the level model's draws. Each draw's run of
+    // `lod_meshes` and `lod_errors`, its levels finest first; empty for a model
+    // without any. `full_meshes` is what each draw holds when no level is
+    // chosen.
+    lod_runs: []const Run = &.{},
+    lod_meshes: []const ?*const gpu.Mesh = &.{},
+    lod_errors: []const f32 = &.{},
+    full_meshes: []const *const gpu.Mesh = &.{},
+    // Pixels a metre covers one metre in front of the camera, at the height
+    // the frame is rendered at; null draws every level-model mesh whole. Set
+    // through `World.setLodScale` before the frame's update.
+    lod_scale: ?f32 = null,
+    // How far a level of detail may move a surface on screen, in pixels,
+    // before a finer one is drawn instead. `World.setLodPixelError`.
+    lod_pixel_error: f32 = default_lod_pixel_error,
+
     pub const Run = struct {
         first: u32,
         count: u32,
     };
+
+    // Gives each level-model draw with levels of detail the coarsest whose
+    // error, seen from the eye at the nearest point of the draw's box, stays
+    // within `lod_pixel_error` pixels on screen: the screen-space error test, with
+    // an error in metres carried to pixels by the distance and `lod_scale`.
+    // From inside the box the distance is zero and the full mesh is drawn.
+    //
+    // A chosen empty level takes the draw out of the camera's half; the shadow
+    // bake still draws it, with the coarsest level before it that has
+    // geometry. The bake draws whatever level the camera chose when it ran,
+    // and a later change of level does not rebake it.
+    fn chooseLods(self: *DrawPlan, eye: res.Vec3) void {
+        for (
+            self.lod_runs,
+            self.full_meshes,
+            self.candidates[0..self.lod_runs.len],
+            self.keys[0..self.lod_runs.len],
+            self.local_bounds[0..self.lod_runs.len],
+            self.matrices[0..self.lod_runs.len],
+        ) |run, full, *candidate, *key, bounds, matrix| {
+            candidate.mesh = full;
+            const scale = self.lod_scale orelse continue;
+            if (run.count == 0) continue;
+            const reach = distanceToBox(eye, scene.worldAabb(bounds, matrix)) * self.lod_pixel_error;
+            const stretch = scale * largestScale(matrix);
+            const errors = self.lod_errors[run.first..][0..run.count];
+            const levels = self.lod_meshes[run.first..][0..run.count];
+            var chosen: ?usize = null;
+            for (errors, 0..) |error_metres, level| {
+                if (error_metres * stretch > reach) break;
+                chosen = level;
+            }
+            const level = chosen orelse continue;
+            if (levels[level]) |mesh| {
+                candidate.mesh = mesh;
+                continue;
+            }
+            key.visible = false;
+            var before = level;
+            while (before > 0) {
+                before -= 1;
+                if (levels[before]) |mesh| {
+                    candidate.mesh = mesh;
+                    break;
+                }
+            }
+        }
+    }
 
     // `meshes` are the level model's, and `prop_placements` holds one entry
     // per entry of `prop_runs`: the copy's matrix, or null for a hidden one.
@@ -371,11 +455,12 @@ pub const DrawPlan = struct {
             self.centres,
             self.local_bounds,
             self.cullable,
+            self.drawn,
             self.present,
             self.matrices,
             self.keys,
             self.candidates,
-        ) |centre, bounds, cullable, present, matrix, *key, *candidate| {
+        ) |centre, bounds, cullable, drawn, present, matrix, *key, *candidate| {
             // glTF 2.0, section 3.7.4: the determinant of the node's global
             // transform decides the winding. The importer settled the part it
             // baked into the vertices, so what is left is exactly this matrix,
@@ -394,11 +479,13 @@ pub const DrawPlan = struct {
             // the mesh's: six planes against one box either way, and this
             // direction needs no inverse.
             const world_box = scene.worldAabb(bounds, matrix);
-            key.visible = present and (!cullable or frustum.intersectsAabb(world_box));
+            key.visible = present and drawn and (!cullable or frustum.intersectsAabb(world_box));
             // A cascade's box runs from the scene's edge toward the sun to its
             // far side, so testing its six planes is testing the square.
-            key.caster = if (caster_frustum) |box| !cullable or box.intersectsAabb(world_box) else true;
+            key.caster = candidate.casts and if (caster_frustum) |box| !cullable or box.intersectsAabb(world_box) else true;
         }
+
+        self.chooseLods(eye);
 
         // Every present draw, with the visible ones first. The culled half is
         // kept because the shadow bake reads it and because an instance record
@@ -598,7 +685,7 @@ pub const World = struct {
     // prop is in it, because a prop has no extent until it is placed, so a prop
     // carried outside this sphere is outside the sun's fit as well. Nor is any
     // streamed draw, which comes and goes while the world runs: an application
-    // that streams beyond these bounds gives the sun a sphere of its own.
+    // that streams beyond these bounds gives the sun a box of its own.
     bounds: res.Aabb,
     sphere: res.Sphere,
 
@@ -619,6 +706,11 @@ pub const World = struct {
         // Geometry streamed in while the world runs, or null for none. See
         // `StreamedRegion`.
         streamed: ?Streamed = null,
+        // The resident form of every level of detail of the level model's
+        // meshes, mesh by mesh and finest first, as `Mesh.lods` lists them:
+        // null exactly where a level is empty. Empty for a model without
+        // levels.
+        lod_meshes: []const ?*const gpu.Mesh = &.{},
     };
 
     pub const Streamed = struct {
@@ -669,6 +761,7 @@ pub const World = struct {
                 .local_bounds = &.{},
                 .prop_runs = &.{},
                 .cullable = &.{},
+                .drawn = &.{},
                 .joint_bases = &.{},
                 .matrices = &.{},
                 .present = &.{},
@@ -760,6 +853,7 @@ pub const World = struct {
                 .local_bounds = &.{},
                 .prop_runs = &.{},
                 .cullable = &.{},
+                .drawn = &.{},
                 .joint_bases = &.{},
                 .matrices = &.{},
                 .present = &.{},
@@ -806,7 +900,9 @@ pub const World = struct {
                 return error.AnchoredMeshWithoutAnimator;
         }
 
+        try checkLods(model, options.lod_meshes);
         try self.buildPlan(model, meshes, options.props, draws, streamed != null, options.capacity);
+        try self.buildLods(model, meshes, options.lod_meshes);
         if (streamed) |region| try self.buildStreamed(region[0], region[1]);
 
         // Started last, so nothing is playing while the bounds above are taken:
@@ -827,7 +923,8 @@ pub const World = struct {
     pub fn deinit(self: *World) void {
         const allocator = self.allocator;
 
-        if (self.plan.streamed) |region| {
+        if (self.plan.streamed) |*region| {
+            region.known.deinit(allocator);
             allocator.free(region.culled);
             allocator.free(region.visible);
             allocator.free(region.bounds);
@@ -835,6 +932,10 @@ pub const World = struct {
         }
         allocator.free(self.prop_slots);
         allocator.free(self.prop_placements);
+        allocator.free(self.plan.lod_runs);
+        allocator.free(self.plan.lod_meshes);
+        allocator.free(self.plan.lod_errors);
+        allocator.free(self.plan.full_meshes);
         allocator.free(self.plan.prop_runs);
         allocator.free(self.plan.record_storage);
         allocator.free(self.plan.batch_storage);
@@ -847,6 +948,7 @@ pub const World = struct {
         allocator.free(self.plan.present);
         allocator.free(self.plan.matrices);
         allocator.free(self.plan.joint_bases);
+        allocator.free(self.plan.drawn);
         allocator.free(self.plan.cullable);
         allocator.free(self.plan.local_bounds);
         allocator.free(self.plan.centres);
@@ -1054,7 +1156,7 @@ pub const World = struct {
                 !@reduce(.Or, matrix[3] != placement[3])) return;
         }
         current.* = placement;
-        self.props_moved = true;
+        if (self.propCasts(prop)) self.props_moved = true;
     }
 
     // Stops drawing a prop copy, from the frame being built on, until it is
@@ -1063,7 +1165,7 @@ pub const World = struct {
         const current = try self.propSlot(prop, copy);
         if (current.* == null) return;
         current.* = null;
-        self.props_moved = true;
+        if (self.propCasts(prop)) self.props_moved = true;
     }
 
     // Replaces the streamed draws from the next `World.update` on. Timed as
@@ -1079,17 +1181,14 @@ pub const World = struct {
     // in every frame until a set is taken, and what its ranges name has to
     // stay where it is for all of them.
     //
-    // DECIDE: a new set is not a caster move, so it rebakes nothing. Counting
-    // it would rebake every cascade and every local layer on every frame a
-    // streamer delivers, which in flight is every frame. Not counting it leaves
-    // a sun cascade baked before the set showing the previous geometry's
-    // shadow until it refits, which the near cascades do as the camera walks
-    // and the last, scene-wide one only when the sun turns or its sphere
-    // changes; and it leaves a local layer, which refits only when its light
-    // moves, with the set of its last bake until a caster moves. Closed by
-    // flying with `gpu_timing` on and looking at the far shadows after a change
-    // of detail, and by standing under a shadowed lamp over streamed terrain
-    // with the clock stopped and nothing held.
+    // A new set is not a caster move, which would rebake every cascade and
+    // every local layer on every frame a streamer delivers, in flight every
+    // frame. It records the box of the draws it adds instead
+    // (`takeStreamedChange`), and the sun rebakes the cascades that box
+    // touches, at a bounded rate. Not doing even that showed a cascade baked
+    // before a pillar's chunk refined casting no shadow for it until the
+    // camera walked the cascade on (Reclaim, 2026-10-30). A local layer still
+    // keeps the set of its last bake until a caster moves.
     pub fn setStreamed(self: *World, draws: []const StreamedDraw) StreamedError!void {
         const region = if (self.plan.streamed) |*region| region else return error.NoStreamedRegion;
         if (draws.len > region.ranges.len) return error.StreamedCapacityExceeded;
@@ -1098,11 +1197,33 @@ pub const World = struct {
             try gpu.validateDrawRanges(mesh.index_count, mesh.vertex_count, &.{draw.range});
             if (!validBox(draw.bounds)) return error.StreamedBoundsInvalid;
         }
+        region.known.clearRetainingCapacity();
+        for (region.ranges[0..region.live]) |range| region.known.putAssumeCapacity(range, {});
+        for (draws) |draw| {
+            if (region.known.contains(draw.range)) continue;
+            region.changed = if (region.changed) |box| .{ .min = @min(box.min, draw.bounds.min), .max = @max(box.max, draw.bounds.max) } else draw.bounds;
+        }
         for (draws, region.ranges[0..draws.len], region.bounds[0..draws.len]) |draw, *range, *box| {
             range.* = draw.range;
             box.* = draw.bounds;
         }
         region.live = draws.len;
+    }
+
+    // The box of the streamed draws added since the last call, or null when
+    // none was.
+    pub fn takeStreamedChange(self: *World) ?res.Aabb {
+        const region = if (self.plan.streamed) |*region| region else return null;
+        defer region.changed = null;
+        return region.changed;
+    }
+
+    // Whether moving a copy of `prop` can change a shadow. Every draw of a
+    // prop takes its `shadow`, so the first copy's first draw answers. Called
+    // only after `propSlot` has accepted the prop, so it has a copy.
+    fn propCasts(self: *const World, prop: usize) bool {
+        const run = self.plan.prop_runs[self.prop_slots[prop].first];
+        return run.count > 0 and self.plan.candidates[run.first].casts;
     }
 
     fn propSlot(self: *World, prop: usize, copy: u32) WorldError!*?zm.Mat {
@@ -1118,13 +1239,8 @@ pub const World = struct {
     // A prop counts in the frame it was moved and not otherwise, so a prop that
     // stands still costs no bake.
     pub fn castersMove(self: *const World) bool {
-        // DECIDE: whether a prop may stay out of the shadow bake. Every prop is
-        // a caster, so a held weapon re-bakes the whole map in every frame it
-        // moves and casts a shadow with no body above it. Leaving it out means
-        // a third range in the batch list beside the visible prefix. Closed by
-        // running the first-person example with `gpu_timing` on and comparing
-        // the shadow phase with the weapon still and moving, and by looking at
-        // the floor below it.
+        // Only a casting prop's move counts (`placeProp`), so a held weapon
+        // placed with `PropShadow.none` re-bakes nothing.
         if (self.props_moved_in_frame) return true;
         if (self.node_animator != null) return true;
         if (self.morph_animators.len > 0) return true;
@@ -1210,6 +1326,41 @@ pub const World = struct {
         }
     }
 
+    // How many pixels a metre covers one metre from the camera, for choosing
+    // levels of detail from the next update on; null draws every mesh whole.
+    pub fn setLodScale(self: *World, scale: ?f32) void {
+        self.plan.lod_scale = scale;
+    }
+
+    // Raises the error a level of detail may show, in pixels, trading detail
+    // at a distance for geometry; a positive number.
+    pub fn setLodPixelError(self: *World, pixels: f32) error{InvalidLodPixelError}!void {
+        if (!(pixels > 0) or !std.math.isFinite(pixels)) return error.InvalidLodPixelError;
+        self.plan.lod_pixel_error = pixels;
+    }
+
+    fn buildLods(
+        self: *World,
+        model: *const gltf.importer.Model,
+        meshes: []const *const gpu.Mesh,
+        lod_meshes: []const ?*const gpu.Mesh,
+    ) !void {
+        if (lod_meshes.len == 0) return;
+        const allocator = self.allocator;
+        const runs = try allocator.alloc(DrawPlan.Run, model.meshes.len);
+        self.plan.lod_runs = runs;
+        self.plan.lod_meshes = try allocator.dupe(?*const gpu.Mesh, lod_meshes);
+        const errors = try allocator.alloc(f32, lod_meshes.len);
+        self.plan.lod_errors = errors;
+        self.plan.full_meshes = try allocator.dupe(*const gpu.Mesh, meshes);
+        var first: u32 = 0;
+        for (model.meshes, runs) |mesh, *run| {
+            run.* = .{ .first = first, .count = @intCast(mesh.lods.len) };
+            for (mesh.lods, errors[first..][0..mesh.lods.len]) |lod, *error_metres| error_metres.* = lod.error_metres;
+            first += run.count;
+        }
+    }
+
     fn buildPlan(
         self: *World,
         model: *const gltf.importer.Model,
@@ -1232,6 +1383,9 @@ pub const World = struct {
         self.plan.local_bounds = local_bounds;
         const cullable = try allocator.alloc(bool, count);
         self.plan.cullable = cullable;
+        const drawn = try allocator.alloc(bool, count);
+        self.plan.drawn = drawn;
+        @memset(drawn[0..level_count], true);
         const joint_bases = try allocator.alloc(u32, count);
         self.plan.joint_bases = joint_bases;
         var copies: usize = 0;
@@ -1329,14 +1483,17 @@ pub const World = struct {
                     centres[first..][0..draws],
                     local_bounds[first..][0..draws],
                     cullable[first..][0..draws],
-                ) |*mesh, resident, *candidate, *key, *centre, *box, *may_cull| {
+                    drawn[first..][0..draws],
+                ) |*mesh, resident, *candidate, *key, *centre, *box, *may_cull, *camera| {
                     candidate.* = drawFor(mesh, resident, prop.model.materials, @intCast(material_base));
+                    candidate.casts = prop.shadow != .none;
                     key.* = keyFor(mesh, prop.model.materials);
                     box.* = .compute(mesh.vertices);
                     centre.* = scene.sphereAroundAabb(box.*).centre;
                     // Rigid, so the box is where the vertices are under
                     // whatever placement the frame gives it.
                     may_cull.* = true;
+                    camera.* = prop.shadow != .only;
                 }
                 first += draws;
             }
@@ -1391,6 +1548,7 @@ pub const World = struct {
         region.bounds = try allocator.alloc(res.Aabb, source.capacity);
         region.visible = try allocator.alloc(gpu.DrawRange, source.capacity);
         region.culled = try allocator.alloc(gpu.DrawRange, source.capacity);
+        try region.known.ensureTotalCapacity(allocator, source.capacity);
     }
 };
 
@@ -1465,4 +1623,45 @@ fn keyFor(mesh: *const gltf.importer.Mesh, materials: []const res.MaterialInfo) 
         },
         .depth = undefined,
     };
+}
+
+// What a level of detail may move a surface by on screen before a finer one
+// is drawn instead, unless the application says otherwise: one pixel, where
+// the change is below what the eye can tell from aliasing.
+pub const default_lod_pixel_error: f32 = 1;
+
+// Answered at init so the frame's choice indexes without a check: one entry
+// per level, null exactly for an empty one, and errors that are numbers and
+// never fall from one level to the next, which the choice's early stop needs.
+fn checkLods(model: *const gltf.importer.Model, lod_meshes: []const ?*const gpu.Mesh) !void {
+    var total: usize = 0;
+    for (model.meshes) |mesh| total += mesh.lods.len;
+    if (lod_meshes.len != total) return error.LodCountMismatch;
+    if (total > std.math.maxInt(u32)) return error.LodCountMismatch;
+    var at: usize = 0;
+    for (model.meshes) |mesh| {
+        if (mesh.lods.len > 0 and (mesh.anchor != null or mesh.skin != null or mesh.morph != null))
+            return error.LodOnMovingMesh;
+        var floor: f32 = 0;
+        for (mesh.lods) |lod| {
+            if ((lod.indices.len == 0) != (lod_meshes[at] == null)) return error.LodCountMismatch;
+            if (!(lod.error_metres >= floor) or !std.math.isFinite(lod.error_metres)) return error.LodErrorInvalid;
+            floor = lod.error_metres;
+            at += 1;
+        }
+    }
+}
+
+fn distanceToBox(point: res.Vec3, box: res.Aabb) f32 {
+    const nearest = @min(@max(point, box.min), box.max);
+    const offset = point - nearest;
+    return @sqrt(@reduce(.Add, offset * offset));
+}
+
+// The most the matrix stretches a length, from its basis rows: zmath maps a
+// row vector, so the first three rows are where the axes go.
+fn largestScale(matrix: zm.Mat) f32 {
+    var most: f32 = 0;
+    for (0..3) |row| most = @max(most, zm.length3(matrix[row])[0]);
+    return most;
 }

@@ -92,6 +92,12 @@ pub const shadow: gpu.ShadowShader = .{
     .bounds_fragment_entry = "boundsMain",
 };
 
+// Screen-space sun visibility, from the prepass depth through Bend's rays.
+pub const screen_shadow: gpu.ScreenShadowShader = .{
+    .spirv = gpu.spirvWords(@embedFile("screen_shadow")),
+    .compute_entry = "computeMain",
+};
+
 // Screen-space ambient occlusion: a chain of distances from the stored camera
 // depth, an estimate from the chain and a blur along each axis, every draw one
 // covering triangle against one set layout and one push block.
@@ -194,6 +200,7 @@ pub const renderer: gpu.Shaders = .{
     .bloom = bloom,
     .shadow = shadow,
     .ao = ao,
+    .screen_shadow = screen_shadow,
     .probe_light = probe_light,
 };
 
@@ -302,6 +309,12 @@ pub const all = [_]Module{
         },
     },
     .{
+        .name = "screen_shadow",
+        .spirv = screen_shadow.spirv,
+        .reflection = @embedFile("screen_shadow_reflection"),
+        .entry_points = &.{.{ .name = screen_shadow.compute_entry, .stage = .compute }},
+    },
+    .{
         .name = "ao",
         .spirv = ao.spirv,
         .reflection = @embedFile("ao_reflection"),
@@ -402,3 +415,44 @@ comptime {
     // handle.
     for (all) |module| std.debug.assert(module.spirv.len > 0);
 }
+
+pub const frame3d_sky: gpu.Frame3D.SkyShader = .{
+    .spirv = gpu.spirvWords(@embedFile("frame3d_sky")),
+    .vertex_entry = "vertexMain",
+    .fragment_entry = "fragmentMain",
+};
+
+pub const frame3d_fog: gpu.Frame3D.FogShader = .{
+    .spirv = gpu.spirvWords(@embedFile("frame3d_fog")),
+    .vertex_entry = "vertexMain",
+    .fragment_entry = "fragmentMain",
+};
+
+pub const frame3d_output: gpu.Frame3D.OutputShader = .{
+    .spirv = gpu.spirvWords(@embedFile("frame3d_output")),
+    .vertex_entry = "vertexMain",
+    .fragment_entry = "fragmentMain",
+    .resolve_entry = "resolveMain",
+};
+
+pub const frame3d_opaque: gpu.Frame3D.OpaqueShader = .{
+    .spirv = gpu.spirvWords(@embedFile("frame3d_opaque")),
+    .vertex_entry = .{
+        "vertexMain",
+        "colourVertexMain",
+        "uv1VertexMain",
+        "uv1ColourVertexMain",
+        "skinnedVertexMain",
+        "skinnedColourVertexMain",
+        "skinnedUv1VertexMain",
+        "skinnedUv1ColourVertexMain",
+    },
+    .fragment_entry = "fragmentMain",
+    .mask_fragment_entry = "maskFragmentMain",
+};
+
+pub const frame3d_shadow: gpu.Frame3D.ShadowShader = .{
+    .spirv = gpu.spirvWords(@embedFile("frame3d_shadow")),
+    .vertex_entry = .{ "vertexMain", "uv1VertexMain", "skinnedVertexMain", "skinnedUv1VertexMain" },
+    .mask_fragment_entry = "maskFragmentMain",
+};

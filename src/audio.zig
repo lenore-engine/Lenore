@@ -65,6 +65,15 @@ pub const Audio = struct {
     pub fn noteOn(self: *Audio, instrument: mixer.Instrument, frequency_hz: f64, velocity: u7, pan: f32, start_at: u64, release_at: ?u64) mixer.Error!mixer.VoiceId {
         return self.control.noteOn(instrument, frequency_hz, velocity, pan, start_at, release_at);
     }
+    pub fn beginNotes(self: *Audio, count: usize) mixer.Error!void {
+        try self.control.beginNotes(count);
+    }
+    pub fn endNotes(self: *Audio, at: u64, cancel: bool) mixer.Error!void {
+        try self.control.endNotes(at, cancel);
+    }
+    pub fn sampleOn(self: *Audio, source: mixer.Sample, envelope: mixer.synth.Envelope, gain: f32, frequency_hz: f64, velocity: u7, pan: f32, start_at: u64, release_at: ?u64) mixer.Error!mixer.VoiceId {
+        return self.control.sampleOn(source, envelope, gain, frequency_hz, velocity, pan, start_at, release_at);
+    }
     pub fn noteOff(self: *Audio, id: mixer.VoiceId, at: ?u64) mixer.Error!void {
         try self.control.noteOff(id, at);
     }

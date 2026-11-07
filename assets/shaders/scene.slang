@@ -68,16 +68,15 @@ struct Instance
 };
 
 // Mirrors `uniforms.SunShadow`: the sun's cascades, nearest first, one array
-// per quantity. A scalar per cascade sits in one lane of a vector; the fourth
-// lane is unused.
+// per quantity. A scalar per cascade sits in one lane of a vector.
 struct SunShadowUbo
 {
-    float4x4 view_projections[3];
+    float4x4 view_projections[4];
     // Each cascade's map before its last bake, faded from after it.
-    float4x4 previous_view_projections[3];
+    float4x4 previous_view_projections[4];
     // Each cascade's lookup shift per unit of depth to the caster, the newer
     // map's in xy and the older's in zw.
-    float4 parallax[3];
+    float4 parallax[4];
     // The newer map's share of each cascade's lookup.
     float4 shares;
     uint4 layers;
@@ -162,6 +161,7 @@ struct MaterialData
 // surface drawn at a pixel; a blended surface in front of an occluded one
 // takes the darkness meant for what is behind it.
 [[vk::binding(6, 1)]] Sampler2D ambient_occlusion;
+[[vk::binding(24, 1)]] Sampler2D screen_shadow;
 [[vk::binding(9, 1)]] Sampler2D motion_vectors;
 // The probe field's light at half resolution, from probe_light.slang: the
 // irradiance over pi and the environment's share in one, what arrives along
@@ -197,6 +197,8 @@ float2 cloudLight(float3 position, float3 to_light)
 }
 
 static const uint debug_view_motion = 4;
+static const uint debug_view_cascades = 5;
+static const uint debug_view_screen_shadow = 6;
 
 [[vk::binding(0, 2)]] Sampler2D base_colour;
 [[vk::binding(1, 2)]] Sampler2D metallic_roughness;
@@ -918,6 +920,25 @@ float sunVisibility(float3 world_position, float3 geometric_normal, float2 pixel
     return 1.0;
 }
 
+// The colour `debug_view_cascades` gives a point: the cascades `sunVisibility`
+// reads there, mixed by its blend weight, grey where none holds the point.
+float3 sunCascadeColour(float3 world_position)
+{
+    const float3 colours[4] = { float3(1.0, 0.25, 0.25), float3(0.25, 1.0, 0.25), float3(0.25, 0.4, 1.0), float3(1.0, 0.9, 0.2) };
+    for (uint cascade = 0; cascade < sun_shadow.count; ++cascade)
+    {
+        const float3 point = sunMapPoint(world_position, sun_shadow.view_projections[cascade]);
+        const float2 inside = min(point.xy, 1.0 - point.xy);
+        const float edge = min(inside.x, inside.y);
+        const float margin = (max_soft_texels + 2.0) * sun_shadow.texels[cascade];
+        if (edge <= margin) continue;
+        const bool last = cascade + 1 >= sun_shadow.count;
+        const float weight = last ? 1.0 : saturate((edge - margin) / sun_cascade_blend);
+        return last ? colours[cascade] : lerp(colours[cascade + 1], colours[cascade], weight);
+    }
+    return float3(0.5, 0.5, 0.5);
+}
+
 // How much of a local light reaches a point, as `sunVisibility` for the sun.
 //
 // The normal offset is authored in texels like the sun's, but a perspective
@@ -1446,6 +1467,10 @@ float4 shade(Varying varying, float4 vertex_colour, bool front_facing)
     // Named for the base colour it comes from: `alpha` below is the GGX
     // distribution's parameter and the two are unrelated.
     const uint alpha_mode = material.flags.x;
+    // Only opaque and masked surfaces contributed to the camera depth.
+    // Blended fragments must not inherit the visibility of the surface behind.
+    const float sss = alpha_mode == alpha_mode_blend ? 1.0 : screen_shadow.Load(int3(int2(varying.position.xy), 0)).r;
+    if (lights.debug.x == debug_view_screen_shadow) return float4(sss, sss, sss, 1.0);
     const float base_alpha = baseAlpha(material, sampled.a, vertex_colour.a);
 
     // KHR_materials_unlit, Definition: the colour is the base-colour term alone
@@ -1607,7 +1632,7 @@ float4 shade(Varying varying, float4 vertex_colour, bool front_facing)
         // shadow and the BRDF, whose product with zero is zero.
         if (index == sun_shadow.light)
         {
-            const float visible = sunVisibility(varying.world_position, geometric_normal, varying.position.xy);
+            const float visible = min(sunVisibility(varying.world_position, geometric_normal, varying.position.xy), sss);
             if (visible <= 0.0) continue;
             attenuation *= visible;
         }
@@ -1634,6 +1659,11 @@ float4 shade(Varying varying, float4 vertex_colour, bool front_facing)
     {
         const float2 m = motion_vectors.Load(int3(int2(varying.position.xy), 0)).xy;
         return float4(float3(0.5 + 20 * m.x, 0.5 + 20 * m.y, 0.5), 1.0);
+    }
+    if (view == debug_view_cascades)
+    {
+        const float visible = min(sunVisibility(varying.world_position, geometric_normal, varying.position.xy), sss);
+        return float4(sunCascadeColour(varying.world_position) * (0.2 + 0.8 * visible), 1.0);
     }
     if (view == 2) return float4(radiance, 1.0);
     if (view == 1)

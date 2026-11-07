@@ -101,7 +101,7 @@ ProbeSurface probeSurface(int2 pixel)
     const float3 centre = storedPoint(pixel, depth);
     surface.position = centre;
     surface.depth = depth;
-    if (depth >= 1.0) return surface;
+    if (depth <= 0.0) return surface;
     float unused;
     const float3 right = storedPoint(pixel + int2(2, 0), unused);
     const float3 left = storedPoint(pixel - int2(2, 0), unused);
@@ -144,7 +144,7 @@ ProbeLightOutput probeLightMain(Varying varying)
     ProbeLightOutput output;
     // The background: nothing is shaded there, and its distance matches no
     // surface the main pass draws.
-    if (depth >= 1.0)
+    if (depth <= 0.0)
     {
         output.irradiance = float4(0.0, 0.0, 0.0, 1.0);
         output.along = float4(0.0, 0.0, 0.0, 1.0e18);
@@ -196,7 +196,7 @@ void probeInspectMain()
     result.pixel = uint2(probe_light.extent) / 2;
     const ProbeSurface surface = probeSurface(int2(result.pixel));
     result.depth = surface.depth;
-    result.background = surface.depth >= 1.0 ? 1 : 0;
+    result.background = surface.depth <= 0.0 ? 1 : 0;
     if (result.background != 0)
     {
         inspection[0] = result;

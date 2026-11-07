@@ -65,9 +65,14 @@ pub fn main(process: std.process.Init.Minimal) !void {
     defer model.deinit(gpa);
     try gltf.importer.readExternalImages(gpa, io, root, &model);
 
+    var environ = try process.environ.createMap(gpa);
+    defer environ.deinit();
+    const frame_zero = if (environ.get("LENORE_FRAME")) |value| std.mem.eql(u8, value, "zero") else false;
+
     var engine: lenore.Engine = undefined;
     try engine.init(gpa, .{
         .title = "Lenore: minimal",
+        .frame_renderer = if (frame_zero) .frame_zero else .reference,
         .frame_capacity = capacity,
         // A capacity: the material table is allocated once, here.
         .material_capacity = @intCast(@max(model.materials.len, 1)),

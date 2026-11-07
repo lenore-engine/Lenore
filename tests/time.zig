@@ -276,6 +276,21 @@ test "a window reports the phases of exactly the frames it counted" {
     try testing.expectEqual(@as(u64, 110), metrics.last_phases.total());
 }
 
+test "a window keeps its longest frame whole and starts the next without it" {
+    var metrics: lenore.FrameMetrics = .init(100 * ms);
+    wholeFrame(&metrics, 1, 30 * ms);
+    wholeFrame(&metrics, 5, 30 * ms);
+    wholeFrame(&metrics, 2, 40 * ms);
+    try testing.expectEqual(@as(u64, 1), metrics.closed_windows);
+    try testing.expectEqual(@as(u64, 5 * 55), metrics.last_longest.total());
+    try testing.expectEqual(@as(u64, 5 * 5), metrics.last_longest.update_ns);
+
+    wholeFrame(&metrics, 1, 50 * ms);
+    wholeFrame(&metrics, 1, 50 * ms);
+    try testing.expectEqual(@as(u64, 2), metrics.closed_windows);
+    try testing.expectEqual(@as(u64, 55), metrics.last_longest.total());
+}
+
 test "a frame the loop abandoned is in no window" {
     var metrics: lenore.FrameMetrics = .init(ms);
 

@@ -382,6 +382,9 @@ pub const FrameMetrics = struct {
     // This frame's phases, and the window they are accumulating into.
     phases: FramePhases,
     window: FramePhases,
+    // The window's longest frame so far, whole: a stall is one frame, and a
+    // mean over a window spreads it across a hundred.
+    longest: FramePhases,
     fps: FpsCounter,
 
     // The last window closed. `last_fps` is null until one has, and
@@ -390,6 +393,7 @@ pub const FrameMetrics = struct {
     // numbers are not an identity, since two windows can measure the same
     // duration.
     last_phases: FramePhases,
+    last_longest: FramePhases,
     last_fps: ?FpsCounter.Report,
     closed_windows: u64,
 
@@ -404,8 +408,10 @@ pub const FrameMetrics = struct {
         return .{
             .phases = .{},
             .window = .{},
+            .longest = .{},
             .fps = .init(window_ns),
             .last_phases = .{},
+            .last_longest = .{},
             .last_fps = null,
             .closed_windows = 0,
             .phases_closed = if (checking) 0 else {},
@@ -439,10 +445,13 @@ pub const FrameMetrics = struct {
         if (checking) std.debug.assert(self.phases_closed == @typeInfo(Phase).@"enum".field_names.len);
 
         self.window.add(self.phases);
+        if (self.phases.total() > self.longest.total()) self.longest = self.phases;
         if (self.fps.record(time)) |report| {
             self.last_fps = report;
             self.last_phases = self.window.mean(report.frames);
+            self.last_longest = self.longest;
             self.window = .{};
+            self.longest = .{};
             self.closed_windows += 1;
         }
     }

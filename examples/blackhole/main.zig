@@ -423,6 +423,9 @@ const Driver = struct {
                     @tan(max_fov_y * 0.5),
                 );
             },
+            // This driver zooms by the field of view and never sets another
+            // projection.
+            .orthographic => {},
         }
     }
 
@@ -440,6 +443,7 @@ const Driver = struct {
                 }
                 perspective.fov_y = 2.0 * std.math.atan(next);
             },
+            .orthographic => self.zoom_target = null,
         }
     }
 
@@ -522,8 +526,8 @@ const Driver = struct {
             tiers[self.tier].name,
             report.fps,
             self.exposure,
-            engine.renderer.bloomChains(),
-            engine.renderer.bloomLevels(),
+            (try engine.referenceRenderer()).bloomChains(),
+            (try engine.referenceRenderer()).bloomLevels(),
         });
     }
 };
@@ -597,7 +601,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
     var level: lenore.Level = .empty(gpa);
     defer level.deinit(&engine.textures);
 
-    var effect = try Effect.init(&engine.context, engine.renderer.mainPassFormats());
+    var effect = try Effect.init(&engine.context, engine.mainPassFormats());
     // Before the engine's own teardown, which destroys the device under it.
     // `run` has drained by the time this runs, however it returned.
     defer effect.deinit();

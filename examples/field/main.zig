@@ -888,14 +888,8 @@ pub fn main(process: std.process.Init.Minimal) !void {
     // skirt, which is the horizon radius times root two, plus room for the
     // camera to stand away from the centre.
     //
-    // Half a metre and not the smallest value that avoids clipping, because the
-    // depth buffer is a float cleared to one, which is the unreversed mapping:
-    // its precision is spent near the eye and the far field gets what is left.
-    // The resolution at a distance d runs about d^2 / (near * 2^24), so at nine
-    // hundred metres a near plane of five centimetres resolves a metre, and the
-    // water sits nine tenths of one below the ground. Half a metre resolves ten
-    // centimetres there and clips nothing: the ground is 1.68 m away when the
-    // camera looks straight down at its own feet.
+    // Reversed float depth preserves distant detail with this finite range.
+    // Half a metre clips nothing underfoot: the eye stands 1.68 m up.
     engine.camera.projection = .{ .perspective = .{ .near = 0.5, .far = 1400.0 } };
 
     // After `install`, because it is built against the main pass's attachment

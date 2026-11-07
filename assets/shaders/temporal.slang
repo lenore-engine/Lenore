@@ -200,7 +200,7 @@ Resolved fragmentMain(Varying varying)
     float3 second_moment = float3(0.0, 0.0, 0.0);
     float3 darkest = float3(1.0e9, 1.0e9, 1.0e9);
     float3 brightest = float3(-1.0e9, -1.0e9, -1.0e9);
-    float closest_depth = 2.0;
+    float closest_depth = -1.0;
     int2 closest = nearest;
 
     for (int y = -1; y <= 1; ++y)
@@ -219,10 +219,10 @@ Resolved fragmentMain(Varying varying)
             darkest = min(darkest, ycocg);
             brightest = max(brightest, ycocg);
 
-            // Depth runs from 0 at the near plane, so the nearest surface is the
-            // smallest value.
+            // Depth runs from 1 at the near plane, so the nearest surface is the
+            // largest value.
             const float depth = depth_map.Load(int3(texel, 0)).r;
-            if (depth < closest_depth)
+            if (depth > closest_depth)
             {
                 closest_depth = depth;
                 closest = texel;
@@ -234,7 +234,7 @@ Resolved fragmentMain(Varying varying)
     float2 history_uv;
     bool behind = false;
     // The depth clear is the far plane, and the background is drawn there.
-    if (closest_depth >= 1.0)
+    if (closest_depth <= 0.0)
     {
         // The output pixel's own centre, which no jitter moves.
         const float2 device = varying.uv * 2.0 - 1.0;

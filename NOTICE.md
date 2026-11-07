@@ -69,3 +69,9 @@ documentation, and a build of this engine compiles it:
 
 The Vulkan registry (`lenore-gpu/vk/vk.xml`) is published by The Khronos Group
 under Apache-2.0 OR MIT, as its own header states.
+
+Bend Studio screen-space shadows: Copyright 2023 Sony Interactive Entertainment.
+`assets/shaders/include/bend_sss.slang` and `assets/shaders/screen_shadow.slang`
+are ports to Slang with Lenore resource bindings and bounded output writes.
+Licensed under Apache-2.0; see `LICENSE-APACHE-2.0`. The host dispatch builder
+in `lenore-scene` carries the same notice and licence in that module.

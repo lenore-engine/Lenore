@@ -1701,3 +1701,40 @@ test "cloud shadow map uses the scene sampler and the frame light selection" {
     try testing.expectEqual(binding.slot, parameter.binding.index);
     try testing.expectEqual(binding.kind, try descriptorTypeOf(parameter));
 }
+
+test "screen shadows use the host push layout bindings and wave size" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parse(arena.allocator(), reflectionFor("screen_shadow"));
+    const push = find(parsed.parameters, "push") orelse return error.MissingScreenShadowPush;
+    try expectMirrors(gpu.ScreenShadow.PushConstants, try block(push));
+    try testing.expectEqual(@as(u32, @sizeOf(gpu.ScreenShadow.PushConstants)), try uniformSize(try block(push)));
+    for (gpu.ScreenShadow.bindings) |binding| {
+        const parameter = find(parsed.parameters, binding.name) orelse return error.MissingScreenShadowBinding;
+        try testing.expectEqual(@as(u32, 0), parameter.binding.space);
+        try testing.expectEqual(binding.slot, parameter.binding.index);
+        if (binding.kind == .storage_image) {
+            try testing.expectEqualStrings("texture2D", parameter.type.baseShape);
+            try testing.expectEqualStrings("readWrite", parameter.type.access);
+        } else try testing.expectEqual(binding.kind, try descriptorTypeOf(parameter));
+    }
+    try testing.expectEqualSlices(u32, &.{ 64, 1, 1 }, parsed.entryPoints[0].threadGroupSize);
+    const words = lenore.Shaders.screen_shadow.spirv;
+    var cursor: usize = 5;
+    var storage_images: usize = 0;
+    while (cursor < words.len) : (cursor += words[cursor] >> 16) {
+        const opcode = words[cursor] & 0xffff;
+        // Storage images carry a concrete R8 format, with no formatless access.
+        if (opcode == 17) try testing.expect(words[cursor + 1] != 55 and words[cursor + 1] != 56);
+        if (opcode == 25 and words[cursor + 7] == 2) {
+            storage_images += 1;
+            try testing.expectEqual(@as(u32, 15), words[cursor + 8]);
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), storage_images);
+    const scene = try parse(arena.allocator(), reflectionFor("scene"));
+    const result = find(scene.parameters, "screen_shadow") orelse return error.MissingScreenShadowResult;
+    try testing.expectEqual(gpu.scene_set_index, result.binding.space);
+    try testing.expectEqual(gpu.ScreenShadow.scene_bindings[0].slot, result.binding.index);
+    try testing.expectEqual(gpu.ScreenShadow.scene_bindings[0].kind, try descriptorTypeOf(result));
+}

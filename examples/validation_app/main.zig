@@ -260,6 +260,8 @@ fn applyView(engine: *lenore.Engine, view: View, sphere: res.Sphere) void {
     // less of the neighbouring faces with the aspect ratio.
     switch (engine.camera.projection) {
         .perspective => |*perspective| perspective.fov_y = std.math.pi / 2.0,
+        // A cube face is a perspective view; this app never sets another.
+        .orthographic => {},
     }
 }
 
@@ -342,7 +344,7 @@ const Harness = struct {
     pub fn onResize(self: *Harness, engine: *lenore.Engine, extent: platform.Extent2D) !void {
         applyView(engine, self.current_view, self.sphere);
 
-        const target = engine.renderer.targetExtent();
+        const target = engine.targetExtent();
         log.info("resized: swapchain {d}x{d}, main pass target {d}x{d}", .{
             extent.width, extent.height, target.width, target.height,
         });
@@ -367,7 +369,7 @@ const Harness = struct {
         try self.applyRequests(engine, level);
         self.probeMotion(engine, level, time);
         self.probeWeights(level, time);
-        self.probeCounters(engine);
+        try self.probeCounters(engine);
 
         // The layer's counter belongs to the process and only grows, so this is
         // everything it has reported up to here: the previous frame entire, its
@@ -495,12 +497,13 @@ const Harness = struct {
     // the loop actually did: the counts are the renderer's own, incremented
     // where the work is recorded, so work that was asked for and did not happen
     // shows up here and nowhere else.
-    fn probeCounters(self: *Harness, engine: *lenore.Engine) void {
+    fn probeCounters(self: *Harness, engine: *lenore.Engine) !void {
+        const renderer = try engine.referenceRenderer();
         const recorded = engine.recorded_frames;
         if (recorded < probe_frames) return;
 
         if (!self.shadow_reported) {
-            const bakes = engine.renderer.shadowBakes();
+            const bakes = renderer.shadowBakes();
             log.info("sun shadow: {d} bake(s) over {d} recorded frames", .{ bakes, recorded });
             if (self.casters_move) {
                 check(
@@ -518,7 +521,7 @@ const Harness = struct {
         // asks for a background draws one, so the number is the frame count
         // exactly, and anything else is a draw the recorder skipped.
         if (!self.background_reported) {
-            const draws = engine.renderer.backgroundDraws();
+            const draws = renderer.backgroundDraws();
             log.info("background: {d} draw(s) over {d} recorded frames", .{ draws, recorded });
             switch (self.background) {
                 .environment => check(
@@ -538,7 +541,7 @@ const Harness = struct {
         // can see from outside a frame reaches, so this count is the only thing
         // that says the draws happened at all.
         if (!self.bloom_reported) {
-            const chains = engine.renderer.bloomChains();
+            const chains = renderer.bloomChains();
             log.info("bloom: {d} chain(s) over {d} recorded frames", .{ chains, recorded });
             if (self.bloom_on) {
                 check(
@@ -646,9 +649,9 @@ pub fn main(process: std.process.Init.Minimal) !void {
 
     reportLevel(&engine, &level, &model);
     reportEnvironment(&level);
-    reportSun(&engine, &level);
-    reportBloom(&engine, arguments);
-    reportTonemap(&engine);
+    try reportSun(&engine, &level);
+    try reportBloom(&engine, arguments);
+    try reportTonemap(&engine);
     reportCamera(&engine, &level);
     try reportPlan(&engine, &level, &model);
     reportTextureTransforms(&model, level.packed_materials);
@@ -1144,7 +1147,8 @@ fn reportEnvironment(level: *lenore.Level) void {
     );
 }
 
-fn reportSun(engine: *lenore.Engine, level: *lenore.Level) void {
+fn reportSun(engine: *lenore.Engine, level: *lenore.Level) !void {
+    const renderer = try engine.referenceRenderer();
     const sun = if (engine.sun) |value| value else {
         log.info("sun shadow: no directional light, nothing is fitted", .{});
         return;
@@ -1173,7 +1177,7 @@ fn reportSun(engine: *lenore.Engine, level: *lenore.Level) void {
         check(false, "the sun shadow has a fit", .{});
         return;
     };
-    const size = engine.renderer.shadowMapSize();
+    const size = renderer.shadowMapSize();
     log.info("sun shadow: {d}x{d} map, {d} cascades, light {d}, one texel is {d:.5} world units", .{
         size,
         size,
@@ -1201,12 +1205,13 @@ fn reportSun(engine: *lenore.Engine, level: *lenore.Level) void {
     });
 }
 
-fn reportBloom(engine: *lenore.Engine, arguments: Arguments) void {
+fn reportBloom(engine: *lenore.Engine, arguments: Arguments) !void {
+    const renderer = try engine.referenceRenderer();
     // The chain the renderer built, against the same arithmetic stated
     // independently of it. They read one window, so a disagreement is a chain
     // built for an extent the target does not have.
-    const base = gpu.bloomBaseExtent(engine.renderer.targetExtent());
-    const levels = engine.renderer.bloomLevels();
+    const base = gpu.bloomBaseExtent(engine.targetExtent());
+    const levels = renderer.bloomLevels();
     log.info("bloom: {s}, chain {d}x{d} over {d} level(s), finest {d}x{d}", .{
         if (arguments.bloom) "on" else "off",
         base.width,
@@ -1246,23 +1251,24 @@ fn reportBloom(engine: *lenore.Engine, arguments: Arguments) void {
     );
 }
 
-fn reportTonemap(engine: *lenore.Engine) void {
+fn reportTonemap(engine: *lenore.Engine) !void {
+    const renderer = try engine.referenceRenderer();
     // The visible field carries HDR values in every channel. A copied post
     // leaves them above display range; the selected operator maps them to the
     // bounded blue field printed beside the source.
-    engine.renderer.clear_colour = .{ 1.25, 2, 3, 1 };
+    renderer.clear_colour = .{ 1.25, 2, 3, 1 };
     const mapped = gpu.toneMap(.{
-        engine.renderer.clear_colour[0],
-        engine.renderer.clear_colour[1],
-        engine.renderer.clear_colour[2],
+        renderer.clear_colour[0],
+        renderer.clear_colour[1],
+        renderer.clear_colour[2],
     }, engine.look.post) catch return;
 
     log.info(
         "diagnostic: HDR clear [{d:.2} {d:.2} {d:.2}] maps to [{d:.3} {d:.3} {d:.3}] at exposure {d:.2}",
         .{
-            engine.renderer.clear_colour[0],
-            engine.renderer.clear_colour[1],
-            engine.renderer.clear_colour[2],
+            renderer.clear_colour[0],
+            renderer.clear_colour[1],
+            renderer.clear_colour[2],
             mapped[0],
             mapped[1],
             mapped[2],
@@ -1270,9 +1276,9 @@ fn reportTonemap(engine: *lenore.Engine) void {
         },
     );
     check(
-        engine.renderer.clear_colour[0] > 1 and
-            engine.renderer.clear_colour[1] > 1 and
-            engine.renderer.clear_colour[2] > 1 and
+        renderer.clear_colour[0] > 1 and
+            renderer.clear_colour[1] > 1 and
+            renderer.clear_colour[2] > 1 and
             mapped[0] < mapped[1] and
             mapped[1] < mapped[2] and
             mapped[2] < 1,
@@ -1281,20 +1287,20 @@ fn reportTonemap(engine: *lenore.Engine) void {
     );
 
     log.info("attachments: hdr {t}, depth {t}, present {t}", .{
-        engine.renderer.hdr.format,
-        engine.renderer.depth.format,
+        renderer.hdr.format,
+        renderer.depth.format,
         engine.swapchain.surface_format.format,
     });
     log.info("ring strides: camera {d} B, instances {d} B, lights {d} B", .{
-        engine.renderer.frame.camera.stride,
-        engine.renderer.frame.instances.stride,
-        engine.renderer.frame.lights.stride,
+        renderer.frame.camera.stride,
+        renderer.frame.instances.stride,
+        renderer.frame.lights.stride,
     });
     for (0..2) |index| {
-        log.info("frame {d}: dynamic offsets {any}", .{ index, engine.renderer.frame.dynamicOffsets(index) });
+        log.info("frame {d}: dynamic offsets {any}", .{ index, renderer.frame.dynamicOffsets(index) });
     }
     check(
-        engine.renderer.frame.dynamicOffsets(0)[0] != engine.renderer.frame.dynamicOffsets(1)[0],
+        renderer.frame.dynamicOffsets(0)[0] != renderer.frame.dynamicOffsets(1)[0],
         "the two frames address different slots",
         .{},
     );

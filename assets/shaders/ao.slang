@@ -136,7 +136,7 @@ float interleavedGradientNoise(float2 pixel)
 float4 distanceMain(Varying varying) : SV_Target
 {
     const float stored = depth_map.SampleLevel(varying.uv, 0.0).r;
-    const float d = stored >= 1.0 ? background_distance : distanceAt(stored);
+    const float d = stored <= 0.0 ? background_distance : distanceAt(stored);
     return float4(d, 0.0, 0.0, 1.0);
 }
 

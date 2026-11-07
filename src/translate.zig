@@ -74,6 +74,7 @@ pub fn recordBatches(
             },
             .first_instance = batch.first_instance,
             .instance_count = batch.instance_count,
+            .casts = batch.casts,
             .vertex_source = sources[draw],
         };
     }

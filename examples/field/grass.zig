@@ -351,7 +351,7 @@ pub const Grass = struct {
                     }},
                 },
             },
-            .formats = engine.renderer.mainPassFormats(),
+            .formats = engine.mainPassFormats(),
         });
         errdefer shaders.deinit(context);
 

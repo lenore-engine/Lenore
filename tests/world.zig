@@ -2203,3 +2203,64 @@ test "a streamed set moves no caster and leaves the bounds to the level" {
     try testing.expectEqual(@as(usize, 3), state.instances.len);
     try testing.expectEqual(@as(u32, 2), state.instances[2].material_index);
 }
+
+var mesh_b: gpu.Mesh = undefined;
+
+test "a level-model draw takes the coarsest level of detail whose error stays under a pixel" {
+    const allocator = testing.allocator;
+
+    var box = [_]res.Vertex3D{ vertexAt(.{ -1, -1, -1 }), vertexAt(.{ 1, 1, 1 }) };
+    var coarse_vertices = [_]res.Vertex3D{ vertexAt(.{ -1, 0, 0 }), vertexAt(.{ 1, 0, 0 }), vertexAt(.{ 0, 1, 0 }) };
+    var coarse_indices = [_]u32{ 0, 1, 2 };
+    var lods = [_]gltf.importer.Lod{
+        .{ .vertices = &coarse_vertices, .indices = &coarse_indices, .error_metres = 0.01 },
+        .{ .vertices = &.{}, .indices = &.{}, .error_metres = 1 },
+    };
+    var meshes = [_]gltf.importer.Mesh{meshAt(&box, 0)};
+    meshes[0].lods = &lods;
+    var materials = [_]res.MaterialInfo{material(.@"opaque")};
+    var model: gltf.importer.Model = .{
+        .meshes = &meshes,
+        .materials = &materials,
+        .images = &.{},
+        .lights = &.{},
+        .skins = &.{},
+        .node_animation = null,
+        .morph_templates = &.{},
+    };
+    const resident = [_]*const gpu.Mesh{&mesh_a};
+    const registrations = [_]?u32{null};
+
+    try testing.expectError(error.LodCountMismatch, lenore.World.init(allocator, &model, &resident, &registrations, .{
+        .capacity = capacity,
+        .lod_meshes = &.{&mesh_b},
+    }));
+    try testing.expectError(error.LodCountMismatch, lenore.World.init(allocator, &model, &resident, &registrations, .{
+        .capacity = capacity,
+        .lod_meshes = &.{ &mesh_b, &mesh_b },
+    }));
+
+    var world = try lenore.World.init(allocator, &model, &resident, &registrations, .{
+        .capacity = capacity,
+        .lod_meshes = &.{ &mesh_b, null },
+    });
+    defer world.deinit();
+    const Case = struct { eye_z: f32, mesh: *const gpu.Mesh, visible: bool };
+    // A thousand pixels a metre at one metre: the first level's 1 cm is ten
+    // pixels at one metre and one at ten.
+    world.setLodScale(1000);
+    for ([_]Case{
+        .{ .eye_z = 0, .mesh = &mesh_a, .visible = true },
+        .{ .eye_z = 5, .mesh = &mesh_a, .visible = true },
+        .{ .eye_z = 101, .mesh = &mesh_b, .visible = true },
+        .{ .eye_z = 10_001, .mesh = &mesh_b, .visible = false },
+    }) |case| {
+        try world.plan.rebuild(world.meshes, null, zm.identity(), &.{}, .{ 0, 0, case.eye_z }, seesEverything(), null);
+        try testing.expectEqual(case.mesh, world.plan.candidates[0].mesh);
+        try testing.expectEqual(case.visible, world.plan.keys[0].visible);
+    }
+    world.setLodScale(null);
+    try world.plan.rebuild(world.meshes, null, zm.identity(), &.{}, .{ 0, 0, 10_001 }, seesEverything(), null);
+    try testing.expectEqual(@as(*const gpu.Mesh, &mesh_a), world.plan.candidates[0].mesh);
+    try testing.expect(world.plan.keys[0].visible);
+}

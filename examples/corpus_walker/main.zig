@@ -360,7 +360,7 @@ const Walker = struct {
             ));
             // Cheap, and it decides for itself whether the map has drifted far
             // enough to be worth re-baking.
-            engine.refitSun(level.world.sphere, engine.camera.placement().position);
+            try engine.refitSun(level.world.bounds, engine.camera.placement().position);
         }
 
         if (engine.metrics.closed_windows != self.reported_windows) {
@@ -379,7 +379,7 @@ const Walker = struct {
         // window's framebuffer measures, and on a scaled output that is not
         // what was asked for; a millisecond count read without it says nothing
         // about how much work a frame was.
-        const target = engine.renderer.targetExtent();
+        const target = engine.targetExtent();
         log.info(
             "{s}: {d:.1} fps, {d:.2} ms mean, {d:.2} ms worst, {d}x{d}",
             .{

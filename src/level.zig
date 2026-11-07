@@ -89,12 +89,14 @@ pub const Prop = struct {
     // through the world on its own. They share the upload, the images and the
     // materials; each costs only its draws in the instance capacity.
     instances: u32 = 1,
+    shadow: world_module.PropShadow = .casts,
 };
 
 // What a level keeps of each prop beyond its draws, which the world holds.
 const LoadedProp = struct {
     model: *const gltf.importer.Model,
     instances: u32,
+    shadow: world_module.PropShadow,
     image_loader: images.ImageLoader,
     image_records: []images.ImageRecord,
     image_report: images.Report,
@@ -102,6 +104,7 @@ const LoadedProp = struct {
     const empty: LoadedProp = .{
         .model = undefined,
         .instances = 0,
+        .shadow = .casts,
         .image_loader = .{ .uses = &.{}, .bound = &.{} },
         .image_records = &.{},
         .image_report = .{ .records = &.{} },
@@ -133,6 +136,9 @@ pub const Level = struct {
     // Resolved after every insertion that can grow storage. Nothing is added
     // during the frame loop, so these stay valid for the level's life.
     meshes: []*const gpu.Mesh,
+    // Every level of detail of the model's meshes, in `Mesh.lods` order, null
+    // for an empty level. Their meshes follow the props' in `meshes`.
+    lod_meshes: []?*const gpu.Mesh = &.{},
 
     image_loader: images.ImageLoader,
     image_records: []images.ImageRecord,
@@ -246,6 +252,7 @@ pub const Level = struct {
         for (options.props, self.props) |source, *prop| {
             prop.model = source.model;
             prop.instances = source.instances;
+            prop.shadow = source.shadow;
             prop.image_loader = try .init(allocator, source.model, source.name);
             prop.image_records = try allocator.alloc(images.ImageRecord, source.model.images.len);
             @memset(prop.image_records, .{});
@@ -280,6 +287,7 @@ pub const Level = struct {
                 .model = prop.model,
                 .meshes = self.meshes[first_mesh..][0..count],
                 .instances = prop.instances,
+                .shadow = prop.shadow,
             };
             first_mesh += count;
         }
@@ -294,6 +302,7 @@ pub const Level = struct {
                 .clip = options.clip,
                 .props = prop_sources,
                 .streamed = options.streamed,
+                .lod_meshes = self.lod_meshes,
             },
         );
         world_built = true;
@@ -328,6 +337,7 @@ pub const Level = struct {
         for (self.props) |*prop| prop.deinit(allocator);
         allocator.free(self.props);
         allocator.free(self.meshes);
+        allocator.free(self.lod_meshes);
 
         self.uploaded.deinit(allocator, &self.storage, textures);
         self.storage.deinit(allocator);
@@ -425,9 +435,14 @@ pub const Level = struct {
         self.timings.lightmap_ns = timer.split();
     }
 
+    pub const InstallTarget = union(enum) {
+        reference: *gpu.Renderer,
+        frame_zero: *gpu.Frame3D.Frame,
+    };
+
     // Writes this level into the device objects that outlive it: one descriptor
-    // set per material, the packed record buffer, and the cube the surfaces
-    // reflect.
+    // set per material and the packed record buffer. Only the reference target
+    // installs environment and lightmap bindings.
     //
     // Separate from `init` because those objects are the engine's and are sized
     // for a capacity rather than for this model, so opening a level and
@@ -435,7 +450,7 @@ pub const Level = struct {
     pub fn install(
         self: *const Level,
         model: *const gltf.importer.Model,
-        renderer: *gpu.Renderer,
+        target: InstallTarget,
         materials: *gpu.MaterialStorage,
         textures: *gpu.TextureCache,
     ) !void {
@@ -444,12 +459,12 @@ pub const Level = struct {
         var index: u32 = 0;
         const sets = self.uploaded.texture_sets.items;
         for (model.materials) |*material| {
-            try self.installMaterial(renderer, sets, index, material);
+            try self.installMaterial(target, sets, index, material);
             index += 1;
         }
         for (self.props) |*prop| {
             for (prop.model.materials) |*material| {
-                try self.installMaterial(renderer, sets, index, material);
+                try self.installMaterial(target, sets, index, material);
                 index += 1;
             }
         }
@@ -458,6 +473,13 @@ pub const Level = struct {
         // requirement that no frame be reading the buffer is met by there being
         // no frame.
         try materials.upload(self.packed_materials);
+        const renderer = switch (target) {
+            .frame_zero => |frame| {
+                frame.setMaterialBuffer(materials);
+                return;
+            },
+            .reference => |renderer| renderer,
+        };
         renderer.setMaterialBuffer(materials);
 
         // Without an environment every image-based term is exactly zero rather
@@ -480,14 +502,17 @@ pub const Level = struct {
 
     fn installMaterial(
         self: *const Level,
-        renderer: *gpu.Renderer,
+        target: InstallTarget,
         sets: []const gpu.TextureSetHandle,
         index: u32,
         material: *const res.MaterialInfo,
     ) !void {
         if (index >= sets.len) return error.UploadedTextureSetMissing;
         const set = self.storage.textureSet(sets[index]) orelse return error.UploadedTextureSetMissing;
-        try renderer.setMaterialTextures(index, set, .forMaterial(material));
+        switch (target) {
+            .reference => |renderer| try renderer.setMaterialTextures(index, set, .forMaterial(material)),
+            .frame_zero => |frame| try frame.setMaterialTextures(index, set, material.rendering.alpha_mode),
+        }
     }
 
     // Whether the environment is something to draw behind the model. With none
@@ -515,6 +540,11 @@ pub const Level = struct {
             for (model.meshes) |*mesh| try addMesh(&batch, mesh);
             for (self.props) |*prop| {
                 for (prop.model.meshes) |*mesh| try addMesh(&batch, mesh);
+            }
+            for (model.meshes) |*mesh| {
+                for (mesh.lods) |*lod| {
+                    if (lod.indices.len > 0) try addLod(&batch, mesh, lod);
+                }
             }
 
             // Images before materials. An image is decoded once and uploaded
@@ -556,10 +586,25 @@ pub const Level = struct {
             self.uploaded = try batch.finish();
         }
 
-        // Every mesh the batch took, the props' after the model's.
+        // Every mesh the batch took: the model's, the props', then the
+        // model's levels of detail.
         self.meshes = try allocator.alloc(*const gpu.Mesh, self.uploaded.meshes.items.len);
         for (self.uploaded.meshes.items, self.meshes) |handle, *resident| {
             resident.* = self.storage.mesh(handle) orelse return error.UploadedMeshMissing;
+        }
+
+        var lod_count: usize = 0;
+        for (model.meshes) |*mesh| lod_count += mesh.lods.len;
+        self.lod_meshes = try allocator.alloc(?*const gpu.Mesh, lod_count);
+        var uploaded = model.meshes.len;
+        for (self.props) |*prop| uploaded += prop.model.meshes.len;
+        var at: usize = 0;
+        for (model.meshes) |*mesh| {
+            for (mesh.lods) |*lod| {
+                self.lod_meshes[at] = if (lod.indices.len > 0) self.meshes[uploaded] else null;
+                if (lod.indices.len > 0) uploaded += 1;
+                at += 1;
+            }
         }
     }
 
@@ -584,6 +629,17 @@ pub const Level = struct {
         }
     }
 };
+
+// A level of detail draws under its mesh's material and streams, and never
+// morphs: only a static mesh is given levels.
+fn addLod(batch: *gpu.UploadBatch, mesh: *const gltf.importer.Mesh, lod: *const gltf.importer.Lod) !void {
+    _ = try batch.addMesh(u32, .{
+        .vertices = lod.vertices,
+        .indices = lod.indices,
+        .streams = mesh.streams,
+        .morph = null,
+    });
+}
 
 fn addMesh(batch: *gpu.UploadBatch, mesh: *const gltf.importer.Mesh) !void {
     _ = try batch.addMesh(u32, .{

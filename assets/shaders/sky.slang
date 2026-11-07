@@ -117,9 +117,9 @@ Varying vertexMain(uint index : SV_VertexID)
     const float2 device = uv * 2.0 - 1.0;
 
     Varying varying;
-    // Depth one is the far plane and what the main pass clears to, so a
-    // less-or-equal test passes exactly where no opaque surface wrote.
-    varying.position = float4(device, 1.0, 1.0);
+    // Depth zero is the far plane and what the main pass clears to, so a
+    // greater-or-equal test passes exactly where no opaque surface wrote.
+    varying.position = float4(device, 0.0, 1.0);
     varying.ray = camera.ray_front.xyz +
         camera.ray_right.xyz * device.x +
         camera.ray_up.xyz * device.y;

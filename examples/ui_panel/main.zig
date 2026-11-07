@@ -309,7 +309,7 @@ pub fn main() !void {
     });
     defer engine.deinit();
 
-    engine.renderer.clear_colour = background;
+    (try engine.referenceRenderer()).clear_colour = background;
 
     var level: lenore.Level = .empty(gpa);
     defer level.deinit(&engine.textures);
