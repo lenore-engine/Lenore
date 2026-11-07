@@ -8,8 +8,8 @@
 // rather than as banding. Light at a step is the sun through the frame's
 // shadow map, weighted by the phase function, plus a share of the ambient,
 // each dimmed by the fog itself between the step and its source: a few short
-// taps toward the sun and straight up, so a fog is lit on top and dark in
-// its depth and underside.
+// taps toward the sun and straight up, taken every few steps, so a fog is lit
+// on top and dark in its depth and underside.
 
 #include "include/frame3d.slang"
 #include "include/bayer.slang"
@@ -215,6 +215,11 @@ float opticalDepth(float3 p, float3 direction, float reach, uint taps, uint coun
 static const uint sun_taps = 3;
 static const uint sky_taps = 2;
 
+// How many steps share one set of those taps. They were 15 of every 18
+// density reads a step made with three volumes, and the shadow they measure
+// changes over a room, not over one step, so the steps between reuse the last.
+static const float shadow_every = 3.0;
+
 // The sun's share at `p`, from the frame's map; outside it, lit.
 float sunVisibility(float3 p)
 {
@@ -224,6 +229,27 @@ float sunVisibility(float3 p)
     if (any(uv < 0.0) || any(uv > 1.0) || ndc.z > 1.0)
         return 1.0;
     return shadow_map.SampleCmpLevelZero(uv, ndc.z - light.shadow.x);
+}
+
+// The nearest of the four depth texels a fog texel covers: the fog image is
+// half the depth's extent each way. Reversed depth, so the nearest is the
+// largest. The march then stops at a figure rather than passing it to the
+// floor behind, and the output pass, which weighs each fog texel by its depth
+// against the texel it lands on, takes the floor's fog from a neighbour.
+// Clamped at the far edges, which an odd extent leaves half covered.
+float coveredDepth(float2 position)
+{
+    uint width, height;
+    depth_map.GetDimensions(width, height);
+    const int2 last = int2(width, height) - 1;
+    const int2 corner = int2(floor(position)) * 2;
+    float nearest = 0.0;
+    for (int y = 0; y < 2; y++)
+    {
+        for (int x = 0; x < 2; x++)
+            nearest = max(nearest, depth_map.Load(int3(min(corner + int2(x, y), last), 0)).r);
+    }
+    return nearest;
 }
 
 // Henyey-Greenstein, scaled so that isotropic scattering is one rather than
@@ -243,7 +269,7 @@ float4 fragmentMain(Varying varying) : SV_Target
 
     // Reversed depth: the near plane is one, the surface what the map holds.
     const float3 start = unproject(varying.uv, 1.0);
-    const float3 end = unproject(varying.uv, depth_map.SampleLevel(varying.uv, 0.0).r);
+    const float3 end = unproject(varying.uv, coveredDepth(varying.position.xy));
     const float3 ray = end - start;
     const float length_to_surface = length(ray);
     if (!(length_to_surface > 0.0))
@@ -278,20 +304,28 @@ float4 fragmentMain(Varying varying) : SV_Target
 
     float transmittance = 1.0;
     float3 scattered = float3(0.0, 0.0, 0.0);
+    float sun_through = 1.0;
+    float sky_through = 1.0;
+    // Steps since the taps were last taken, counting empty ones; starting
+    // full makes the first step with fog take them.
+    float since_taps = shadow_every;
     for (float index = 0.0; index < steps; index += 1.0)
     {
         const float3 p = start + direction * (first + (index + offset) * step_length);
         const float density = densityAt(p, count, true);
         if (density <= 0.0)
+        {
+            since_taps += 1.0;
             continue;
-        float sun_through = 1.0;
-        float sky_through = 1.0;
-        if (self_shadow > 0.0)
+        }
+        if (self_shadow > 0.0 && since_taps >= shadow_every)
         {
             if (sun)
                 sun_through = exp(-self_shadow * opticalDepth(p, light.toward.xyz, reach, sun_taps, count));
             sky_through = exp(-self_shadow * opticalDepth(p, float3(0.0, 1.0, 0.0), reach, sky_taps, count));
+            since_taps = 0.0;
         }
+        since_taps += 1.0;
         const float3 incoming = (sun ? light.direct.rgb * sunVisibility(p) * forward * sun_through : float3(0.0, 0.0, 0.0)) + ambient * sky_through;
         const float absorbed = 1.0 - exp(-density * step_length);
         scattered += transmittance * absorbed * fog.scatter.rgb * incoming;
