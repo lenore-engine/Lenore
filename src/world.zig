@@ -37,6 +37,8 @@ pub const WorldError = error{
     TooManyMaterials,
     NoSuchProp,
     NoSuchPropInstance,
+    // A joint was asked of a skeleton a prop copy does not have.
+    NoSuchSkeleton,
     // The streamed region's material blends. The region has no depth to order
     // a blended draw by, so it holds solid geometry only.
     StreamedMaterialBlended,
@@ -1258,7 +1260,7 @@ pub const World = struct {
         }
         for (self.skeletons) |*skeleton| {
             if (index < skeleton.animator.clips.len) {
-                try skeleton.animator.play(index);
+                try skeleton.animator.play(index, .loop);
                 started += 1;
             }
         }
@@ -1284,12 +1286,19 @@ pub const World = struct {
     // as `playClip`'s is the level document's: every skin holds one clip per
     // animation in its document. Checked against every skin before any starts,
     // so a refused clip leaves the copy playing what it was.
-    pub fn playPropClip(self: *World, prop: usize, copy: u32, clip: u16) !void {
+    pub fn playPropClip(self: *World, prop: usize, copy: u32, clip: u16, mode: res.SkeletonAnimator.Mode) !void {
         const skeletons = try self.propSkeletons(prop, copy);
         for (skeletons) |*skeleton| {
             if (clip >= skeleton.animator.clips.len) return error.NoSuchClip;
         }
-        for (skeletons) |*skeleton| try skeleton.animator.play(clip);
+        for (skeletons) |*skeleton| try skeleton.animator.play(clip, mode);
+    }
+
+    // Whether a clip started `.once` on this copy has reached its last key.
+    // The copy's skins started it together and advance by the same delta, so
+    // the first answers for all of them.
+    pub fn propClipFinished(self: *World, prop: usize, copy: u32) WorldError!bool {
+        return (try self.propSkeletons(prop, copy))[0].animator.finished();
     }
 
     // Freezes one copy of a skinned prop in its current pose. It still follows
@@ -1344,6 +1353,19 @@ pub const World = struct {
         if (current.* == null) return;
         current.* = null;
         if (self.propCasts(prop)) self.props_moved = true;
+    }
+
+    // Where one joint of a skinned prop copy stands in the world, as the last
+    // `update` posed it: a row-vector matrix from the joint's frame, for
+    // whatever an application carries on a bone. `skeleton` counts the copy's
+    // skeletons and `joint` that skeleton's joints. A hidden copy's joint is
+    // where the copy was left.
+    pub fn propJointTransform(self: *World, prop: usize, copy: u32, skeleton: usize, joint: u16) WorldError!zm.Mat {
+        const skeletons = try self.propSkeletons(prop, copy);
+        if (skeleton >= skeletons.len) return error.NoSuchSkeleton;
+        const pose = &skeletons[skeleton].animator.pose;
+        if (joint >= pose.jointCount()) return error.JointIndexOutOfRange;
+        return pose.world_transforms[pose.template.joint_slot[joint]];
     }
 
     // Replaces the streamed draws from the next `World.update` on. Timed as

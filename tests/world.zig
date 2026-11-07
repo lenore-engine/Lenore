@@ -1600,7 +1600,7 @@ test "a clip plays on one copy alone, and only while that copy is shown" {
     // Nothing plays yet, and a placement already counted is not a move.
     try testing.expect(!world.castersMove());
 
-    try world.playPropClip(0, 0, 0);
+    try world.playPropClip(0, 0, 0, .loop);
     world.poseProps(1.0);
     world.packJoints();
     try testing.expectEqual(@as(?u16, 0), world.prop_skeletons[0].animator.active_clip);
@@ -1624,13 +1624,68 @@ test "a clip plays on one copy alone, and only while that copy is shown" {
     try testing.expect(!world.castersMove());
 }
 
+test "a prop clip played once finishes on its last key while a looping copy goes on" {
+    const allocator = testing.allocator;
+    var fixture: SkinnedProp = undefined;
+    try fixture.build(allocator);
+    defer fixture.deinit(allocator);
+    var world = try fixture.open(allocator, 2);
+    defer world.deinit();
+
+    try world.placeProp(0, 0, zm.translation(3, 0, 5));
+    try world.placeProp(0, 1, zm.translation(-3, 0, 5));
+    try world.playPropClip(0, 0, 0, .once);
+    try world.playPropClip(0, 1, 0, .loop);
+    world.poseProps(1.5);
+    try testing.expect(!try world.propClipFinished(0, 0));
+
+    // Past the two-second slide: the once copy holds its end, ten metres on
+    // from where it stands, and the looping one is back near its start.
+    world.poseProps(1.0);
+    world.packJoints();
+    try testing.expect(try world.propClipFinished(0, 0));
+    try testing.expect(!try world.propClipFinished(0, 1));
+    const held = world.joint_storage[world.plan.joint_bases[world.prop_skins[0].draw]];
+    try testing.expectApproxEqAbs(@as(f32, 13), held[3][0], 1e-4);
+    const looped = world.joint_storage[world.plan.joint_bases[world.prop_skins[1].draw]];
+    try testing.expectApproxEqAbs(@as(f32, -0.5), looped[3][0], 1e-4);
+    try testing.expectError(error.NoSuchPropInstance, world.propClipFinished(0, 2));
+}
+
+test "a prop joint is where its copy stands, as the last pose left it" {
+    const allocator = testing.allocator;
+    var fixture: SkinnedProp = undefined;
+    try fixture.build(allocator);
+    defer fixture.deinit(allocator);
+    var world = try fixture.open(allocator, 2);
+    defer world.deinit();
+
+    // Half way through the slide the joint is five metres along +X from where
+    // the copy stands.
+    try world.placeProp(0, 0, zm.translation(3, 0, 5));
+    try world.playPropClip(0, 0, 0, .loop);
+    world.poseProps(1.0);
+    const joint = try world.propJointTransform(0, 0, 0, 0);
+    try testing.expectEqual(gpu.mat4(zm.translation(8, 0, 5)), gpu.mat4(joint));
+
+    try testing.expectError(error.NoSuchSkeleton, world.propJointTransform(0, 0, 1, 0));
+    try testing.expectError(error.JointIndexOutOfRange, world.propJointTransform(0, 0, 0, 2));
+    try testing.expectError(error.NoSuchPropInstance, world.propJointTransform(0, 2, 0, 0));
+
+    var rigid: WithProp = undefined;
+    try rigid.init(allocator);
+    defer rigid.world.deinit();
+    try testing.expectError(error.PropNotSkinned, rigid.world.propJointTransform(0, 0, 0, 0));
+}
+
 test "a prop clip is refused on a rigid prop, and past a skinned prop's last" {
     const allocator = testing.allocator;
     var rigid: WithProp = undefined;
     try rigid.init(allocator);
     defer rigid.world.deinit();
-    try testing.expectError(error.PropNotSkinned, rigid.world.playPropClip(0, 0, 0));
+    try testing.expectError(error.PropNotSkinned, rigid.world.playPropClip(0, 0, 0, .loop));
     try testing.expectError(error.PropNotSkinned, rigid.world.stopPropClip(0, 0));
+    try testing.expectError(error.PropNotSkinned, rigid.world.propClipFinished(0, 0));
     try testing.expectEqual(@as(usize, 0), try rigid.world.propClipCount(0));
 
     var fixture: SkinnedProp = undefined;
@@ -1638,10 +1693,10 @@ test "a prop clip is refused on a rigid prop, and past a skinned prop's last" {
     defer fixture.deinit(allocator);
     var world = try fixture.open(allocator, 2);
     defer world.deinit();
-    try testing.expectError(error.NoSuchClip, world.playPropClip(0, 0, 1));
+    try testing.expectError(error.NoSuchClip, world.playPropClip(0, 0, 1, .loop));
     try testing.expectEqual(@as(?u16, null), world.prop_skeletons[0].animator.active_clip);
-    try testing.expectError(error.NoSuchPropInstance, world.playPropClip(0, 2, 0));
-    try testing.expectError(error.NoSuchProp, world.playPropClip(1, 0, 0));
+    try testing.expectError(error.NoSuchPropInstance, world.playPropClip(0, 2, 0, .loop));
+    try testing.expectError(error.NoSuchProp, world.playPropClip(1, 0, 0, .loop));
     try testing.expectError(error.NoSuchProp, world.propClipCount(1));
 }
 
