@@ -42,8 +42,10 @@ pub const WorldError = error{
     StreamedMaterialBlended,
     // The streamed region's mesh carries joint indices. Its draws would read
     // the frame's joint array through the shared record, which has no pose of
-    // its own, so a region is refused one as a prop is.
+    // its own.
     StreamedMeshSkinned,
+    // A prop clip was asked of a prop whose model has no skin.
+    PropNotSkinned,
     // The streamed region's mesh has no index buffer. Every streamed draw is a
     // window of the indices, so such a region could take no set but an empty
     // one; refused at init rather than at every set.
@@ -168,10 +170,15 @@ pub const StreamedRegion = struct {
 // meshes are in the instance ring `FrameCapacity` bounds. Two plans could do
 // neither: the renderer takes one batch list with one visible count.
 //
-// Rigid, and refused otherwise by `checkProp`. The world's animators belong to
-// the level model: an anchor slot, a skin and a morph template are indices into
-// that model's arrays, and a second model's would need its own. A prop moves as
-// a whole by its placement.
+// Rigid or skinned, and refused otherwise by `checkProp`. The world's rigid and
+// morph animators belong to the level model: an anchor slot and a morph template
+// are indices into that model's arrays, and a second model's would need its own.
+// A rigid prop moves as a whole by its placement.
+//
+// A skinned prop is a character: every copy holds a skeleton of its own per skin
+// of the model, poses and plays it on its own, and is carried to its placement
+// through the skeleton's root rather than its instance record. That keeps the
+// rule every skinned draw follows: identity instance, motion in the joints.
 //
 // One prop may be drawn several times at once: a workbench holding two sensors
 // of one kind, a rack of identical crates. Each copy is placed or hidden on its
@@ -204,15 +211,57 @@ pub const PropShadow = enum {
 // What a prop's model is refused for. Asked before a device is reached, so the
 // refusal is cheap, and again by `World.init`, which is the one that relies on
 // it.
+//
+// A prop gets no rigid animator, so what it refuses is anything that would need
+// one: a mesh anchored to an animated node, and a skeleton hanging below one.
+// The document's rigid template alone is not that. The importer builds one
+// whenever a channel animates a node, and the joints of every animated skin
+// are such nodes, so a character always carries a template that nothing of
+// the prop reads.
 pub fn checkProp(model: *const gltf.importer.Model) WorldError!void {
     if (model.meshes.len == 0) return error.PropWithoutGeometry;
-    if (model.node_animation != null or model.skins.len > 0 or model.morph_templates.len > 0)
-        return error.PropNotRigid;
+    if (model.morph_templates.len > 0) return error.PropNotRigid;
+    for (model.skins) |*skin| {
+        if (skin.prefix_links.len > 0) return error.PropNotRigid;
+    }
     for (model.meshes) |*mesh| {
-        if (mesh.anchor != null or mesh.skin != null or mesh.morph != null or mesh.streams.skinned)
-            return error.PropNotRigid;
+        if (mesh.anchor != null or mesh.morph != null) return error.PropNotRigid;
         if (mesh.material >= model.materials.len) return error.MaterialIndexOutOfRange;
     }
+}
+
+// The run of `skeletons` a mesh reads its joints from, or null for a mesh with
+// no skin. `skeletons` are its own document's: the level's, or one copy's of a
+// prop's.
+//
+// glTF 2.0 specification, 3.7.3.3: a skinned mesh primitive carries the
+// attributes skinning reads, and the node referencing it names the skin they
+// index. A document with the stream and no matching skin hands the shader an
+// array to index and nothing to fill it with.
+fn skinOf(mesh: *const gltf.importer.Mesh, skeletons: []const Skeleton) WorldError!?gltf.importer.SkinPlacement {
+    if (!mesh.streams.skinned) return null;
+    const placement = mesh.skin orelse return error.SkinnedMeshWithoutSkin;
+    if (placement.skeleton >= skeletons.len) return error.SkinnedMeshWithoutSkin;
+    if (placement.joint_count == 0) return error.EmptySkin;
+
+    // The run has to be inside the skeleton that holds it. Checked here because
+    // `packJoints` copies it every frame with no bound of its own, and because
+    // the importer's arithmetic is the only thing between an asset and this.
+    const joints = skeletons[placement.skeleton].animator.pose.jointCount();
+    if (placement.joint_offset + placement.joint_count > joints)
+        return error.JointIndexOutOfRange;
+
+    // The shader has no bound of its own, and the indices came from a file.
+    // Answered once here, so the vertex path carries no check. Against the
+    // mesh's own run, which is the space the attribute addresses rather than
+    // the whole skeleton.
+    for (mesh.vertices) |vertex| {
+        inline for (0..4) |lane| {
+            if (vertex.joints[lane] >= placement.joint_count)
+                return error.JointIndexOutOfRange;
+        }
+    }
+    return placement;
 }
 
 // The one definition of a draw's object-to-world transform. Everything that
@@ -257,6 +306,15 @@ pub const Skeleton = struct {
     // Borrowed from the model, which outlives the world for the same reason the
     // meshes are.
     prefix_links: []const gltf.importer.PrefixLink,
+};
+
+// One skinned draw of a prop copy, and where its joints come from: a run of one
+// of `World.prop_skeletons`, as `SkinPlacement` names a run of a level skeleton.
+const PropSkin = struct {
+    draw: u32,
+    skeleton: u32,
+    joint_offset: u32,
+    joint_count: u32,
 };
 
 // Where every draw is this frame, what order they are recorded in, and the
@@ -443,11 +501,17 @@ pub const DrawPlan = struct {
         for (meshes, self.matrices[0..meshes.len]) |*mesh, *matrix| {
             matrix.* = instanceMatrix(mesh.anchor, animator, placement);
         }
-        // A prop is rigid, so every draw of a copy takes its placement
-        // unchanged. A hidden copy keeps identity only so that the loop below
-        // has a finite depth to write; nothing records it.
+        // A rigid prop's draws take the copy's placement unchanged. A skinned
+        // one's take identity, because the placement is already in its joint
+        // matrices (`World.poseProps`). A hidden copy keeps identity only so
+        // that the loop below has a finite depth to write; nothing records it.
         for (self.prop_runs, prop_placements) |run, prop| {
-            @memset(self.matrices[run.first..][0..run.count], prop orelse zm.identity());
+            for (
+                self.matrices[run.first..][0..run.count],
+                self.joint_bases[run.first..][0..run.count],
+            ) |*matrix, base| {
+                matrix.* = if (base == scene.no_joint_base) prop orelse zm.identity() else zm.identity();
+            }
             @memset(self.present[run.first..][0..run.count], prop != null);
         }
 
@@ -483,6 +547,17 @@ pub const DrawPlan = struct {
             // A cascade's box runs from the scene's edge toward the sun to its
             // far side, so testing its six planes is testing the square.
             key.caster = candidate.casts and if (caster_frustum) |box| !cullable or box.intersectsAabb(world_box) else true;
+        }
+
+        // A skinned copy's centre is its bind pose under an identity instance,
+        // which orders it as if it stood where it was modelled. Its placement
+        // carries the centre to where the copy is.
+        for (self.prop_runs, prop_placements) |run, prop| {
+            const copy_placement = prop orelse continue;
+            for (run.first..run.first + run.count) |draw| {
+                if (self.joint_bases[draw] == scene.no_joint_base) continue;
+                self.keys[draw].depth = scene.depthOf(eye, placePoint(self.centres[draw], copy_placement));
+            }
         }
 
         self.chooseLods(eye);
@@ -644,6 +719,19 @@ pub const World = struct {
     // unmovable after init, for a lookup that costs one load either way.
     skin_of_mesh: []?gltf.importer.SkinPlacement,
 
+    // The skinned props' skeletons, one per skin of the prop's model for every
+    // copy, so that each copy is posed and plays on its own: every copy of the
+    // first prop, then every copy of the next, and inside a copy the model's
+    // skins in order. Counted as `skeletons` is, for the same reason.
+    prop_skeletons: []Skeleton,
+    prop_skeletons_ready: usize,
+    // Per prop, in the order the props were given: where its first copy's
+    // skeletons start in `prop_skeletons`, and how many one copy holds, which
+    // is its model's skin count. Copy `c` starts `c * count` after `first`.
+    prop_skeleton_runs: []const DrawPlan.Run,
+    // Every skinned draw of every prop copy, in draw order.
+    prop_skins: []const PropSkin,
+
     node_animator: ?res.NodeAnimator,
     morph_animators: []res.MorphAnimator,
     morph_ready: usize,
@@ -751,6 +839,10 @@ pub const World = struct {
             .skeletons = &.{},
             .skeletons_ready = 0,
             .skin_of_mesh = &.{},
+            .prop_skeletons = &.{},
+            .prop_skeletons_ready = 0,
+            .prop_skeleton_runs = &.{},
+            .prop_skins = &.{},
             .node_animator = null,
             .morph_animators = &.{},
             .morph_ready = 0,
@@ -843,6 +935,10 @@ pub const World = struct {
             .skeletons = &.{},
             .skeletons_ready = 0,
             .skin_of_mesh = &.{},
+            .prop_skeletons = &.{},
+            .prop_skeletons_ready = 0,
+            .prop_skeleton_runs = &.{},
+            .prop_skins = &.{},
             .node_animator = null,
             .morph_animators = &.{},
             .morph_ready = 0,
@@ -877,6 +973,7 @@ pub const World = struct {
         errdefer self.deinit();
 
         try self.buildSkeletons(model);
+        try self.buildPropSkeletons(options.props);
         try self.buildAnimators(model);
         self.morph_registrations = try allocator.alloc(?u32, draws);
         @memcpy(self.morph_registrations[0..model.meshes.len], morph_registrations);
@@ -961,6 +1058,11 @@ pub const World = struct {
         allocator.free(self.morph_animators);
         if (self.node_animator) |*animator| animator.deinit(allocator);
 
+        allocator.free(self.prop_skins);
+        allocator.free(self.prop_skeleton_runs);
+        for (self.prop_skeletons[0..self.prop_skeletons_ready]) |*skeleton| skeleton.animator.deinit(allocator);
+        allocator.free(self.prop_skeletons);
+
         allocator.free(self.skin_of_mesh);
         for (self.skeletons[0..self.skeletons_ready]) |*skeleton| skeleton.animator.deinit(allocator);
         allocator.free(self.skeletons);
@@ -1000,6 +1102,7 @@ pub const World = struct {
         // the skeletons first would pose them against last frame's carrier.
         self.carrySkeletons();
         for (self.skeletons) |*skeleton| skeleton.animator.update(frame_time.delta);
+        self.poseProps(frame_time.delta);
 
         // The weights reach the device through the prepass rather than through
         // an instance record, so this is their only path and it has to follow
@@ -1066,6 +1169,36 @@ pub const World = struct {
         }
     }
 
+    // Carries every shown copy of a skinned prop to its placement and advances
+    // its clip. The placement goes in above each root slot, where the rigid
+    // hierarchy's carrier goes for a level skeleton, so it reaches the joint
+    // matrices and the copy's draws keep an identity instance.
+    //
+    // A copy with nothing playing is evaluated anyway, because a new placement
+    // reaches the joints only through an evaluation. A hidden copy is skipped
+    // and its clip waits where it was until the copy is placed again.
+    //
+    // Public for the reason `packJoints` is.
+    pub fn poseProps(self: *World, delta: f32) void {
+        for (self.prop_skeleton_runs, self.prop_slots) |skeletons, slots| {
+            if (skeletons.count == 0) continue;
+            for (0..slots.count) |copy| {
+                const placement = self.prop_placements[slots.first + copy] orelse continue;
+                const first = skeletons.first + copy * skeletons.count;
+                for (self.prop_skeletons[first..][0..skeletons.count]) |*skeleton| {
+                    const pose = &skeleton.animator.pose;
+                    for (pose.template.slot_parent, 0..) |parent, slot| {
+                        if (parent == res.no_parent) pose.setRootPrefix(@intCast(slot), placement);
+                    }
+                    if (skeleton.animator.active_clip == null)
+                        pose.evaluate()
+                    else
+                        skeleton.animator.update(delta);
+                }
+            }
+        }
+    }
+
     // Copies each posed mesh's joint transforms into the run the offsets
     // assigned it. The offsets were planned once: they are a pure function of
     // the joint counts being drawn, and no draw is added or removed here.
@@ -1076,13 +1209,22 @@ pub const World = struct {
     pub fn packJoints(self: *World) void {
         if (self.joints_ready)
             @memcpy(self.previous_joint_storage[0..self.joint_total], self.joint_storage[0..self.joint_total]);
-        // The level model's draws only: a prop is rigid and carries no skin.
         for (self.skin_of_mesh, self.plan.joint_bases[0..self.skin_of_mesh.len]) |maybe_skin, base| {
             const skin = maybe_skin orelse continue;
             // The mesh's own run of its skeleton's joints, not the whole of
             // them: a skeleton shared by several skins holds all of their joints
             // end to end, and the vertex attribute indexes one run.
             const transforms = self.skeletons[skin.skeleton].animator.jointTransforms();
+            for (
+                self.joint_storage[base..][0..skin.joint_count],
+                transforms[skin.joint_offset..][0..skin.joint_count],
+            ) |*joint, transform| joint.* = gpu.mat4(transform);
+        }
+        // A hidden copy's run is copied as well: it holds the pose the copy was
+        // left in, and nothing records it.
+        for (self.prop_skins) |skin| {
+            const base = self.plan.joint_bases[skin.draw];
+            const transforms = self.prop_skeletons[skin.skeleton].animator.jointTransforms();
             for (
                 self.joint_storage[base..][0..skin.joint_count],
                 transforms[skin.joint_offset..][0..skin.joint_count],
@@ -1135,6 +1277,42 @@ pub const World = struct {
         if (self.node_animator) |*animator| return animator.active_clip;
         if (self.skeletons.len > 0) return self.skeletons[0].animator.active_clip;
         return null;
+    }
+
+    // Starts one of a skinned prop's animations on one copy, from its
+    // beginning, on every skin the copy has. The index is the prop document's,
+    // as `playClip`'s is the level document's: every skin holds one clip per
+    // animation in its document. Checked against every skin before any starts,
+    // so a refused clip leaves the copy playing what it was.
+    pub fn playPropClip(self: *World, prop: usize, copy: u32, clip: u16) !void {
+        const skeletons = try self.propSkeletons(prop, copy);
+        for (skeletons) |*skeleton| {
+            if (clip >= skeleton.animator.clips.len) return error.NoSuchClip;
+        }
+        for (skeletons) |*skeleton| try skeleton.animator.play(clip);
+    }
+
+    // Freezes one copy of a skinned prop in its current pose. It still follows
+    // its placement.
+    pub fn stopPropClip(self: *World, prop: usize, copy: u32) WorldError!void {
+        for (try self.propSkeletons(prop, copy)) |*skeleton| skeleton.animator.stop();
+    }
+
+    // How many animations a skinned prop's document holds, or zero for a rigid
+    // prop. Every copy and every skin of it agree.
+    pub fn propClipCount(self: *const World, prop: usize) WorldError!usize {
+        if (prop >= self.prop_skeleton_runs.len) return error.NoSuchProp;
+        const run = self.prop_skeleton_runs[prop];
+        if (run.count == 0 or self.prop_slots[prop].count == 0) return 0;
+        return self.prop_skeletons[run.first].animator.clips.len;
+    }
+
+    fn propSkeletons(self: *World, prop: usize, copy: u32) WorldError![]Skeleton {
+        if (prop >= self.prop_slots.len) return error.NoSuchProp;
+        if (copy >= self.prop_slots[prop].count) return error.NoSuchPropInstance;
+        const run = self.prop_skeleton_runs[prop];
+        if (run.count == 0) return error.PropNotSkinned;
+        return self.prop_skeletons[run.first + copy * run.count ..][0..run.count];
     }
 
     // Puts a prop copy where the frame being built draws it, and shows it if
@@ -1247,6 +1425,19 @@ pub const World = struct {
         for (self.skeletons) |*skeleton| {
             if (skeleton.animator.clips.len > 0) return true;
         }
+        // A shown copy of a casting skinned prop moves whenever a clip plays on
+        // it; standing in a frozen pose it moves only when placed again, which
+        // the flag above has counted.
+        for (self.prop_skeleton_runs, self.prop_slots, 0..) |skeletons, slots, prop| {
+            if (skeletons.count == 0 or slots.count == 0 or !self.propCasts(prop)) continue;
+            for (0..slots.count) |copy| {
+                if (self.prop_placements[slots.first + copy] == null) continue;
+                const first = skeletons.first + copy * skeletons.count;
+                for (self.prop_skeletons[first..][0..skeletons.count]) |*skeleton| {
+                    if (skeleton.animator.active_clip != null) return true;
+                }
+            }
+        }
         return false;
     }
 
@@ -1268,39 +1459,42 @@ pub const World = struct {
             self.skeletons_ready += 1;
         }
 
-        // glTF 2.0 specification, 3.7.3.3: a skinned mesh primitive carries the
-        // attributes skinning reads, and the node referencing it names the skin
-        // they index. A document with the stream and no matching skin hands the
-        // shader an array to index and nothing to fill it with.
         self.skin_of_mesh = try allocator.alloc(?gltf.importer.SkinPlacement, model.meshes.len);
-        for (model.meshes, self.skin_of_mesh) |*mesh, *slot| {
-            if (!mesh.streams.skinned) {
-                slot.* = null;
-                continue;
-            }
-            const placement = mesh.skin orelse return error.SkinnedMeshWithoutSkin;
-            if (placement.skeleton >= self.skeletons.len) return error.SkinnedMeshWithoutSkin;
-            if (placement.joint_count == 0) return error.EmptySkin;
+        for (model.meshes, self.skin_of_mesh) |*mesh, *slot| slot.* = try skinOf(mesh, self.skeletons);
+    }
 
-            // The run has to be inside the skeleton that holds it. Checked here
-            // because `packJoints` copies it every frame with no bound of its
-            // own, and because the importer's arithmetic is the only thing
-            // between an asset and this.
-            const joints = self.skeletons[placement.skeleton].animator.pose.jointCount();
-            if (placement.joint_offset + placement.joint_count > joints)
-                return error.JointIndexOutOfRange;
+    // Every copy of a skinned prop gets a skeleton per skin of its model, built
+    // from the same template and clips, so the copies share the asset and hold
+    // a pose each. A prop's document has no rigid hierarchy (`checkProp`), so
+    // nothing carries a prop skeleton but its placement.
+    fn buildPropSkeletons(self: *World, props: []const PropSource) !void {
+        const allocator = self.allocator;
 
-            // The shader has no bound of its own, and the indices came from a
-            // file. Answered once here, so the vertex path carries no check.
-            // Against the mesh's own run, which is the space the attribute
-            // addresses rather than the whole skeleton.
-            for (mesh.vertices) |vertex| {
-                inline for (0..4) |lane| {
-                    if (vertex.joints[lane] >= placement.joint_count)
-                        return error.JointIndexOutOfRange;
+        var total: usize = 0;
+        for (props) |prop| {
+            const copy_skeletons = std.math.mul(usize, prop.model.skins.len, prop.instances) catch
+                return error.InstanceCapacityExceeded;
+            total = std.math.add(usize, total, copy_skeletons) catch return error.InstanceCapacityExceeded;
+        }
+        if (total > std.math.maxInt(u32)) return error.InstanceCapacityExceeded;
+
+        // Whole at once, filled one at a time, and torn down by the counter,
+        // as `skeletons` is.
+        self.prop_skeletons = try allocator.alloc(Skeleton, total);
+        const runs = try allocator.alloc(DrawPlan.Run, props.len);
+        self.prop_skeleton_runs = runs;
+        for (props, runs) |prop, *run| {
+            // Below `total`, which was checked against u32 above.
+            run.* = .{ .first = @intCast(self.prop_skeletons_ready), .count = @intCast(prop.model.skins.len) };
+            for (0..prop.instances) |_| {
+                for (prop.model.skins) |*source| {
+                    self.prop_skeletons[self.prop_skeletons_ready] = .{
+                        .animator = try .init(allocator, &source.skeleton, source.clips),
+                        .prefix_links = &.{},
+                    };
+                    self.prop_skeletons_ready += 1;
                 }
             }
-            slot.* = placement;
         }
     }
 
@@ -1463,6 +1657,25 @@ pub const World = struct {
         }
         self.sphere = scene.sphereAroundAabb(self.bounds);
 
+        // Each draw's own joint count, not its skeleton's. A skeleton shared by
+        // several skins holds every one of their joints, and a mesh uploads only
+        // the run it reads. Null for a draw with no skin.
+        const joint_counts = try allocator.alloc(?u32, count);
+        defer allocator.free(joint_counts);
+        for (self.skin_of_mesh, joint_counts[0..level_count]) |maybe_skin, *joints| {
+            joints.* = if (maybe_skin) |skin| skin.joint_count else null;
+        }
+
+        var prop_skin_count: usize = 0;
+        for (props) |prop| {
+            for (prop.model.meshes) |*mesh| {
+                if (mesh.streams.skinned) prop_skin_count += prop.instances;
+            }
+        }
+        const prop_skins = try allocator.alloc(PropSkin, prop_skin_count);
+        self.prop_skins = prop_skins;
+        var prop_skin_index: usize = 0;
+
         // Every prop's draws follow the level's, in prop order, one run per
         // copy. A prop's materials follow the level's once, whatever its copies,
         // because every copy reads the same table entries. `init` summed both
@@ -1471,10 +1684,12 @@ pub const World = struct {
         var first: usize = level_count;
         var material_base: usize = model.materials.len;
         var run_index: usize = 0;
-        for (props) |prop| {
+        for (props, self.prop_skeleton_runs) |prop, skeletons| {
             const draws = prop.model.meshes.len;
-            for (prop_runs[run_index..][0..prop.instances]) |*run| {
+            for (prop_runs[run_index..][0..prop.instances], 0..) |*run, copy| {
                 run.* = .{ .first = @intCast(first), .count = @intCast(draws) };
+                const copy_first = skeletons.first + copy * skeletons.count;
+                const copy_skeletons = self.prop_skeletons[copy_first..][0..skeletons.count];
                 for (
                     prop.model.meshes,
                     prop.meshes,
@@ -1484,16 +1699,36 @@ pub const World = struct {
                     local_bounds[first..][0..draws],
                     cullable[first..][0..draws],
                     drawn[first..][0..draws],
-                ) |*mesh, resident, *candidate, *key, *centre, *box, *may_cull, *camera| {
+                    joint_counts[first..][0..draws],
+                    first..,
+                ) |*mesh, resident, *candidate, *key, *centre, *box, *may_cull, *camera, *joints, draw| {
                     candidate.* = drawFor(mesh, resident, prop.model.materials, @intCast(material_base));
                     candidate.casts = prop.shadow != .none;
                     key.* = keyFor(mesh, prop.model.materials);
                     box.* = .compute(mesh.vertices);
-                    centre.* = scene.sphereAroundAabb(box.*).centre;
+                    camera.* = prop.shadow != .only;
+                    joints.* = null;
                     // Rigid, so the box is where the vertices are under
                     // whatever placement the frame gives it.
                     may_cull.* = true;
-                    camera.* = prop.shadow != .only;
+                    if (try skinOf(mesh, copy_skeletons)) |skin| {
+                        // As a level skin's: the bind pose, where the
+                        // vertices do not stay, so it is never culled.
+                        box.* = scene.worldAabb(
+                            box.*,
+                            copy_skeletons[skin.skeleton].animator.jointTransforms()[skin.joint_offset],
+                        );
+                        may_cull.* = false;
+                        joints.* = skin.joint_count;
+                        prop_skins[prop_skin_index] = .{
+                            .draw = @intCast(draw),
+                            .skeleton = @intCast(copy_first + skin.skeleton),
+                            .joint_offset = skin.joint_offset,
+                            .joint_count = skin.joint_count,
+                        };
+                        prop_skin_index += 1;
+                    }
+                    centre.* = scene.sphereAroundAabb(box.*).centre;
                 }
                 first += draws;
             }
@@ -1503,16 +1738,6 @@ pub const World = struct {
 
         // Planned once: the offsets are a pure function of the joint counts
         // being drawn, and no draw is added or removed after this.
-        //
-        // Each mesh's own count, not its skeleton's. A skeleton shared by
-        // several skins holds every one of their joints, and a mesh uploads only
-        // the run it reads. A prop's draws have none.
-        const joint_counts = try allocator.alloc(?u32, count);
-        defer allocator.free(joint_counts);
-        @memset(joint_counts[level_count..], null);
-        for (self.skin_of_mesh, joint_counts[0..level_count]) |maybe_skin, *joints| {
-            joints.* = if (maybe_skin) |skin| skin.joint_count else null;
-        }
         self.joint_total = try scene.assignJointOffsets(
             joint_counts,
             joint_bases,

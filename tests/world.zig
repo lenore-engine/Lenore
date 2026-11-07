@@ -1442,6 +1442,259 @@ test "a prop that animates is refused" {
     try testing.expectError(error.PropWithoutGeometry, lenore.checkProp(&model));
 }
 
+// A rigid level and a skinned prop beside it: one skin of two independent
+// joints, and one clip that slides the first joint ten metres along x over two
+// seconds. The joints are roots with identity binds, so a joint matrix is the
+// copy's placement times whatever the clip adds.
+const SkinnedProp = struct {
+    skeleton: res.SkeletonTemplate,
+    clips: [1]res.Animation,
+    skins: [1]gltf.importer.Skin,
+    level_vertices: [2]res.Vertex3D,
+    prop_vertices: [2]res.Vertex3D,
+    level_meshes: [1]gltf.importer.Mesh,
+    prop_meshes: [1]gltf.importer.Mesh,
+    materials: [1]res.MaterialInfo,
+    level: gltf.importer.Model,
+    prop: gltf.importer.Model,
+
+    fn build(self: *SkinnedProp, allocator: std.mem.Allocator) !void {
+        self.skeleton = try skeletonWith(allocator, 2);
+        errdefer self.skeleton.deinit(allocator);
+        const keys = try allocator.alloc(res.Keyframe(zm.Vec), 2);
+        keys[0] = .{ .time = 0.0, .value = zm.f32x4(0, 0, 0, 0) };
+        keys[1] = .{ .time = 2.0, .value = zm.f32x4(10, 0, 0, 0) };
+        const channels = try allocator.alloc(res.AnimationChannel, 1);
+        channels[0] = .{ .track = .{ .translation = .{ .keys = keys } }, .target_slot = 0 };
+        self.clips = .{try .init(allocator, channels, "slide")};
+
+        self.skins = .{.{ .skeleton = self.skeleton, .clips = &self.clips, .prefix_links = &.{} }};
+        self.level_vertices = .{ vertexAt(.{ -1, -1, -1 }), vertexAt(.{ 1, 1, 1 }) };
+        self.prop_vertices = .{ vertexAt(.{ -0.1, 0, -0.1 }), vertexAt(.{ 0.1, 1, 0.1 }) };
+        for (&self.prop_vertices) |*vertex| {
+            vertex.joints = .{ 0, 1, 0, 0 };
+            vertex.weights = .{ 0.5, 0.5, 0, 0 };
+        }
+        self.level_meshes = .{meshAt(&self.level_vertices, 0)};
+        self.prop_meshes = .{meshAt(&self.prop_vertices, 0)};
+        self.prop_meshes[0].streams.skinned = true;
+        self.prop_meshes[0].skin = .{ .skeleton = 0, .joint_offset = 0, .joint_count = 2 };
+        self.materials = .{material(.@"opaque")};
+        self.level = .{
+            .meshes = &self.level_meshes,
+            .materials = &self.materials,
+            .images = &.{},
+            .lights = &.{},
+            .skins = &.{},
+            .node_animation = null,
+            .morph_templates = &.{},
+        };
+        self.prop = self.level;
+        self.prop.meshes = &self.prop_meshes;
+        self.prop.skins = &self.skins;
+    }
+
+    fn deinit(self: *SkinnedProp, allocator: std.mem.Allocator) void {
+        self.clips[0].deinit(allocator);
+        self.skeleton.deinit(allocator);
+    }
+
+    fn open(self: *SkinnedProp, allocator: std.mem.Allocator, copies: u32) !lenore.World {
+        return lenore.World.init(allocator, &self.level, &.{&mesh_a}, &.{null}, .{
+            .capacity = capacity,
+            .props = &.{.{ .model = &self.prop, .meshes = &.{&mesh_a}, .instances = copies }},
+        });
+    }
+};
+
+fn rebuildFrom(world: *lenore.World, eye: res.Vec3) !void {
+    try world.plan.rebuild(world.meshes, null, world.placement, world.prop_placements, eye, seesEverything(), null);
+}
+
+// The instance record the plan packed for `draw`, wherever the ordering put it.
+fn instanceOf(world: *const lenore.World, draw: u32) ?gpu.Instance {
+    for (world.plan.ordered, world.plan.instances[0..world.plan.ordered.len]) |ordered, instance| {
+        if (ordered == draw) return instance;
+    }
+    return null;
+}
+
+test "a skinned prop is accepted, and every copy holds a skeleton of its own" {
+    const allocator = testing.allocator;
+    var fixture: SkinnedProp = undefined;
+    try fixture.build(allocator);
+    defer fixture.deinit(allocator);
+    try lenore.checkProp(&fixture.prop);
+
+    var world = try fixture.open(allocator, 2);
+    defer world.deinit();
+
+    try testing.expectEqual(@as(usize, 2), world.prop_skeletons.len);
+    try testing.expectEqual(@as(usize, 2), world.prop_skins.len);
+    // Two copies of a two-joint skin, and nothing skinned in the level.
+    try testing.expectEqual(@as(u32, 4), world.joint_total);
+    const first = world.prop_skins[0];
+    const second = world.prop_skins[1];
+    try testing.expectEqual(@as(u32, 0), first.skeleton);
+    try testing.expectEqual(@as(u32, 1), second.skeleton);
+    try testing.expect(world.plan.joint_bases[first.draw] != world.plan.joint_bases[second.draw]);
+    // The bind pose's box is not where a posed copy is, so it is never culled.
+    try testing.expect(!world.plan.cullable[first.draw]);
+    try testing.expectEqual(@as(usize, 1), try world.propClipCount(0));
+}
+
+test "a skinned copy is carried to its placement in its joints, under an identity instance" {
+    const allocator = testing.allocator;
+    var fixture: SkinnedProp = undefined;
+    try fixture.build(allocator);
+    defer fixture.deinit(allocator);
+    var world = try fixture.open(allocator, 2);
+    defer world.deinit();
+
+    const placed = zm.translation(3, 0, 5);
+    try world.placeProp(0, 0, placed);
+    world.poseProps(0);
+    try rebuildFrom(&world, .{ 0, 0, 0 });
+    world.packJoints();
+
+    const shown = world.prop_skins[0];
+    const base = world.plan.joint_bases[shown.draw];
+    try testing.expectEqual(gpu.mat4(placed), world.joint_storage[base]);
+    try testing.expectEqual(gpu.mat4(placed), world.joint_storage[base + 1]);
+    const instance = instanceOf(&world, shown.draw) orelse return error.TestExpectedInstance;
+    try testing.expectEqual(gpu.mat4(zm.identity()), instance.model);
+
+    // The other copy was never placed: not posed, not recorded.
+    const hidden = world.prop_skins[1];
+    try testing.expectEqual(gpu.mat4(zm.identity()), world.joint_storage[world.plan.joint_bases[hidden.draw]]);
+    try testing.expectEqual(@as(?gpu.Instance, null), instanceOf(&world, hidden.draw));
+}
+
+test "a skinned copy is ordered where it stands, not where it was modelled" {
+    const allocator = testing.allocator;
+    var fixture: SkinnedProp = undefined;
+    try fixture.build(allocator);
+    defer fixture.deinit(allocator);
+    var world = try fixture.open(allocator, 2);
+    defer world.deinit();
+
+    try world.placeProp(0, 0, zm.translation(0, 0, 50));
+    try world.placeProp(0, 1, zm.translation(0, 0, 5));
+    try rebuildFrom(&world, .{ 0, 0, 0 });
+
+    const far = world.plan.keys[world.prop_skins[0].draw].depth;
+    const near = world.plan.keys[world.prop_skins[1].draw].depth;
+    try testing.expect(far > near);
+}
+
+test "a clip plays on one copy alone, and only while that copy is shown" {
+    const allocator = testing.allocator;
+    var fixture: SkinnedProp = undefined;
+    try fixture.build(allocator);
+    defer fixture.deinit(allocator);
+    var world = try fixture.open(allocator, 2);
+    defer world.deinit();
+
+    try world.placeProp(0, 0, zm.translation(3, 0, 5));
+    try world.placeProp(0, 1, zm.translation(-3, 0, 5));
+    // Nothing plays yet, and a placement already counted is not a move.
+    try testing.expect(!world.castersMove());
+
+    try world.playPropClip(0, 0, 0);
+    world.poseProps(1.0);
+    world.packJoints();
+    try testing.expectEqual(@as(?u16, 0), world.prop_skeletons[0].animator.active_clip);
+    try testing.expectEqual(@as(?u16, null), world.prop_skeletons[1].animator.active_clip);
+    // Half way through the slide, from where the copy stands.
+    const playing = world.joint_storage[world.plan.joint_bases[world.prop_skins[0].draw]];
+    try testing.expectApproxEqAbs(@as(f32, 8), playing[3][0], 1e-4);
+    const still = world.joint_storage[world.plan.joint_bases[world.prop_skins[1].draw]];
+    try testing.expectEqual(gpu.mat4(zm.translation(-3, 0, 5)), still);
+    try testing.expect(world.castersMove());
+
+    // Hidden, the copy's clip waits where it was.
+    try world.hideProp(0, 0);
+    world.poseProps(0.5);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), world.prop_skeletons[0].animator.elapsed, 1e-6);
+
+    try world.placeProp(0, 0, zm.translation(3, 0, 5));
+    try world.stopPropClip(0, 0);
+    world.props_moved = false;
+    world.props_moved_in_frame = false;
+    try testing.expect(!world.castersMove());
+}
+
+test "a prop clip is refused on a rigid prop, and past a skinned prop's last" {
+    const allocator = testing.allocator;
+    var rigid: WithProp = undefined;
+    try rigid.init(allocator);
+    defer rigid.world.deinit();
+    try testing.expectError(error.PropNotSkinned, rigid.world.playPropClip(0, 0, 0));
+    try testing.expectError(error.PropNotSkinned, rigid.world.stopPropClip(0, 0));
+    try testing.expectEqual(@as(usize, 0), try rigid.world.propClipCount(0));
+
+    var fixture: SkinnedProp = undefined;
+    try fixture.build(allocator);
+    defer fixture.deinit(allocator);
+    var world = try fixture.open(allocator, 2);
+    defer world.deinit();
+    try testing.expectError(error.NoSuchClip, world.playPropClip(0, 0, 1));
+    try testing.expectEqual(@as(?u16, null), world.prop_skeletons[0].animator.active_clip);
+    try testing.expectError(error.NoSuchPropInstance, world.playPropClip(0, 2, 0));
+    try testing.expectError(error.NoSuchProp, world.playPropClip(1, 0, 0));
+    try testing.expectError(error.NoSuchProp, world.propClipCount(1));
+}
+
+test "a skinned prop is accepted beside a rigid template, and refused below an animated node" {
+    const allocator = testing.allocator;
+    var fixture: SkinnedProp = undefined;
+    try fixture.build(allocator);
+    defer fixture.deinit(allocator);
+
+    // The importer builds a rigid template for any animated node, the joints
+    // of an animated skin among them, so every animated character has one.
+    // Never dereferenced: nothing of a prop reads it.
+    var template: res.NodeTemplate = undefined;
+    fixture.prop.node_animation = &template;
+    try lenore.checkProp(&fixture.prop);
+
+    // A skeleton carried by an animated node needs the rigid animator a prop
+    // does not get.
+    var links = [_]gltf.importer.PrefixLink{.{ .slot = 0, .node_slot = 0 }};
+    fixture.skins[0].prefix_links = &links;
+    try testing.expectError(error.PropNotRigid, lenore.checkProp(&fixture.prop));
+}
+
+test "a skinned prop whose vertices name a joint past its skin is refused" {
+    const allocator = testing.allocator;
+    var fixture: SkinnedProp = undefined;
+    try fixture.build(allocator);
+    defer fixture.deinit(allocator);
+    fixture.prop_vertices[1].joints = .{ 2, 0, 0, 0 };
+    try testing.expectError(error.JointIndexOutOfRange, fixture.open(allocator, 1));
+}
+
+test "a failure at any point while a skinned prop is built releases everything before it" {
+    const allocator = testing.allocator;
+    var fixture: SkinnedProp = undefined;
+    try fixture.build(allocator);
+    defer fixture.deinit(allocator);
+
+    // As for the level's skins: the prop skeletons are counted as they are
+    // built, and teardown has to follow that count. The bound is above the
+    // number of allocations init makes, so the last rounds all succeed.
+    var fail_at: usize = 0;
+    while (fail_at < 48) : (fail_at += 1) {
+        var failing: std.testing.FailingAllocator = .init(allocator, .{ .fail_index = fail_at });
+        if (fixture.open(failing.allocator(), 2)) |built| {
+            var world = built;
+            world.deinit();
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+}
+
 test "every copy of a prop is planned, and the copies share its materials" {
     var fixture: WithProp = undefined;
     try fixture.initCopies(testing.allocator, 3);
