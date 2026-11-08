@@ -8,6 +8,10 @@ const gltf = @import("lenore-gltf");
 const build_options = @import("build_options");
 const zm = @import("zmath");
 
+// Frame zero's fog rows as the light block carries them: the engine's fog
+// shader's volumes, or an application's as it packs them.
+const FogRows = @FieldType(gpu.Frame3D.Light, "fog_volumes");
+
 const font_module = @import("font.zig");
 const level_module = @import("level.zig");
 // The shading every pass below is built from. Named here rather than taken as
@@ -89,6 +93,7 @@ const RendererOptions = struct {
     scene_shading: ?gpu.SceneShading,
     background_shader: ?gpu.SkyShader,
     post_shader: ?gpu.PostShader,
+    fog_shader: ?gpu.Frame3D.FogShader,
 };
 
 // The device, the window and the one frame loop.
@@ -158,6 +163,10 @@ pub fn Hooks(comptime Component: type) type {
         // may only read depth: the next frame's prepass writes it after them.
         // What they write ends with its own dependency to whatever reads it.
         depth: ?fn (*Component, *Engine, *Level, gpu.vk.CommandBuffer) anyerror!void = null,
+        // Frame zero only: inside the glaze's rendering (`gpu.Frame3D.Glaze`),
+        // after the main pass. What is drawn here is laid over the picture
+        // after the palette and the fog, blended as it is.
+        glaze: ?fn (*Component, *Engine, *Level, gpu.vk.CommandBuffer) anyerror!void = null,
         // The overlay's geometry, built into the frame's own rings, and where a
         // widget reads what the routing decided. It carries no command buffer
         // and records nothing: what is appended here is drawn later, over the
@@ -284,19 +293,6 @@ pub const FrameZeroLook = struct {
     moon_angular_radius: f32 = std.math.degreesToRadians(0.26),
     // Coverage, opacity, noise scale (m), wind speed (m/s).
     clouds: [4]f32 = .{ 0, 0.6, 1000, 2 },
-    // Light shafts standing over the clouds' lit pools: how high one reaches
-    // along the sun, in metres, zero drawing none, and the opacity of the
-    // veil it lays where everything below it is lit.
-    shaft_length: f32 = 0,
-    shaft_strength: f32 = 0.5,
-    // The most a shaft leans from upright. A low sun to one side of the view
-    // would lay its shafts along the ground, where they read as streaks on
-    // it rather than light from above.
-    shaft_lean: f32 = std.math.degreesToRadians(35.0),
-    // The height of the ground the shafts stand on. Their pools are read
-    // there rather than on whatever surface is seen, so a figure or a stone
-    // lit by a gap does not stand a shaft of its own over it.
-    shaft_ground: f32 = 0,
     fog_reference_height: f32 = 0,
     fog_scale_height: f32 = 80,
     fog_max_distance: f32 = 2000,
@@ -329,6 +325,15 @@ pub const FrameZeroLook = struct {
     // How near the boundary between two palette colours the ordered pattern
     // mixes them (`Output.Palette.dither`); zero always takes the nearer.
     palette_dither: f32 = 0,
+    // Rows for the application's own shaders, which the engine packs into the
+    // light block as they are and never reads: the settings of a fog shader
+    // given in `Options.fog_shader`, or of the application's own passes.
+    application: [gpu.Frame3D.application_rows][4]f32 = @splat(@splat(0)),
+    // Whether the overhead map is baked, for an application whose passes read
+    // the height of what stands over the ground (rain landing on roofs and
+    // crowns). Off by default: the bake redraws every caster whenever one
+    // moves, and nothing in the frame reads it.
+    overhead: bool = false,
     // Whether the fog's colour is mapped onto the palette too. Its opacity
     // never is: the veil stays smooth and its light and shade take the
     // palette's flat tones.
@@ -376,7 +381,6 @@ pub const FrameZeroLook = struct {
             .sun_disc = sun_disc,
             .moon_disc = moon_disc,
             .clouds = self.clouds,
-            .shafts = .{ @max(self.shaft_length, 0), std.math.clamp(self.shaft_strength, 0, 1), std.math.clamp(self.shaft_lean, 0, std.math.degreesToRadians(80.0)), self.shaft_ground },
             .shadow_view_projection = shadow_matrix,
             .shadow = .{ depth_bias, self.shadow_normal_offset_texels * texel, 0, 0 },
             .moon_north = .{ self.moon_north[0], self.moon_north[1], self.moon_north[2], self.moon_albedo_mean },
@@ -389,6 +393,11 @@ pub const FrameZeroLook = struct {
             },
             // The pattern's start is the frame's, set where the camera is snapped.
             .toon = .{ @floatFromInt(self.toon_bands), if (self.toon_dither > 0) @min(self.toon_dither, 1) else 0, 0, 0 },
+            // The engine's bake, not the look's: written over these as the
+            // volumes are.
+            .overhead_view_projection = gpu.mat4(zm.identity()),
+            .overhead = @splat(0),
+            .application = self.application,
             // The level's, not the look's: the engine writes its volumes over these.
             .fog_volumes = @splat(@splat(0)),
         };
@@ -406,6 +415,17 @@ pub const FrameZeroShadow = struct {
         if (day.source == .none) return false;
         const fit = self.fit orelse return true;
         return self.dirty or casters_move or self.source != day.source or fit.stale(day.toward);
+    }
+};
+
+// The overhead map's bake: as the shadow's, with no light to follow, since it
+// always looks straight down.
+pub const FrameZeroOverhead = struct {
+    fit: ?scene.SunShadowFit = null,
+    dirty: bool = true,
+
+    pub fn needsBake(self: FrameZeroOverhead, wanted: bool) bool {
+        return wanted and (self.fit == null or self.dirty);
     }
 };
 
@@ -729,6 +749,14 @@ pub const Options = struct {
     // belongs to one game rather than to every application built on this
     // engine.
     post_shader: ?gpu.PostShader = null,
+
+    // Frame zero's fog pass with the application's shader in place of the
+    // engine's: what the medium is and how it looks is one game's style,
+    // while the pass, its targets and the way the output lays it over are the
+    // engine's. A supplied one takes the engine shader's sets and push
+    // constants (`gpu.Frame3D.Fog`), the overhead map's set among them, and
+    // reads its own settings from the light block's `application` rows.
+    fog_shader: ?gpu.Frame3D.FogShader = null,
 };
 
 pub const Engine = struct {
@@ -821,6 +849,7 @@ pub const Engine = struct {
     renderer: ?gpu.Renderer,
     frame3d: ?*gpu.Frame3D.Frame,
     frame_zero_shadow: FrameZeroShadow,
+    frame_zero_overhead: FrameZeroOverhead,
     materials: gpu.MaterialStorage,
     // FSR, when built and asked for (`Options.upscaler`).
     fsr_state: FsrState,
@@ -920,7 +949,7 @@ pub const Engine = struct {
     palette_count: u32,
     // Frame zero's fog volumes as the light block carries them, and how many
     // the fog pass marches through.
-    fog_rows: scene.fog_volume.Texels,
+    fog_rows: FogRows,
     fog_count: u32,
     moon_glow_bank: ?u1,
     star_field: ?gpu.StarField,
@@ -1110,6 +1139,7 @@ pub const Engine = struct {
             .scene_shading = options.scene_shading,
             .background_shader = options.background_shader,
             .post_shader = options.post_shader,
+            .fog_shader = options.fog_shader,
         };
         self.init_phase = .device;
     }
@@ -1124,6 +1154,7 @@ pub const Engine = struct {
             (scene_extra_layout != null or options.metering or options.atmosphere or options.clouds or
                 options.temporal or options.upscaler == .fsr or options.scene_shading != null or
                 options.background_shader != null or options.post_shader != null)) return error.ReferenceFrameOnly;
+        if (options.frame_renderer == .reference and options.fog_shader != null) return error.FrameZeroOnly;
 
         // The engine's table with the application-owned look substitutions.
         // Geometry placement, depth coverage and pass layouts remain the
@@ -1176,7 +1207,7 @@ pub const Engine = struct {
                 .render_extent = .{ .width = extent.width, .height = extent.height },
                 .present_format = self.swapchain.surface_format.format,
                 .output_sampler = self.output_sampler,
-                .shaders = .{ .surfaces = shaders.frame3d_opaque, .shadow = shaders.frame3d_shadow, .sky = shaders.frame3d_sky, .output = shaders.frame3d_output, .fog = shaders.frame3d_fog },
+                .shaders = .{ .surfaces = shaders.frame3d_opaque, .shadow = shaders.frame3d_shadow, .sky = shaders.frame3d_sky, .output = shaders.frame3d_output, .fog = options.fog_shader orelse shaders.frame3d_fog },
             });
             self.frame3d = frame3d;
         }
@@ -1186,6 +1217,7 @@ pub const Engine = struct {
             self.frame3d = null;
         };
         self.frame_zero_shadow = .{};
+        self.frame_zero_overhead = .{};
 
         self.fsr_state = .{};
         if (options.frame_renderer == .reference and options.temporal and options.upscaler == .fsr) {
@@ -1514,6 +1546,7 @@ pub const Engine = struct {
     ) !void {
         try level.install(model, if (self.frame3d) |frame| .{ .frame_zero = frame } else .{ .reference = try self.referenceRenderer() }, &self.materials, &self.textures);
         self.frame_zero_shadow = .{};
+        self.frame_zero_overhead = .{};
 
         self.sun = null;
         // Until the application refits from its camera, the cascades are
@@ -1548,6 +1581,7 @@ pub const Engine = struct {
         if (self.renderer) |*renderer| renderer.clearMaterials();
         if (self.frame3d) |frame3d| frame3d.clearMaterials();
         self.frame_zero_shadow = .{};
+        self.frame_zero_overhead = .{};
         level.deinit(&self.textures);
         self.sun = null;
         // Nothing is installed, so nothing can be recorded until something is.
@@ -1828,14 +1862,31 @@ pub const Engine = struct {
         self.palette_count = @intCast(colours.len);
     }
 
-    // The level's fog volumes for frame zero's fog pass, at most
-    // `scene.fog_volume.capacity`; an empty slice clears them. Replaces any
-    // earlier set from the next frame's light block on.
+    // The level's fog volumes for frame zero's fog pass as the engine's fog
+    // shader reads them, at most `scene.fog_volume.capacity`; an empty slice
+    // clears them. Replaces any earlier set from the next frame's light block
+    // on.
     pub fn setFogVolumes(self: *Engine, volumes: []const scene.fog_volume.Volume) !void {
-        comptime std.debug.assert(@sizeOf(scene.fog_volume.Texels) == @sizeOf(@FieldType(gpu.Frame3D.Light, "fog_volumes")));
+        comptime std.debug.assert(@sizeOf(scene.fog_volume.Texels) <= @sizeOf(FogRows));
         if (self.frame3d == null) return error.FrameZeroOnly;
-        try scene.fog_volume.pack(volumes, &self.fog_rows);
+        var packed_rows: scene.fog_volume.Texels = undefined;
+        try scene.fog_volume.pack(volumes, &packed_rows);
+        self.fog_rows = @splat(@splat(0));
+        @memcpy(self.fog_rows[0..packed_rows.len], &packed_rows);
         self.fog_count = @intCast(volumes.len);
+    }
+
+    // The fog rows as an application's own fog shader (`Options.fog_shader`)
+    // reads them, packed by the application, and `count`, the volumes its
+    // march loops over. The rows past `rows` are cleared. The shader reads a
+    // volume's rows by its own stride, so `count` has to agree with what was
+    // packed; that much the engine cannot check.
+    pub fn setFogRows(self: *Engine, rows: []const [4]f32, count: usize) !void {
+        if (self.frame3d == null) return error.FrameZeroOnly;
+        if (rows.len > self.fog_rows.len or count > self.fog_rows.len) return error.TooManyFogRows;
+        self.fog_rows = @splat(@splat(0));
+        @memcpy(self.fog_rows[0..rows.len], rows);
+        self.fog_count = @intCast(count);
     }
 
     // The picture's own colours again, until the next `setPalette`.
@@ -2553,7 +2604,10 @@ pub const Engine = struct {
             // After the update, which may have refitted the sun and started a
             // fade, so the frame of the bake shows the older map whole.
             if (self.frame3d != null) {
-                if (level.world.takeStreamedChange() != null) self.frame_zero_shadow.dirty = true;
+                if (level.world.takeStreamedChange() != null) {
+                    self.frame_zero_shadow.dirty = true;
+                    self.frame_zero_overhead.dirty = true;
+                }
             } else if (self.sun) |*sun| {
                 if (level.world.takeStreamedChange()) |changed| sun.cascades.recast(changed);
                 sun.cascades.advance(time.delta);
@@ -2672,6 +2726,7 @@ pub const Engine = struct {
             // sun's move drops the older map, and the block names it.
             var sun_bake: ?gpu.SunBake = null;
             var zero_fit: ?scene.SunShadowFit = null;
+            var overhead_fit: ?scene.SunShadowFit = null;
             const zero_output = if (self.frame3d != null) try gpu.Frame3D.Output.pushConstants(
                 look.frame_zero.exposure,
                 look.frame_zero.grade,
@@ -2691,7 +2746,13 @@ pub const Engine = struct {
             if (self.frame3d) |frame3d| {
                 // Caster changes during ambient-only twilight must survive
                 // until a source shines again, even if its direction returns.
-                if (level.world.castersMove()) self.frame_zero_shadow.dirty = true;
+                if (level.world.castersMove()) {
+                    self.frame_zero_shadow.dirty = true;
+                    self.frame_zero_overhead.dirty = true;
+                }
+                if (self.frame_zero_overhead.needsBake(look.frame_zero.overhead)) {
+                    overhead_fit = try scene.SunShadowFit.compute(scene.sphereAroundAabb(level.world.bounds), .{ 0, 1, 0 }, gpu.Frame3D.overhead_map_size);
+                }
                 if (self.frame_zero_shadow.needsBake(look.frame_zero.day, false)) {
                     // compute takes a vector toward the light and fits forward
                     // depth around every scene bound, independent of the eye.
@@ -2715,6 +2776,10 @@ pub const Engine = struct {
                         block.toon[2] = dither_offset[0];
                         block.toon[3] = dither_offset[1];
                         block.fog_volumes = self.fog_rows;
+                        const overhead = overhead_fit orelse self.frame_zero_overhead.fit;
+                        block.overhead_view_projection = if (overhead) |view| gpu.Uniforms.vulkanClip(gpu.mat4(view.view_proj)) else gpu.mat4(zm.identity());
+                        const overhead_ready = look.frame_zero.overhead and (overhead_fit != null or (frame3d.overheadReady() and overhead != null));
+                        block.overhead = .{ 0, 0, 0, if (overhead_ready) 1 else 0 };
                         break :light block;
                     },
                 });
@@ -2776,14 +2841,29 @@ pub const Engine = struct {
             self.mark(commands, .compute, .end);
             var indirect_finished = false;
             if (self.frame3d) |frame3d| {
+                // One timed span for both bakes: a query slot is written once a
+                // frame.
+                // The overhead map's set is bound to the fog pass whether or not
+                // anything bakes it, and a shader that reads it reads an image
+                // in the layout the bake leaves. Until the first real bake, one
+                // with no casters clears it to nothing standing and leaves it so;
+                // the light block's flag stays down, having no view to name.
+                const overhead_cleared = overhead_fit == null and !frame3d.overheadReady();
+                if (zero_fit != null or overhead_fit != null or overhead_cleared) self.mark(commands, .shadow, .begin);
+                if (overhead_cleared) frame3d.recordOverhead(commands, self.frame_index, &.{}, .{ .view_projection = gpu.mat4(zm.identity()) });
                 if (zero_fit) |fit| {
-                    self.mark(commands, .shadow, .begin);
                     frame3d.recordShadow(commands, self.frame_index, state.records, .{
                         .view_projection = gpu.Uniforms.vulkanClip(gpu.mat4(fit.view_proj)),
                     });
-                    self.mark(commands, .shadow, .end);
                     self.frame_zero_shadow = .{ .fit = fit, .source = look.frame_zero.day.source, .dirty = false };
                 }
+                if (overhead_fit) |fit| {
+                    frame3d.recordOverhead(commands, self.frame_index, state.records, .{
+                        .view_projection = gpu.Uniforms.vulkanClip(gpu.mat4(fit.view_proj)),
+                    });
+                    self.frame_zero_overhead = .{ .fit = fit, .dirty = false };
+                }
+                if (zero_fit != null or overhead_fit != null or overhead_cleared) self.mark(commands, .shadow, .end);
                 self.mark(commands, .main, .begin);
                 frame3d.recordMain(commands, self.frame_index, state.records[0..state.visible_records]);
                 try callHooks(components, "record", .{ self, level, commands });
@@ -2791,6 +2871,9 @@ pub const Engine = struct {
                 self.mark(commands, .main, .end);
                 self.mark(commands, .after_main, .begin);
                 try callHooks(components, "depth", .{ self, level, commands });
+                frame3d.beginGlaze(commands);
+                try callHooks(components, "glaze", .{ self, level, commands });
+                frame3d.endGlaze(commands);
                 self.mark(commands, .after_main, .end);
 
                 // Recorded with no volumes too: the output reads the fog image

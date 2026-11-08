@@ -49,6 +49,9 @@ Varying vertexMain(uint index : SV_VertexID)
 // The frame's depth, reversed, at the colour's extent: what tells a fog texel
 // marched to the same surface as a colour texel from one marched past it.
 [[vk::binding(4, 0)]] Sampler2D depth;
+// The application's translucent draws (`lenore-gpu/src/3d/glaze.zig`): rgb
+// light multiplied by its coverage, a the coverage, at the colour's extent.
+[[vk::binding(5, 0)]] Sampler2D glaze;
 
 struct OutputPushConstants
 {
@@ -285,7 +288,8 @@ float4 fogAt(int2 cell)
 }
 
 // One texel's display colour: the surfaces take the palette; the fog's
-// opacity does not. It is laid over them afterwards in display colour,
+// opacity does not, and neither does the glaze, laid over both the same way.
+// Each is the surfaces' scale of light, tone-mapped as they are. It is laid over them afterwards in display colour,
 // smooth, as a painter glazes atmosphere over a drawing: its gradient is
 // what tells how deep a thing stands in it, and a palette would cut that
 // gradient into steps. Its colour may take the palette on its own, which
@@ -310,6 +314,9 @@ float3 shade(float2 uv, float2 cell)
             tint = mapToPalette(tint, cell + output.pattern.xy);
         surface = lerp(surface, tint, opacity);
     }
+    const float4 laid = glaze.Load(int3(int2(min(floor(uv * float2(width, height)), float2(width, height) - 1.0)), 0));
+    if (laid.a > 1e-4)
+        surface = lerp(surface, display(laid.rgb / laid.a), saturate(laid.a));
     return surface + noise;
 }
 

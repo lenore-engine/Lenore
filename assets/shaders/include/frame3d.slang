@@ -54,10 +54,6 @@ struct Light
     // surfaces and the fog: x coverage, y opacity, z noise scale in metres, w
     // wind in m/s.
     float4 clouds;
-    // x how high a light shaft reaches along the sun, metres, zero for none;
-    // y the veil's opacity under full light; z the most a shaft leans from
-    // upright, radians; w the height of the ground they stand on, metres.
-    float4 shafts;
     float4x4 shadow_view_projection;
     // x depth bias in the map's depth, y the most the normal offset moves a
     // point, in metres.
@@ -72,7 +68,16 @@ struct Light
     // y the width of the dithered step between two bands, in bands, zero
     // leaving it hard; zw where the ordered pattern starts, in texels.
     float4 toon;
-    // The fog volumes, six rows each (`lenore-scene`'s `fog_volume.Texels`).
+    // World space to the overhead map's clip space: the casters seen from
+    // straight above, in forward depth.
+    float4x4 overhead_view_projection;
+    // w one when the overhead map holds a bake.
+    float4 overhead;
+    // The application's rows, for its own shaders; the engine's read none.
+    float4 application[8];
+    // The fog shader's volumes: four rows each for the engine's
+    // (`lenore-scene`'s `fog_volume.Texels`), as it packs them for an
+    // application's own.
     float4 fog_volumes[96];
 };
 

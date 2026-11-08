@@ -47,9 +47,9 @@ Varying vertexMain(uint index : SV_VertexID)
     return varying;
 }
 
-// Six rows a volume in the light block, as `lenore-scene`'s
+// Four rows a volume in the light block, as `lenore-scene`'s
 // `fog_volume.Texels` packs them.
-static const uint rows_per_volume = 6;
+static const uint rows_per_volume = 4;
 
 float4 volumeTexel(uint volume, uint row)
 {
@@ -112,48 +112,20 @@ float volumeDensity(uint volume, float3 p, bool noisy)
     const float4 extent = volumeTexel(volume, 1);
     const float4 motion = volumeTexel(volume, 2);
     const float4 shape = volumeTexel(volume, 3);
-    const float4 form = volumeTexel(volume, 4);
-    const float radius = volumeTexel(volume, 5).x;
-    const float2 source = form.zw;
     const float3 local = unturn(p - placed.xyz, placed.w);
-    // The taper narrows the horizontal extents toward the top: a fan that
-    // widens as it falls.
-    const float height = saturate((local.y + extent.y) / (2.0 * extent.y));
-    const float3 reach = extent.xyz * float3(lerp(1.0, form.x, height), 1.0, lerp(1.0, form.x, height));
-    const float3 inside = reach - abs(local);
+    const float3 inside = extent.xyz - abs(local);
     if (any(inside < 0.0))
         return 0.0;
     // The soft border on every axis, a share of that axis's half extent.
-    const float3 border = max(shape.x * reach, 1e-3);
+    const float3 border = max(shape.x * extent.xyz, 1e-3);
     const float3 fade = smoothstep(0.0, 1.0, saturate(inside / border));
     float coverage = fade.x * fade.y * fade.z;
     if (noisy && shape.z > 0.0)
     {
-        const float time = fog.march.y;
         // Each volume's own stretch of the noise, so two of them never repeat
         // each other's wisps.
         const float3 seed = float3(37.1, 11.7, 23.3) * float(volume + 1);
-        const float3 drifted = (p - motion.xyz * time) / shape.w + seed;
-        float wisp;
-        if (motion.w > 0.0)
-        {
-            // Spreading from the centre as a flow map: the noise is pushed
-            // outward for one period and then handed over to a second copy
-            // half a period behind, so it never travels without bound. The
-            // direction fades to nothing within a metre of the centre, where a
-            // unit vector would flip sides and tear the noise along a line.
-            const float2 outward = p.xz - source;
-            const float2 away = outward / max(length(outward), 1.0);
-            const float period = shape.w / motion.w;
-            const float first_phase = frac(time / period);
-            const float second_phase = frac(time / period + 0.5);
-            const float3 push = float3(away.x, 0.0, away.y) * motion.w * period / shape.w;
-            const float first_weight = 1.0 - abs(2.0 * first_phase - 1.0);
-            wisp = first_weight * wisps(drifted - push * first_phase) +
-                (1.0 - first_weight) * wisps(drifted - push * second_phase + 0.5);
-        }
-        else
-            wisp = wisps(drifted);
+        const float wisp = wisps((p - motion.xyz * fog.march.y) / shape.w + seed);
         // Eaten from the border inward rather than dimmed: where the box
         // fades the noise cuts it off, so the outline is the noise's and not
         // the box's, and the inside keeps holes where the noise is lowest.
@@ -165,10 +137,6 @@ float volumeDensity(uint volume, float3 p, bool noisy)
     float amount = extent.w * coverage;
     if (shape.y > 0.0)
         amount *= exp2(-(local.y + extent.y) / shape.y);
-    if (form.y > 0.0)
-        amount *= exp2(-(local.z + extent.z) / form.y);
-    if (radius > 0.0)
-        amount *= exp2(-length(p.xz - source) / radius);
     return amount;
 }
 
@@ -260,119 +228,6 @@ float phase(float cosine, float g)
     return (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * cosine, 1e-4), 1.5);
 }
 
-// Light shafts, an effect laid over the picture rather than light: a texel is
-// veiled by the nearest lit pool below it on screen, back along the way a
-// shaft rises toward the sun, the more faintly the higher above the pool it
-// stands. A pool thus gets a column as wide as itself standing over it, even
-// along its height and fading toward its top, and nothing under the column is
-// lit by it. The strongest pool counts rather than the share of the ground
-// that is lit: a pool a quarter of the column's height would otherwise leave
-// a quarter of its veil. The column leans toward the sun, but no further from upright
-// than `light.shafts.z`.
-//
-// The pools are read on a level ground at `light.shafts.w`, where each
-// texel's view ray meets it, not on the surface the texel shows: a figure or
-// a stone standing in a gap is lit like the pool under it, and read on its
-// own surface it would stand a shaft over itself. Each point of a column is
-// also read in the frame's shadow map, so a crown the column passes through
-// cuts it: the part above it stays, the part below is dark. Right at its
-// foot a column's veil is held back, so the lit pool shows through.
-//
-// Read from the ground rather than marched through the air: a view ray
-// crosses every shaft standing along its path, and a march adds them up into
-// an even haze unless the gaps in the clouds are fewer than the shafts the
-// ray passes.
-static const float shaft_steps = 32.0;
-// Shadow-map texels between the taps a column point is read with. A crown's
-// leaves let light through in specks a texel or two across; read one texel
-// at a time they break a shaft into noise.
-static const float shaft_shadow_spread = 3.0;
-// The share of a column's height over which its veil comes in from nothing.
-static const float shaft_foot = 0.12;
-
-float2 uvOf(float3 p)
-{
-    const float4 clip = mul(float4(p, 1.0), camera.view_projection);
-    return clip.xy / clip.w * 0.5 + 0.5;
-}
-
-// Where the view ray through `uv` meets the shafts' ground, or false when it
-// runs level with it.
-bool groundAt(float2 uv, out float3 ground)
-{
-    const float3 near = unproject(uv, 1.0);
-    const float3 far = unproject(uv, 0.0);
-    const float drop = near.y - far.y;
-    ground = near;
-    if (abs(drop) < 1e-4)
-        return false;
-    ground = lerp(near, far, (near.y - light.shafts.w) / drop);
-    return true;
-}
-
-// The frame's map at `p` over a cross of five taps; outside it, lit.
-float softSunVisibility(float3 p)
-{
-    const float4 clip = mul(float4(p, 1.0), light.shadow_view_projection);
-    const float3 ndc = clip.xyz / clip.w;
-    const float2 uv = ndc.xy * 0.5 + 0.5;
-    if (any(uv < 0.0) || any(uv > 1.0) || ndc.z > 1.0)
-        return 1.0;
-    uint width, height;
-    shadow_map.GetDimensions(width, height);
-    const float2 step = shaft_shadow_spread / float2(width, height);
-    const float depth = ndc.z - light.shadow.x;
-    float lit = shadow_map.SampleCmpLevelZero(uv, depth);
-    lit += shadow_map.SampleCmpLevelZero(uv + float2(step.x, 0.0), depth);
-    lit += shadow_map.SampleCmpLevelZero(uv - float2(step.x, 0.0), depth);
-    lit += shadow_map.SampleCmpLevelZero(uv + float2(0.0, step.y), depth);
-    lit += shadow_map.SampleCmpLevelZero(uv - float2(0.0, step.y), depth);
-    return lit * 0.2;
-}
-
-float shaftVeil(Varying varying)
-{
-    const float reach = light.shafts.x;
-    const float strength = light.shafts.y;
-    if (!(reach > 0.0) || !(strength > 0.0) || light.toward.w <= 0.0)
-        return 0.0;
-    if (light.clouds.x <= 0.0 || light.clouds.y <= 0.0 || light.toward.y <= 0.02)
-        return 0.0;
-    float3 here;
-    if (!groundAt(varying.uv, here))
-        return 0.0;
-    float3 rising = light.toward.xyz;
-    const float level = length(rising.xz);
-    const float lean = atan2(level, rising.y);
-    if (lean > light.shafts.z && level > 1e-4)
-    {
-        const float2 bearing = rising.xz / level;
-        rising = float3(bearing.x * sin(light.shafts.z), cos(light.shafts.z), bearing.y * sin(light.shafts.z));
-    }
-    // Where a point on the ground goes on screen as it rises the shaft's
-    // height; a parallel projection moves every point alike.
-    const float2 rise = uvOf(here + rising * (reach / rising.y)) - varying.uv;
-
-    // The strongest step's fade changes by a whole step's share from one
-    // step to the next, which shows as bands across the shaft; the ordered
-    // offset breaks them into the pattern the rest of the picture uses. It
-    // moves a read by under a step, which the soft shadow reads absorb.
-    const float offset = bayerThreshold(floor(varying.position.xy) + fog.pattern.xy);
-    float veil = 0.0;
-    for (float index = 0.0; index < shaft_steps; index += 1.0)
-    {
-        const float along = (index + offset) / shaft_steps;
-        float3 ground;
-        if (!groundAt(varying.uv - rise * along, ground))
-            continue;
-        // The point of that pool's column this texel shows.
-        const float3 column = ground + rising * (reach * along / rising.y);
-        const float lit = cloudShadow(ground) * softSunVisibility(column);
-        veil = max(veil, smoothstep(0.0, shaft_foot, along) * (1.0 - along) * lit);
-    }
-    return strength * veil;
-}
-
 float4 marchFog(Varying varying)
 {
     const uint count = uint(fog.march.x);
@@ -449,10 +304,5 @@ float4 marchFog(Varying varying)
 [shader("fragment")]
 float4 fragmentMain(Varying varying) : SV_Target
 {
-    const float4 medium = marchFog(varying);
-    // The shafts' veil in front of the fog, in the colour of the light that
-    // makes them.
-    const float veil = shaftVeil(varying);
-    const float3 colour = (light.direct.rgb + light.ambient_sky.rgb) * 0.5;
-    return float4(colour * veil + medium.rgb * (1.0 - veil), medium.a * (1.0 - veil));
+    return marchFog(varying);
 }
