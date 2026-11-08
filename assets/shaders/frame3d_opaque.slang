@@ -2,7 +2,7 @@
 // direct) + emission`, then fog. One colour texture; the normal is the
 // geometry's; one comparison against the cached shadow map. With toon bands
 // the product `visibility x N.L` is cut into that many flat steps, and the
-// step from one to the next may be dithered over a narrow width.
+// step from one to the next may be dithered over a few texels.
 //
 // Eight vertex entries, one per combination of the optional streams (skin,
 // second UV set, vertex colour), named as the stage-6 frame names them, and
@@ -13,7 +13,6 @@
 // is glTF's COLOR_0, a tint of the base colour, not an occlusion.
 
 #include "include/frame3d.slang"
-#include "include/bayer.slang"
 
 // Mirrors `materials.zig`'s `TexTransform`: one slot's KHR_texture_transform,
 // `rs` the row-major 2x2 of rotation times scale, `params.xy` the offset,
@@ -158,52 +157,6 @@ float2 transformedUv(TexTransform transform, float2 uv0, float2 uv1)
     return float2(dot(transform.rs.xy, uv), dot(transform.rs.zw, uv)) + transform.params.xy;
 }
 
-// How much of the shadowing light reaches `position`: one hardware comparison,
-// which filters the four nearest texels bilinearly. The point is moved along
-// the normal before it is projected, more the more the light grazes the
-// surface (the normal-offset recipe: a texel's footprint stretches along a
-// grazed surface), and its depth pulled toward the light, so a surface does
-// not shadow itself. Outside the map, lit.
-float visibility(float3 position, float3 normal, float facing)
-{
-    const float3 offset = position + normal * (light.shadow.y * saturate(1.0 - facing));
-    const float4 clip = mul(float4(offset, 1.0), light.shadow_view_projection);
-    const float3 ndc = clip.xyz / clip.w;
-    const float2 uv = ndc.xy * 0.5 + 0.5;
-    if (any(uv < 0.0) || any(uv > 1.0) || ndc.z > 1.0)
-        return 1.0;
-    return shadow_map.SampleCmpLevelZero(uv, ndc.z - light.shadow.x);
-}
-
-// N bands over [0, 1]: the lowest is unlit, the highest full, the rest evenly
-// between, each covering an equal share of the input. The shadow map's
-// filtered edge falls into one band or the next, so a shadow's edge is as
-// hard as a band's.
-//
-// Within half the dither width of a step, measured in bands, the ordered
-// pattern picks the band on either side, more of the upper one the higher
-// the input. Further from a step a surface is one flat band, so the pattern
-// shows only where two tones meet: a terminator, a shadow's edge.
-//
-// Only where the light changes across the surface, or where `fading` says it
-// is changing over time. A flat face lit evenly has one value everywhere, and
-// one that happens to sit near a step would otherwise be patterned whole; its
-// screen-space derivative is zero, so it takes the nearer band instead. A
-// face the clouds' shadow is passing over changes from frame to frame
-// instead, and taking the nearer band would make it jump a whole band at
-// once; patterned, it moves from one band to the next by the pattern filling
-// in.
-float toon(float amount, float2 cell, bool fading)
-{
-    const float bands = light.toon.x;
-    if (bands < 2.0)
-        return amount;
-    const float position = amount * bands;
-    const float spread = fading ? 1.0 : (fwidth(position) > 1e-4 ? light.toon.y : 0.0);
-    const float jitter = (bayerThreshold(cell + light.toon.zw) - 0.5) * spread;
-    return clamp(floor(position + jitter) / (bands - 1.0), 0.0, 1.0);
-}
-
 float4 shade(Varying varying, bool front_facing, bool masked)
 {
     const MaterialData material = materials[varying.material_index];
@@ -227,7 +180,7 @@ float4 shade(Varying varying, bool front_facing, bool masked)
             // would cross the palette's colours as hard edges creeping over
             // the face.
             const float clouds = cloudShadow(varying.world_position);
-            direct = light.direct.rgb * toon(facing * visibility(varying.world_position, normal, facing) * clouds, floor(varying.position.xy), abs(clouds - 0.5) < 0.499);
+            direct = light.direct.rgb * toon(facing * visibility(shadow_map, varying.world_position, normal, facing) * clouds, floor(varying.position.xy), abs(clouds - 0.5) < 0.499);
         }
     }
     const float3 lit = albedo * (ambient + direct) + material.emissive_factor.rgb;

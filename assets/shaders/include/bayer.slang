@@ -1,3 +1,4 @@
+#pragma once
 // Bayer's 4x4 ordered-dither matrix: each step of a 2x2 pattern refined by
 // the same pattern, so neighbouring thresholds are as far apart as the grid
 // allows.

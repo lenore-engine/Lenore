@@ -314,9 +314,9 @@ pub const FrameZeroLook = struct {
     // The bands the direct light is cut into, for flat toon shading; zero or
     // one leaves it smooth.
     toon_bands: u32 = 0,
-    // The width of the dithered step between two bands, in bands: zero hard,
-    // one spreading it over the whole band. Under pixel art with an
-    // orthographic camera the pattern follows the world as the view pans.
+    // The width of the dithered step between two bands, in texels across the
+    // screen: zero hard. Under pixel art with an orthographic camera the
+    // pattern follows the world as the view pans.
     toon_dither: f32 = 0,
     // What OKLab's chroma axes are scaled by when the palette's nearest colour
     // is chosen. One is plain OKLab, where a muted picture matches almost by
@@ -392,7 +392,7 @@ pub const FrameZeroLook = struct {
                 if (@reduce(.Max, self.star_zenith_transmittance) > 0) @max(self.star_gain, 0) else 0,
             },
             // The pattern's start is the frame's, set where the camera is snapped.
-            .toon = .{ @floatFromInt(self.toon_bands), if (self.toon_dither > 0) @min(self.toon_dither, 1) else 0, 0, 0 },
+            .toon = .{ @floatFromInt(self.toon_bands), @max(self.toon_dither, 0), 0, 0 },
             // The engine's bake, not the look's: written over these as the
             // volumes are.
             .overhead_view_projection = gpu.mat4(zm.identity()),
