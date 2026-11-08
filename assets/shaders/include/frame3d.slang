@@ -50,8 +50,14 @@ struct Light
     // the moon's.
     float4 sun_disc;
     float4 moon_disc;
-    // x coverage, y opacity, z noise scale in metres, w wind in m/s.
+    // The low cloud layer, which the sky draws and whose shadow falls on the
+    // surfaces and the fog: x coverage, y opacity, z noise scale in metres, w
+    // wind in m/s.
     float4 clouds;
+    // x how high a light shaft reaches along the sun, metres, zero for none;
+    // y the veil's opacity under full light; z the most a shaft leans from
+    // upright, radians; w the height of the ground they stand on, metres.
+    float4 shafts;
     float4x4 shadow_view_projection;
     // x depth bias in the map's depth, y the most the normal offset moves a
     // point, in metres.
@@ -74,6 +80,50 @@ struct Light
 [[vk::binding(1, 0)]] StructuredBuffer<Instance> instances;
 [[vk::binding(2, 0)]] ConstantBuffer<Light> light;
 [[vk::binding(3, 0)]] StructuredBuffer<float4x4> joints;
+
+float cloudHash(float2 cell)
+{
+    uint2 bits = uint2(int2(cell));
+    uint h = bits.x * 1597334677u ^ bits.y * 3812015801u;
+    h = (h ^ (h >> 16)) * 2246822519u;
+    h = (h ^ (h >> 13)) * 3266489917u;
+    return float((h ^ (h >> 16)) >> 8) * (1.0 / 16777216.0);
+}
+
+float cloudNoise(float2 p)
+{
+    const float2 cell = floor(p);
+    const float2 f = frac(p);
+    const float2 w = f * f * (3.0 - 2.0 * f);
+    return lerp(lerp(cloudHash(cell), cloudHash(cell + float2(1, 0)), w.x),
+        lerp(cloudHash(cell + float2(0, 1)), cloudHash(cell + float2(1, 1)), w.x), w.y);
+}
+
+// Metres above the world's origin the cloud layer lies at.
+static const float cloud_base = 1500.0;
+
+// How much of the layer covers the sky at `p` on its plane, in world metres:
+// zero clear, one as opaque as the layer gets.
+float cloudCover(float2 p)
+{
+    // Subtracting the wind translates a fixed noise feature along +x.
+    p.x -= camera.position.w * light.clouds.w;
+    p /= max(light.clouds.z, 1.0);
+    const float noise = (2.0 * cloudNoise(p) + cloudNoise(p * 2.0)) / 3.0;
+    const float threshold = lerp(1.12, -0.12, saturate(light.clouds.x));
+    return smoothstep(threshold, threshold + 0.12, noise) * saturate(light.clouds.y);
+}
+
+// The share of the sun the cloud layer lets through to `position`: the cover
+// where the ray toward the sun crosses the layer, so a shadow and the cloud
+// the sky draws are the same field. One with no layer or no sun above it.
+float cloudShadow(float3 position)
+{
+    if (light.clouds.x <= 0.0 || light.clouds.y <= 0.0 || light.toward.y <= 0.02)
+        return 1.0;
+    const float2 crossing = position.xz + light.toward.xz * ((cloud_base - position.y) / light.toward.y);
+    return 1.0 - cloudCover(crossing);
+}
 
 // Linear fog toward `light.fog` over the optical depth between the eye and
 // `position`, through a density that falls exponentially with height:

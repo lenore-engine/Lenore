@@ -284,6 +284,19 @@ pub const FrameZeroLook = struct {
     moon_angular_radius: f32 = std.math.degreesToRadians(0.26),
     // Coverage, opacity, noise scale (m), wind speed (m/s).
     clouds: [4]f32 = .{ 0, 0.6, 1000, 2 },
+    // Light shafts standing over the clouds' lit pools: how high one reaches
+    // along the sun, in metres, zero drawing none, and the opacity of the
+    // veil it lays where everything below it is lit.
+    shaft_length: f32 = 0,
+    shaft_strength: f32 = 0.5,
+    // The most a shaft leans from upright. A low sun to one side of the view
+    // would lay its shafts along the ground, where they read as streaks on
+    // it rather than light from above.
+    shaft_lean: f32 = std.math.degreesToRadians(35.0),
+    // The height of the ground the shafts stand on. Their pools are read
+    // there rather than on whatever surface is seen, so a figure or a stone
+    // lit by a gap does not stand a shaft of its own over it.
+    shaft_ground: f32 = 0,
     fog_reference_height: f32 = 0,
     fog_scale_height: f32 = 80,
     fog_max_distance: f32 = 2000,
@@ -313,6 +326,9 @@ pub const FrameZeroLook = struct {
     // is chosen. One is plain OKLab, where a muted picture matches almost by
     // lightness alone; above one hue counts for more.
     palette_chroma_weight: f32 = 1,
+    // How near the boundary between two palette colours the ordered pattern
+    // mixes them (`Output.Palette.dither`); zero always takes the nearer.
+    palette_dither: f32 = 0,
     // Whether the fog's colour is mapped onto the palette too. Its opacity
     // never is: the veil stays smooth and its light and shade take the
     // palette's flat tones.
@@ -360,6 +376,7 @@ pub const FrameZeroLook = struct {
             .sun_disc = sun_disc,
             .moon_disc = moon_disc,
             .clouds = self.clouds,
+            .shafts = .{ @max(self.shaft_length, 0), std.math.clamp(self.shaft_strength, 0, 1), std.math.clamp(self.shaft_lean, 0, std.math.degreesToRadians(80.0)), self.shaft_ground },
             .shadow_view_projection = shadow_matrix,
             .shadow = .{ depth_bias, self.shadow_normal_offset_texels * texel, 0, 0 },
             .moon_north = .{ self.moon_north[0], self.moon_north[1], self.moon_north[2], self.moon_albedo_mean },
@@ -2667,6 +2684,7 @@ pub const Engine = struct {
                     .count = self.palette_count,
                     .chroma_weight = if (look.frame_zero.palette_chroma_weight > 0 and look.frame_zero.palette_chroma_weight < std.math.inf(f32)) look.frame_zero.palette_chroma_weight else 1,
                     .fog = look.frame_zero.palette_fog,
+                    .dither = if (look.frame_zero.palette_dither >= 0) @min(look.frame_zero.palette_dither, 0.5) else 0,
                 } else null,
                 .{ .offset = dither_offset },
             ) else null;

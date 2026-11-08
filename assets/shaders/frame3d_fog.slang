@@ -260,8 +260,120 @@ float phase(float cosine, float g)
     return (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * cosine, 1e-4), 1.5);
 }
 
-[shader("fragment")]
-float4 fragmentMain(Varying varying) : SV_Target
+// Light shafts, an effect laid over the picture rather than light: a texel is
+// veiled by the nearest lit pool below it on screen, back along the way a
+// shaft rises toward the sun, the more faintly the higher above the pool it
+// stands. A pool thus gets a column as wide as itself standing over it, even
+// along its height and fading toward its top, and nothing under the column is
+// lit by it. The strongest pool counts rather than the share of the ground
+// that is lit: a pool a quarter of the column's height would otherwise leave
+// a quarter of its veil. The column leans toward the sun, but no further from upright
+// than `light.shafts.z`.
+//
+// The pools are read on a level ground at `light.shafts.w`, where each
+// texel's view ray meets it, not on the surface the texel shows: a figure or
+// a stone standing in a gap is lit like the pool under it, and read on its
+// own surface it would stand a shaft over itself. Each point of a column is
+// also read in the frame's shadow map, so a crown the column passes through
+// cuts it: the part above it stays, the part below is dark. Right at its
+// foot a column's veil is held back, so the lit pool shows through.
+//
+// Read from the ground rather than marched through the air: a view ray
+// crosses every shaft standing along its path, and a march adds them up into
+// an even haze unless the gaps in the clouds are fewer than the shafts the
+// ray passes.
+static const float shaft_steps = 32.0;
+// Shadow-map texels between the taps a column point is read with. A crown's
+// leaves let light through in specks a texel or two across; read one texel
+// at a time they break a shaft into noise.
+static const float shaft_shadow_spread = 3.0;
+// The share of a column's height over which its veil comes in from nothing.
+static const float shaft_foot = 0.12;
+
+float2 uvOf(float3 p)
+{
+    const float4 clip = mul(float4(p, 1.0), camera.view_projection);
+    return clip.xy / clip.w * 0.5 + 0.5;
+}
+
+// Where the view ray through `uv` meets the shafts' ground, or false when it
+// runs level with it.
+bool groundAt(float2 uv, out float3 ground)
+{
+    const float3 near = unproject(uv, 1.0);
+    const float3 far = unproject(uv, 0.0);
+    const float drop = near.y - far.y;
+    ground = near;
+    if (abs(drop) < 1e-4)
+        return false;
+    ground = lerp(near, far, (near.y - light.shafts.w) / drop);
+    return true;
+}
+
+// The frame's map at `p` over a cross of five taps; outside it, lit.
+float softSunVisibility(float3 p)
+{
+    const float4 clip = mul(float4(p, 1.0), light.shadow_view_projection);
+    const float3 ndc = clip.xyz / clip.w;
+    const float2 uv = ndc.xy * 0.5 + 0.5;
+    if (any(uv < 0.0) || any(uv > 1.0) || ndc.z > 1.0)
+        return 1.0;
+    uint width, height;
+    shadow_map.GetDimensions(width, height);
+    const float2 step = shaft_shadow_spread / float2(width, height);
+    const float depth = ndc.z - light.shadow.x;
+    float lit = shadow_map.SampleCmpLevelZero(uv, depth);
+    lit += shadow_map.SampleCmpLevelZero(uv + float2(step.x, 0.0), depth);
+    lit += shadow_map.SampleCmpLevelZero(uv - float2(step.x, 0.0), depth);
+    lit += shadow_map.SampleCmpLevelZero(uv + float2(0.0, step.y), depth);
+    lit += shadow_map.SampleCmpLevelZero(uv - float2(0.0, step.y), depth);
+    return lit * 0.2;
+}
+
+float shaftVeil(Varying varying)
+{
+    const float reach = light.shafts.x;
+    const float strength = light.shafts.y;
+    if (!(reach > 0.0) || !(strength > 0.0) || light.toward.w <= 0.0)
+        return 0.0;
+    if (light.clouds.x <= 0.0 || light.clouds.y <= 0.0 || light.toward.y <= 0.02)
+        return 0.0;
+    float3 here;
+    if (!groundAt(varying.uv, here))
+        return 0.0;
+    float3 rising = light.toward.xyz;
+    const float level = length(rising.xz);
+    const float lean = atan2(level, rising.y);
+    if (lean > light.shafts.z && level > 1e-4)
+    {
+        const float2 bearing = rising.xz / level;
+        rising = float3(bearing.x * sin(light.shafts.z), cos(light.shafts.z), bearing.y * sin(light.shafts.z));
+    }
+    // Where a point on the ground goes on screen as it rises the shaft's
+    // height; a parallel projection moves every point alike.
+    const float2 rise = uvOf(here + rising * (reach / rising.y)) - varying.uv;
+
+    // The strongest step's fade changes by a whole step's share from one
+    // step to the next, which shows as bands across the shaft; the ordered
+    // offset breaks them into the pattern the rest of the picture uses. It
+    // moves a read by under a step, which the soft shadow reads absorb.
+    const float offset = bayerThreshold(floor(varying.position.xy) + fog.pattern.xy);
+    float veil = 0.0;
+    for (float index = 0.0; index < shaft_steps; index += 1.0)
+    {
+        const float along = (index + offset) / shaft_steps;
+        float3 ground;
+        if (!groundAt(varying.uv - rise * along, ground))
+            continue;
+        // The point of that pool's column this texel shows.
+        const float3 column = ground + rising * (reach * along / rising.y);
+        const float lit = cloudShadow(ground) * softSunVisibility(column);
+        veil = max(veil, smoothstep(0.0, shaft_foot, along) * (1.0 - along) * lit);
+    }
+    return strength * veil;
+}
+
+float4 marchFog(Varying varying)
 {
     const uint count = uint(fog.march.x);
     if (count == 0)
@@ -332,4 +444,15 @@ float4 fragmentMain(Varying varying) : SV_Target
         transmittance *= 1.0 - absorbed;
     }
     return float4(scattered, transmittance);
+}
+
+[shader("fragment")]
+float4 fragmentMain(Varying varying) : SV_Target
+{
+    const float4 medium = marchFog(varying);
+    // The shafts' veil in front of the fog, in the colour of the light that
+    // makes them.
+    const float veil = shaftVeil(varying);
+    const float3 colour = (light.direct.rgb + light.ambient_sky.rgb) * 0.5;
+    return float4(colour * veil + medium.rgb * (1.0 - veil), medium.a * (1.0 - veil));
 }

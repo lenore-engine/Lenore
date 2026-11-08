@@ -34,40 +34,15 @@ Varying vertexMain(uint index : SV_VertexID)
     return varying;
 }
 
-float hashCell(float2 cell)
-{
-    uint2 bits = uint2(int2(cell));
-    uint h = bits.x * 1597334677u ^ bits.y * 3812015801u;
-    h = (h ^ (h >> 16)) * 2246822519u;
-    h = (h ^ (h >> 13)) * 3266489917u;
-    return float((h ^ (h >> 16)) >> 8) * (1.0 / 16777216.0);
-}
-
-float valueNoise(float2 p)
-{
-    const float2 cell = floor(p);
-    const float2 f = frac(p);
-    const float2 w = f * f * (3.0 - 2.0 * f);
-    return lerp(lerp(hashCell(cell), hashCell(cell + float2(1, 0)), w.x),
-        lerp(hashCell(cell + float2(0, 1)), hashCell(cell + float2(1, 1)), w.x), w.y);
-}
-
 float3 cloudLayer(float3 sky, float3 ray)
 {
     if (light.clouds.x <= 0.0 || light.clouds.y <= 0.0 || ray.y <= 0.02)
         return sky;
-    const float distance = 1500.0 / ray.y;
+    const float distance = cloud_base / ray.y;
     const float fade = 1.0 - smoothstep(15000.0, 60000.0, distance);
     if (fade <= 0.0)
         return sky;
-    float2 p = camera.position.xz + ray.xz * distance;
-    // Subtracting the wind translates a fixed noise feature along +x.
-    p.x -= camera.position.w * light.clouds.w;
-    p /= max(light.clouds.z, 1.0);
-    const float noise = (2.0 * valueNoise(p) + valueNoise(p * 2.0)) / 3.0;
-    const float threshold = lerp(1.12, -0.12, saturate(light.clouds.x));
-    const float covered = smoothstep(threshold, threshold + 0.12, noise);
-    const float opacity = covered * saturate(light.clouds.y) * fade;
+    const float opacity = cloudCover(camera.position.xz + ray.xz * distance) * fade;
     const float3 colour = light.ambient_sky.rgb + light.direct.rgb * 0.5;
     return lerp(sky, colour, opacity);
 }

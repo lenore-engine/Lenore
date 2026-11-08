@@ -18,6 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "include/bayer.slang"
+
 struct Varying
 {
     float4 position : SV_Position;
@@ -60,8 +62,9 @@ struct OutputPushConstants
     float4 pixel;
     // x the palette's colours, zero leaving the colour as it is; y what the
     // chroma axes, a and b, are scaled by before distances are taken, one
-    // being OKLab as it is; z one when the fog's colour is mapped too. w not
-    // read.
+    // being OKLab as it is; z one when the fog's colour is mapped too; w how
+    // near the boundary between the two nearest colours the pattern mixes
+    // them, as a share of the way between them either side of the midpoint.
     float4 palette;
     // xy where the ordered pattern starts, in texels, so noise laid on the
     // texels stays on the world as the view pans. zw not read.
@@ -161,8 +164,13 @@ float3 oklab(float3 display)
         0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s);
 }
 
-// The nearest palette colour in OKLab.
-float3 mapToPalette(float3 display)
+// The nearest palette colour in OKLab, or near the boundary between the two
+// nearest the one the ordered pattern picks for `cell`: the second as often
+// as the colour is near it, reaching half at the midpoint. The rest of the
+// way a colour takes the nearer, so an even face stays one flat colour, and
+// one whose light changes over time crosses to the next by the pattern
+// filling in rather than all at once.
+float3 mapToPalette(float3 display, float2 cell)
 {
     const uint count = uint(output.palette.x);
     float width, height;
@@ -174,16 +182,36 @@ float3 mapToPalette(float3 display)
     const float3 metric = float3(1.0, output.palette.y, output.palette.y);
     const float3 lab = oklab(saturate(display)) * metric;
     uint nearest = 0;
+    uint second = 0;
     float nearest_distance = 1e30;
+    float second_distance = 1e30;
     for (uint index = 0; index < count; index++)
     {
         const float3 offset = palette.SampleLevel(float2((index + 0.5) / width, 0.25), 0.0).xyz * metric - lab;
         const float distance = dot(offset, offset);
         if (distance < nearest_distance)
         {
+            second = nearest;
+            second_distance = nearest_distance;
             nearest = index;
             nearest_distance = distance;
         }
+        else if (distance < second_distance)
+        {
+            second = index;
+            second_distance = distance;
+        }
+    }
+    const float band = output.palette.w;
+    if (band > 0.0 && count > 1)
+    {
+        // How far toward the second the colour stands: zero on the nearest,
+        // one half at the midpoint.
+        const float near = sqrt(nearest_distance);
+        const float toward = near / max(near + sqrt(second_distance), 1e-6);
+        const float share = saturate((toward - 0.5 + band) / (2.0 * band));
+        if (bayerThreshold(cell) < share)
+            nearest = second;
     }
     return palette.SampleLevel(float2((nearest + 0.5) / width, 0.75), 0.0).rgb;
 }
@@ -267,7 +295,7 @@ float3 shade(float2 uv, float2 cell)
 {
     float3 surface = display(hdr.SampleLevel(uv, 0.0).rgb);
     if (output.palette.x >= 1.0)
-        surface = mapToPalette(surface);
+        surface = mapToPalette(surface, cell + output.pattern.xy);
     // Half an 8-bit step of noise, so a long shallow gradient does not band.
     const float noise = (gradientNoise(cell + output.pattern.xy * 4.0) - 0.5) / 255.0;
     float width, height;
@@ -279,7 +307,7 @@ float3 shade(float2 uv, float2 cell)
         // The light the fog sends back per unit of its opacity: its colour.
         float3 tint = display(haze.rgb / opacity);
         if (output.palette.x >= 1.0 && output.palette.z > 0.5)
-            tint = mapToPalette(tint);
+            tint = mapToPalette(tint, cell + output.pattern.xy);
         surface = lerp(surface, tint, opacity);
     }
     return surface + noise;

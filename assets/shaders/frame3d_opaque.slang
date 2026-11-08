@@ -185,17 +185,21 @@ float visibility(float3 position, float3 normal, float facing)
 // the input. Further from a step a surface is one flat band, so the pattern
 // shows only where two tones meet: a terminator, a shadow's edge.
 //
-// Only where the light changes across the surface. A flat face lit evenly has
-// one value everywhere, and one that happens to sit near a step would
-// otherwise be patterned whole; its screen-space derivative is zero, so it
-// takes the nearer band instead.
-float toon(float amount, float2 cell)
+// Only where the light changes across the surface, or where `fading` says it
+// is changing over time. A flat face lit evenly has one value everywhere, and
+// one that happens to sit near a step would otherwise be patterned whole; its
+// screen-space derivative is zero, so it takes the nearer band instead. A
+// face the clouds' shadow is passing over changes from frame to frame
+// instead, and taking the nearer band would make it jump a whole band at
+// once; patterned, it moves from one band to the next by the pattern filling
+// in.
+float toon(float amount, float2 cell, bool fading)
 {
     const float bands = light.toon.x;
     if (bands < 2.0)
         return amount;
     const float position = amount * bands;
-    const float spread = fwidth(position) > 1e-4 ? light.toon.y : 0.0;
+    const float spread = fading ? 1.0 : (fwidth(position) > 1e-4 ? light.toon.y : 0.0);
     const float jitter = (bayerThreshold(cell + light.toon.zw) - 0.5) * spread;
     return clamp(floor(position + jitter) / (bands - 1.0), 0.0, 1.0);
 }
@@ -217,7 +221,14 @@ float4 shade(Varying varying, bool front_facing, bool masked)
     {
         const float facing = max(dot(normal, light.toward.xyz), 0.0);
         if (facing > 0.0)
-            direct = light.direct.rgb * toon(facing * visibility(varying.world_position, normal, facing), floor(varying.position.xy));
+        {
+            // Banded with the clouds' shadow in, so the shading stays in the
+            // bands' tones the palette holds; dimmed after the bands, a fade
+            // would cross the palette's colours as hard edges creeping over
+            // the face.
+            const float clouds = cloudShadow(varying.world_position);
+            direct = light.direct.rgb * toon(facing * visibility(varying.world_position, normal, facing) * clouds, floor(varying.position.xy), abs(clouds - 0.5) < 0.499);
+        }
     }
     const float3 lit = albedo * (ambient + direct) + material.emissive_factor.rgb;
     return float4(applyFog(lit, varying.world_position), alpha);
