@@ -164,8 +164,9 @@ pub fn Hooks(comptime Component: type) type {
         // What they write ends with its own dependency to whatever reads it.
         depth: ?fn (*Component, *Engine, *Level, gpu.vk.CommandBuffer) anyerror!void = null,
         // Frame zero only: inside the glaze's rendering (`gpu.Frame3D.Glaze`),
-        // after the main pass. What is drawn here is laid over the picture
-        // after the palette and the fog, blended as it is.
+        // after the main pass and the fog. What is drawn here is laid over the
+        // picture after the palette and the fog, blended as it is, so a draw
+        // takes the fog in front of itself from the glaze's set.
         glaze: ?fn (*Component, *Engine, *Level, gpu.vk.CommandBuffer) anyerror!void = null,
         // The overlay's geometry, built into the frame's own rings, and where a
         // widget reads what the routing decided. It carries no command buffer
@@ -2869,15 +2870,10 @@ pub const Engine = struct {
                 try callHooks(components, "record", .{ self, level, commands });
                 frame3d.endMain(commands);
                 self.mark(commands, .main, .end);
-                self.mark(commands, .after_main, .begin);
-                try callHooks(components, "depth", .{ self, level, commands });
-                frame3d.beginGlaze(commands);
-                try callHooks(components, "glaze", .{ self, level, commands });
-                frame3d.endGlaze(commands);
-                self.mark(commands, .after_main, .end);
 
-                // Recorded with no volumes too: the output reads the fog image
-                // every frame, and with none the pass writes clear air.
+                // Recorded with no volumes too: the glaze's draws and the output
+                // read the fog image every frame, and with none the pass writes
+                // clear air.
                 self.mark(commands, .fog, .begin);
                 const medium = look.frame_zero;
                 frame3d.recordFog(commands, self.frame_index, .{
@@ -2903,6 +2899,13 @@ pub const Engine = struct {
                     },
                 });
                 self.mark(commands, .fog, .end);
+
+                self.mark(commands, .after_main, .begin);
+                try callHooks(components, "depth", .{ self, level, commands });
+                frame3d.beginGlaze(commands);
+                try callHooks(components, "glaze", .{ self, level, commands });
+                frame3d.endGlaze(commands);
+                self.mark(commands, .after_main, .end);
 
                 self.mark(commands, .post, .begin);
                 const target: gpu.Frame3D.Output.Target = .{

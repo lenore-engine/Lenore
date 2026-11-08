@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #include "include/bayer.slang"
+#include "include/fog_target.slang"
 
 struct Varying
 {
@@ -224,69 +225,6 @@ float3 display(float3 radiance)
     return grade(encodeSrgb(aces(radiance * output.exposure)));
 }
 
-// How far apart, as a share of the nearer depth, two depths may be and still
-// belong to one surface. A floor seen at a slant changes by a few thousandths
-// over the four texels a fog texel covers; a figure standing a metre off it
-// changes by a few hundredths (Rogue, an orthographic camera reaching 80 m).
-static const float same_surface = 0.01;
-
-// The depth the fog pass marched fog texel `texel` to: the nearest of the four
-// colour texels it covers, by the rule `frame3d_fog.slang` follows.
-float fogDepth(int2 texel)
-{
-    uint width, height;
-    depth.GetDimensions(width, height);
-    const int2 last = int2(width, height) - 1;
-    const int2 corner = texel * 2;
-    float nearest = 0.0;
-    for (int y = 0; y < 2; y++)
-    {
-        for (int x = 0; x < 2; x++)
-            nearest = max(nearest, depth.Load(int3(min(corner + int2(x, y), last), 0)).r);
-    }
-    return nearest;
-}
-
-// The fog at colour texel `cell`, from the four fog texels around it. Where
-// all four were marched to this texel's surface they blend bilinearly, which
-// keeps the veil smooth; across an edge the one marched nearest to this
-// texel's depth is taken alone, so a figure in the fog keeps the fog in front
-// of it and the floor beside it keeps the fog that reaches the floor.
-float4 fogAt(int2 cell)
-{
-    uint width, height;
-    fog.GetDimensions(width, height);
-    const int2 last = int2(width, height) - 1;
-    // This texel's centre among the fog texels' centres.
-    const float2 at = (float2(cell) + 0.5) * 0.5 - 0.5;
-    const int2 base = int2(floor(at));
-    const float2 f = at - float2(base);
-    const float here = depth.Load(int3(cell, 0)).r;
-
-    float4 blended = float4(0.0, 0.0, 0.0, 0.0);
-    float4 closest = float4(0.0, 0.0, 0.0, 1.0);
-    float closest_gap = 1e30;
-    float widest_gap = 0.0;
-    for (int y = 0; y < 2; y++)
-    {
-        for (int x = 0; x < 2; x++)
-        {
-            const int2 texel = clamp(base + int2(x, y), int2(0, 0), last);
-            const float4 value = fog.Load(int3(texel, 0));
-            const float weight = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y);
-            const float gap = abs(fogDepth(texel) - here);
-            blended += value * weight;
-            widest_gap = max(widest_gap, gap);
-            if (gap < closest_gap)
-            {
-                closest_gap = gap;
-                closest = value;
-            }
-        }
-    }
-    return widest_gap <= same_surface * max(here, 1e-4) ? blended : closest;
-}
-
 // One texel's display colour: the surfaces take the palette; the fog's
 // opacity does not, and neither does the glaze, laid over both the same way.
 // Each is the surfaces' scale of light, tone-mapped as they are. It is laid over them afterwards in display colour,
@@ -304,7 +242,7 @@ float3 shade(float2 uv, float2 cell)
     const float noise = (gradientNoise(cell + output.pattern.xy * 4.0) - 0.5) / 255.0;
     float width, height;
     hdr.GetDimensions(width, height);
-    const float4 haze = fogAt(int2(min(floor(uv * float2(width, height)), float2(width, height) - 1.0)));
+    const float4 haze = fogAt(fog, depth, int2(min(floor(uv * float2(width, height)), float2(width, height) - 1.0)));
     const float opacity = 1.0 - haze.a;
     if (opacity > 1e-4)
     {
