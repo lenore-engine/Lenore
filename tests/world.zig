@@ -1511,6 +1511,11 @@ fn rebuildFrom(world: *lenore.World, eye: res.Vec3) !void {
     try world.plan.rebuild(world.meshes, null, world.placement, world.prop_placements, eye, seesEverything(), null);
 }
 
+// The draw of one copy of the fixture's prop, whose model is a single mesh.
+fn copyDraw(world: *const lenore.World, copy: usize) u32 {
+    return world.plan.prop_runs[copy].first;
+}
+
 // The instance record the plan packed for `draw`, wherever the ordering put it.
 fn instanceOf(world: *const lenore.World, draw: u32) ?gpu.Instance {
     for (world.plan.ordered, world.plan.instances[0..world.plan.ordered.len]) |ordered, instance| {
@@ -1530,17 +1535,86 @@ test "a skinned prop is accepted, and every copy holds a skeleton of its own" {
     defer world.deinit();
 
     try testing.expectEqual(@as(usize, 2), world.prop_skeletons.len);
-    try testing.expectEqual(@as(usize, 2), world.prop_skins.len);
     // Two copies of a two-joint skin, and nothing skinned in the level.
     try testing.expectEqual(@as(u32, 4), world.joint_total);
-    const first = world.prop_skins[0];
-    const second = world.prop_skins[1];
-    try testing.expectEqual(@as(u32, 0), first.skeleton);
-    try testing.expectEqual(@as(u32, 1), second.skeleton);
-    try testing.expect(world.plan.joint_bases[first.draw] != world.plan.joint_bases[second.draw]);
+    try testing.expect(world.plan.joint_bases[copyDraw(&world, 0)] != world.plan.joint_bases[copyDraw(&world, 1)]);
     // The bind pose's box is not where a posed copy is, so it is never culled.
-    try testing.expect(!world.plan.cullable[first.draw]);
+    try testing.expect(!world.plan.cullable[copyDraw(&world, 0)]);
     try testing.expectEqual(@as(usize, 1), try world.propClipCount(0));
+}
+
+test "the draws of one skin read one run of its joints" {
+    const allocator = testing.allocator;
+    var fixture: SkinnedProp = undefined;
+    try fixture.build(allocator);
+    defer fixture.deinit(allocator);
+    // One skin drawn once per material, as a character is.
+    var meshes = [_]gltf.importer.Mesh{ fixture.prop_meshes[0], fixture.prop_meshes[0] };
+    fixture.prop.meshes = &meshes;
+    var world = try lenore.World.init(allocator, &fixture.level, &.{&mesh_a}, &.{null}, .{
+        .capacity = capacity,
+        .props = &.{.{ .model = &fixture.prop, .meshes = &.{ &mesh_a, &mesh_a }, .instances = 2 }},
+    });
+    defer world.deinit();
+
+    // Two copies of a two-joint skeleton, whatever the draws of each.
+    try testing.expectEqual(@as(u32, 4), world.joint_total);
+    for (world.plan.prop_runs) |run| {
+        const bases = world.plan.joint_bases[run.first..][0..run.count];
+        try testing.expectEqual(bases[0], bases[1]);
+    }
+    const second = world.plan.joint_bases[world.plan.prop_runs[1].first];
+    try testing.expect(world.plan.joint_bases[world.plan.prop_runs[0].first] != second);
+
+    const placed = zm.translation(3, 0, 5);
+    try world.placeProp(0, 1, placed);
+    world.poseProps(0);
+    world.packJoints();
+    try testing.expectEqual(gpu.mat4(placed), world.joint_storage[second]);
+    try testing.expectEqual(gpu.mat4(placed), world.joint_storage[second + 1]);
+}
+
+test "skins of one skeleton read their own runs of its one upload" {
+    const allocator = testing.allocator;
+
+    var skeleton = try skeletonWith(allocator, 5);
+    defer skeleton.deinit(allocator);
+    var skins = [_]gltf.importer.Skin{.{ .skeleton = skeleton, .clips = &.{}, .prefix_links = &.{} }};
+    var vertices = [_]res.Vertex3D{ vertexAt(.{ 0, 0, 0 }), vertexAt(.{ 1, 1, 1 }) };
+    // Two skins laid end to end in the skeleton, the first drawn twice.
+    var meshes = [_]gltf.importer.Mesh{ meshAt(&vertices, 0), meshAt(&vertices, 0), meshAt(&vertices, 0) };
+    for (&meshes, [_]u32{ 0, 2, 0 }, [_]u32{ 2, 3, 2 }) |*mesh, offset, joints| {
+        mesh.streams.skinned = true;
+        mesh.skin = .{ .skeleton = 0, .joint_offset = offset, .joint_count = joints };
+    }
+    var materials = [_]res.MaterialInfo{material(.@"opaque")};
+    var model: gltf.importer.Model = .{
+        .meshes = &meshes,
+        .materials = &materials,
+        .images = &.{},
+        .lights = &.{},
+        .skins = &skins,
+        .node_animation = null,
+        .morph_templates = &.{},
+    };
+    const resident = [_]*const gpu.Mesh{ &mesh_a, &mesh_a, &mesh_a };
+    const registrations = [_]?u32{ null, null, null };
+
+    var world = try lenore.World.init(allocator, &model, &resident, &registrations, .{
+        .capacity = capacity,
+    });
+    defer world.deinit();
+
+    try testing.expectEqual(@as(u32, 5), world.joint_total);
+    try testing.expectEqualSlices(u32, &.{ 0, 2, 0 }, world.plan.joint_bases);
+
+    for (world.skeletons[0].animator.pose.joint_transforms, 0..) |*joint, slot|
+        joint.* = zm.translation(@floatFromInt(slot), 0, 0);
+    world.packJoints();
+    for (0..5) |slot| try testing.expectEqual(
+        gpu.mat4(zm.translation(@floatFromInt(slot), 0, 0)),
+        world.joint_storage[slot],
+    );
 }
 
 test "a skinned copy is carried to its placement in its joints, under an identity instance" {
@@ -1557,17 +1631,17 @@ test "a skinned copy is carried to its placement in its joints, under an identit
     try rebuildFrom(&world, .{ 0, 0, 0 });
     world.packJoints();
 
-    const shown = world.prop_skins[0];
-    const base = world.plan.joint_bases[shown.draw];
+    const shown = copyDraw(&world, 0);
+    const base = world.plan.joint_bases[shown];
     try testing.expectEqual(gpu.mat4(placed), world.joint_storage[base]);
     try testing.expectEqual(gpu.mat4(placed), world.joint_storage[base + 1]);
-    const instance = instanceOf(&world, shown.draw) orelse return error.TestExpectedInstance;
+    const instance = instanceOf(&world, shown) orelse return error.TestExpectedInstance;
     try testing.expectEqual(gpu.mat4(zm.identity()), instance.model);
 
     // The other copy was never placed: not posed, not recorded.
-    const hidden = world.prop_skins[1];
-    try testing.expectEqual(gpu.mat4(zm.identity()), world.joint_storage[world.plan.joint_bases[hidden.draw]]);
-    try testing.expectEqual(@as(?gpu.Instance, null), instanceOf(&world, hidden.draw));
+    const hidden = copyDraw(&world, 1);
+    try testing.expectEqual(gpu.mat4(zm.identity()), world.joint_storage[world.plan.joint_bases[hidden]]);
+    try testing.expectEqual(@as(?gpu.Instance, null), instanceOf(&world, hidden));
 }
 
 test "a skinned copy is ordered where it stands, not where it was modelled" {
@@ -1582,8 +1656,8 @@ test "a skinned copy is ordered where it stands, not where it was modelled" {
     try world.placeProp(0, 1, zm.translation(0, 0, 5));
     try rebuildFrom(&world, .{ 0, 0, 0 });
 
-    const far = world.plan.keys[world.prop_skins[0].draw].depth;
-    const near = world.plan.keys[world.prop_skins[1].draw].depth;
+    const far = world.plan.keys[copyDraw(&world, 0)].depth;
+    const near = world.plan.keys[copyDraw(&world, 1)].depth;
     try testing.expect(far > near);
 }
 
@@ -1606,9 +1680,9 @@ test "a clip plays on one copy alone, and only while that copy is shown" {
     try testing.expectEqual(@as(?u16, 0), world.prop_skeletons[0].animator.active_clip);
     try testing.expectEqual(@as(?u16, null), world.prop_skeletons[1].animator.active_clip);
     // Half way through the slide, from where the copy stands.
-    const playing = world.joint_storage[world.plan.joint_bases[world.prop_skins[0].draw]];
+    const playing = world.joint_storage[world.plan.joint_bases[copyDraw(&world, 0)]];
     try testing.expectApproxEqAbs(@as(f32, 8), playing[3][0], 1e-4);
-    const still = world.joint_storage[world.plan.joint_bases[world.prop_skins[1].draw]];
+    const still = world.joint_storage[world.plan.joint_bases[copyDraw(&world, 1)]];
     try testing.expectEqual(gpu.mat4(zm.translation(-3, 0, 5)), still);
     try testing.expect(world.castersMove());
 
@@ -1645,9 +1719,9 @@ test "a prop clip played once finishes on its last key while a looping copy goes
     world.packJoints();
     try testing.expect(try world.propClipFinished(0, 0));
     try testing.expect(!try world.propClipFinished(0, 1));
-    const held = world.joint_storage[world.plan.joint_bases[world.prop_skins[0].draw]];
+    const held = world.joint_storage[world.plan.joint_bases[copyDraw(&world, 0)]];
     try testing.expectApproxEqAbs(@as(f32, 13), held[3][0], 1e-4);
-    const looped = world.joint_storage[world.plan.joint_bases[world.prop_skins[1].draw]];
+    const looped = world.joint_storage[world.plan.joint_bases[copyDraw(&world, 1)]];
     try testing.expectApproxEqAbs(@as(f32, -0.5), looped[3][0], 1e-4);
     try testing.expectError(error.NoSuchPropInstance, world.propClipFinished(0, 2));
 }
