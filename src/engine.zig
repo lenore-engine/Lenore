@@ -311,13 +311,6 @@ pub const FrameZeroLook = struct {
     // What the stars are multiplied by, for an application whose fixed
     // exposure would leave them over a bright sky; zero draws none.
     star_gain: f32 = 1,
-    // The bands the direct light is cut into, for flat toon shading; zero or
-    // one leaves it smooth.
-    toon_bands: u32 = 0,
-    // The width of the dithered step between two bands, in texels across the
-    // screen: zero hard. Under pixel art with an orthographic camera the
-    // pattern follows the world as the view pans.
-    toon_dither: f32 = 0,
     // What OKLab's chroma axes are scaled by when the palette's nearest colour
     // is chosen. One is plain OKLab, where a muted picture matches almost by
     // lightness alone; above one hue counts for more.
@@ -391,8 +384,8 @@ pub const FrameZeroLook = struct {
                 self.star_zenith_transmittance[2],
                 if (@reduce(.Max, self.star_zenith_transmittance) > 0) @max(self.star_gain, 0) else 0,
             },
-            // The pattern's start is the frame's, set where the camera is snapped.
-            .toon = .{ @floatFromInt(self.toon_bands), @max(self.toon_dither, 0), 0, 0 },
+            // The frame's, set where the camera is snapped.
+            .pattern = @splat(0),
             // The engine's bake, not the look's: written over these as the
             // volumes are.
             .overhead_view_projection = gpu.mat4(zm.identity()),
@@ -2763,8 +2756,7 @@ pub const Engine = struct {
                     .joints = state.joints,
                     .light = light: {
                         var block = look.frame_zero.pack(matrix, fit, ready);
-                        block.toon[2] = dither_offset[0];
-                        block.toon[3] = dither_offset[1];
+                        block.pattern = .{ dither_offset[0], dither_offset[1], 0, 0 };
                         block.fog_volumes = self.fog_rows;
                         const overhead = overhead_fit orelse self.frame_zero_overhead.fit;
                         block.overhead_view_projection = if (overhead) |view| gpu.Uniforms.vulkanClip(gpu.mat4(view.view_proj)) else gpu.mat4(zm.identity());

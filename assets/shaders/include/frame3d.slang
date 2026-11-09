@@ -66,10 +66,8 @@ struct Light
     float4 star_rotation[3];
     // rgb zenith transmittance; w the stars' gain, zero drawing none.
     float4 star_air;
-    // x the bands the direct light is cut into, below two leaving it smooth;
-    // y the width of the dithered step between two bands, in texels, zero
-    // leaving it hard; zw where the ordered pattern starts, in texels.
-    float4 toon;
+    // xy where the ordered pattern starts, in texels; zw not read.
+    float4 pattern;
     // World space to the overhead map's clip space: the casters seen from
     // straight above, in forward depth.
     float4x4 overhead_view_projection;
@@ -147,35 +145,6 @@ float visibility(Sampler2DShadow map, float3 position, float3 normal, float faci
     if (any(uv < 0.0) || any(uv > 1.0) || ndc.z > 1.0)
         return 1.0;
     return map.SampleCmpLevelZero(uv, ndc.z - light.shadow.x);
-}
-
-// N bands over [0, 1]: the lowest is unlit, the highest full, the rest evenly
-// between, each covering an equal share of the input. The shadow map's
-// filtered edge falls into one band or the next, so a shadow's edge is as
-// hard as a band's.
-//
-// Within half the dither width of a step, measured in texels across the
-// screen, the ordered pattern picks the band on either side, more of the
-// upper one the higher the input. The width is taken in texels, not in
-// bands: where the light changes slowly across a surface, a ground a few
-// degrees off level, a width in bands would spread the pattern over metres.
-// So a flat face lit evenly, whose light does not change across it, takes
-// the nearer band whole.
-//
-// Where `fading` says the light is changing over time instead, the width is
-// a whole band. A face the clouds' shadow is passing over changes from frame
-// to frame, and taking the nearer band would make it jump a whole band at
-// once; patterned, it moves from one band to the next by the pattern filling
-// in.
-float toon(float amount, float2 cell, bool fading)
-{
-    const float bands = light.toon.x;
-    if (bands < 2.0)
-        return amount;
-    const float position = amount * bands;
-    const float spread = fading ? 1.0 : min(light.toon.y * fwidth(position), 1.0);
-    const float jitter = (bayerThreshold(cell + light.toon.zw) - 0.5) * spread;
-    return clamp(floor(position + jitter) / (bands - 1.0), 0.0, 1.0);
 }
 
 // Linear fog toward `light.fog` over the optical depth between the eye and

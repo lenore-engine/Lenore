@@ -1,8 +1,10 @@
-// The 3D frame's surfaces: `albedo x (AO x hemisphere + visibility x N.L x
-// direct) + emission`, then fog. One colour texture; the normal is the
-// geometry's; one comparison against the cached shadow map. With toon bands
-// the product `visibility x N.L` is cut into that many flat steps, and the
-// step from one to the next may be dithered over a few texels.
+// The 3D frame's surfaces: what each texel of a surface is, its albedo from
+// one colour texture, its emission and the geometry's normal, and how it is
+// lit, which is a style file's (`lenore`'s `build.zig`, `style`):
+// `surface.slang` gives `lit(Surface)`, the light the texel sends to the eye,
+// fog included. It may read the frame set and `shadow_map`, declared here.
+// The engine's own lights it as `albedo x (hemisphere + visibility x N.L x
+// direct) + emission`, through one comparison against the cached shadow map.
 //
 // Eight vertex entries, one per combination of the optional streams (skin,
 // second UV set, vertex colour), named as the stage-6 frame names them, and
@@ -41,6 +43,21 @@ static const uint texture_slot_base_colour = 0;
 [[vk::binding(0, 1)]] StructuredBuffer<MaterialData> materials;
 [[vk::binding(0, 2)]] Sampler2D base_colour;
 [[vk::binding(0, 3)]] Sampler2DShadow shadow_map;
+
+// One texel of a surface, as a style's `lit` takes it.
+struct Surface
+{
+    float3 albedo;
+    float3 emission;
+    // Unit length, turned toward the eye on a double-sided surface seen from
+    // behind.
+    float3 normal;
+    float3 world;
+    // The texel on the target, for a pattern laid on the texels.
+    float2 texel;
+};
+
+#include "surface.slang"
 
 struct Vertex
 {
@@ -164,27 +181,14 @@ float4 shade(Varying varying, bool front_facing, bool masked)
     const float alpha = sampled.a * material.base_colour_factor.a * varying.colour.a;
     if (masked && alpha < material.metallic_roughness_cutoff.z)
         discard;
-    const float3 albedo = sampled.rgb * material.base_colour_factor.rgb * varying.colour.rgb;
-
+    Surface surface;
+    surface.albedo = sampled.rgb * material.base_colour_factor.rgb * varying.colour.rgb;
+    surface.emission = material.emissive_factor.rgb;
     // A double-sided surface seen from behind is lit as its back.
-    const float3 normal = normalize(varying.normal) * (front_facing ? 1.0 : -1.0);
-    const float3 ambient = lerp(light.ambient_ground.rgb, light.ambient_sky.rgb, normal.y * 0.5 + 0.5);
-    float3 direct = float3(0.0);
-    if (light.toward.w > 0.0)
-    {
-        const float facing = max(dot(normal, light.toward.xyz), 0.0);
-        if (facing > 0.0)
-        {
-            // Banded with the clouds' shadow in, so the shading stays in the
-            // bands' tones the palette holds; dimmed after the bands, a fade
-            // would cross the palette's colours as hard edges creeping over
-            // the face.
-            const float clouds = cloudShadow(varying.world_position);
-            direct = light.direct.rgb * toon(facing * visibility(shadow_map, varying.world_position, normal, facing) * clouds, floor(varying.position.xy), abs(clouds - 0.5) < 0.499);
-        }
-    }
-    const float3 lit = albedo * (ambient + direct) + material.emissive_factor.rgb;
-    return float4(applyFog(lit, varying.world_position), alpha);
+    surface.normal = normalize(varying.normal) * (front_facing ? 1.0 : -1.0);
+    surface.world = varying.world_position;
+    surface.texel = floor(varying.position.xy);
+    return float4(lit(surface), alpha);
 }
 
 [shader("fragment")]
