@@ -76,7 +76,7 @@ struct Light
     // w one when the overhead map holds a bake.
     float4 overhead;
     // The application's rows, for its own shaders; the engine's read none.
-    float4 application[8];
+    float4 application[16];
     // The fog shader's volumes: four rows each for the engine's
     // (`lenore-scene`'s `fog_volume.Texels`), as it packs them for an
     // application's own.
