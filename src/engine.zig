@@ -391,15 +391,30 @@ pub const FrameZeroLook = struct {
 
 // Only a recorded bake is retained. A pending fit stays on the frame's stack
 // until recordShadow has written its map before the main pass reads it.
+//
+// The map keeps the still casters apart from the moving ones (`RecordBatch.moves`),
+// so a bake is whole, when the still ones or the view changed, or of the moving
+// ones alone over the still ones as they were.
 pub const FrameZeroShadow = struct {
     source: scene.DayLightSource = .none,
     fit: ?scene.SunShadowFit = null,
+    // The still casters changed since the last whole bake.
     dirty: bool = true,
+    // A moving caster moved since the last bake of either kind. Kept through
+    // ambient-only twilight, so the map catches up when a source shines again
+    // even if its direction is the one it left.
+    moved: bool = false,
 
-    pub fn needsBake(self: FrameZeroShadow, day: scene.DayLight, casters_move: bool) bool {
+    // Whether a whole bake is due.
+    pub fn needsBake(self: FrameZeroShadow, day: scene.DayLight) bool {
         if (day.source == .none) return false;
         const fit = self.fit orelse return true;
-        return self.dirty or casters_move or self.source != day.source or fit.stale(day.toward);
+        return self.dirty or self.source != day.source or fit.stale(day.toward);
+    }
+
+    // Whether a bake of the moving casters is, when a whole one is not.
+    pub fn needsMovingBake(self: FrameZeroShadow, day: scene.DayLight) bool {
+        return self.moved and day.source != .none and self.fit != null;
     }
 };
 
@@ -408,9 +423,14 @@ pub const FrameZeroShadow = struct {
 pub const FrameZeroOverhead = struct {
     fit: ?scene.SunShadowFit = null,
     dirty: bool = true,
+    moved: bool = false,
 
     pub fn needsBake(self: FrameZeroOverhead, wanted: bool) bool {
         return wanted and (self.fit == null or self.dirty);
+    }
+
+    pub fn needsMovingBake(self: FrameZeroOverhead, wanted: bool) bool {
+        return wanted and self.moved and self.fit != null;
     }
 };
 
@@ -2690,6 +2710,8 @@ pub const Engine = struct {
             var sun_bake: ?gpu.SunBake = null;
             var zero_fit: ?scene.SunShadowFit = null;
             var overhead_fit: ?scene.SunShadowFit = null;
+            var shadow_moving = false;
+            var overhead_moving = false;
             const zero_output = if (self.frame3d != null) try gpu.Frame3D.Output.pushConstants(
                 look.frame_zero.exposure,
                 if (self.renderer_options.pixel_art) |art| .{
@@ -2701,19 +2723,21 @@ pub const Engine = struct {
                 look.frame_zero.compose,
             ) else null;
             if (self.frame3d) |frame3d| {
-                // Caster changes during ambient-only twilight must survive
-                // until a source shines again, even if its direction returns.
                 if (level.world.castersMove()) {
-                    self.frame_zero_shadow.dirty = true;
-                    self.frame_zero_overhead.dirty = true;
+                    self.frame_zero_shadow.moved = true;
+                    self.frame_zero_overhead.moved = true;
                 }
                 if (self.frame_zero_overhead.needsBake(look.frame_zero.overhead)) {
                     overhead_fit = try scene.SunShadowFit.compute(scene.sphereAroundAabb(level.world.bounds), .{ 0, 1, 0 }, gpu.Frame3D.overhead_map_size);
+                } else {
+                    overhead_moving = self.frame_zero_overhead.needsMovingBake(look.frame_zero.overhead);
                 }
-                if (self.frame_zero_shadow.needsBake(look.frame_zero.day, false)) {
+                if (self.frame_zero_shadow.needsBake(look.frame_zero.day)) {
                     // compute takes a vector toward the light and fits forward
                     // depth around every scene bound, independent of the eye.
                     zero_fit = try scene.SunShadowFit.compute(scene.sphereAroundAabb(level.world.bounds), look.frame_zero.day.toward, gpu.Frame3D.shadow_map_size);
+                } else {
+                    shadow_moving = self.frame_zero_shadow.needsMovingBake(look.frame_zero.day);
                 }
                 const fit = zero_fit orelse self.frame_zero_shadow.fit;
                 const matrix = if (fit) |view| gpu.Uniforms.vulkanClip(gpu.mat4(view.view_proj)) else gpu.mat4(zm.identity());
@@ -2805,21 +2829,28 @@ pub const Engine = struct {
                 // with no casters clears it to nothing standing and leaves it so;
                 // the light block's flag stays down, having no view to name.
                 const overhead_cleared = overhead_fit == null and !frame3d.overheadReady();
-                if (zero_fit != null or overhead_fit != null or overhead_cleared) self.mark(commands, .shadow, .begin);
+                const baking = zero_fit != null or overhead_fit != null or overhead_cleared or shadow_moving or overhead_moving;
+                if (baking) self.mark(commands, .shadow, .begin);
                 if (overhead_cleared) frame3d.recordOverhead(commands, self.frame_index, &.{}, .{ .view_projection = gpu.mat4(zm.identity()) });
                 if (zero_fit) |fit| {
                     frame3d.recordShadow(commands, self.frame_index, state.records, .{
                         .view_projection = gpu.Uniforms.vulkanClip(gpu.mat4(fit.view_proj)),
                     });
                     self.frame_zero_shadow = .{ .fit = fit, .source = look.frame_zero.day.source, .dirty = false };
+                } else if (shadow_moving) {
+                    frame3d.recordShadowMoving(commands, self.frame_index, state.records);
+                    self.frame_zero_shadow.moved = false;
                 }
                 if (overhead_fit) |fit| {
                     frame3d.recordOverhead(commands, self.frame_index, state.records, .{
                         .view_projection = gpu.Uniforms.vulkanClip(gpu.mat4(fit.view_proj)),
                     });
                     self.frame_zero_overhead = .{ .fit = fit, .dirty = false };
+                } else if (overhead_moving) {
+                    frame3d.recordOverheadMoving(commands, self.frame_index, state.records);
+                    self.frame_zero_overhead.moved = false;
                 }
-                if (zero_fit != null or overhead_fit != null or overhead_cleared) self.mark(commands, .shadow, .end);
+                if (baking) self.mark(commands, .shadow, .end);
                 self.mark(commands, .main, .begin);
                 frame3d.recordMain(commands, self.frame_index, state.records[0..state.visible_records]);
                 try callHooks(components, "record", .{ self, level, commands });

@@ -388,6 +388,10 @@ pub const DrawPlan = struct {
     // draws' records.
     streamed: ?StreamedRegion = null,
 
+    // Whether the last rebuild placed the level model's draws through a node
+    // animator, which can move any of them in any frame.
+    level_animated: bool = false,
+
     // The last rebuild's output.
     ordered: []const u32 = &.{},
     // How much of `instances` the frame uses: one record per ordered draw, and
@@ -500,6 +504,7 @@ pub const DrawPlan = struct {
         for (meshes, self.matrices[0..meshes.len]) |*mesh, *matrix| {
             matrix.* = instanceMatrix(mesh.anchor, animator, placement);
         }
+        self.level_animated = animator != null;
         // A rigid prop's draws take the copy's placement unchanged. A skinned
         // one's take identity, because the placement is already in its joint
         // matrices (`World.poseProps`). A hidden copy keeps identity only so
@@ -660,7 +665,25 @@ pub const DrawPlan = struct {
             self.vertex_sources,
             self.record_storage[at..],
         );
+        // A batch's draws are its run of `ordered`. A morphed mesh has a
+        // vertex source, and batching keys on the mesh, so every draw of the
+        // batch shares it.
+        for (records) |*record| {
+            record.moves = record.vertex_source != null;
+            for (self.ordered[record.first_instance..][0..record.instance_count]) |draw| {
+                if (self.drawMoves(draw)) record.moves = true;
+            }
+        }
         return records.len;
+    }
+
+    // Whether a draw can change shape or place from one frame to the next:
+    // every prop's, which the application places when it likes, a skinned
+    // one's, and the level model's under a node animator.
+    fn drawMoves(self: *const DrawPlan, draw: u32) bool {
+        const level_draws = if (self.prop_runs.len > 0) self.prop_runs[0].first else self.matrices.len;
+        if (draw >= level_draws) return true;
+        return self.level_animated or self.joint_bases[draw] != scene.no_joint_base;
     }
 
     // Writes one streamed batch over `ranges` at `at`, reading the instance

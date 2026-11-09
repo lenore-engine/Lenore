@@ -40,31 +40,52 @@ test "frame zero shadow offsets are texels of the fit" {
     try testing.expectApproxEqRel(look.shadow_normal_offset_texels * fit.texel_world_size, shadow[1], 1e-6);
 }
 
-test "one shadow map rebakes for first use source caster changes and a quarter degree turn" {
+test "one shadow map rebakes whole for first use source still changes and a quarter degree turn" {
     var look: ZeroLook = .{};
     var cache: Shadow = .{};
-    try testing.expect(cache.needsBake(look.day, false));
+    try testing.expect(cache.needsBake(look.day));
     cache = .{
         .source = .sun,
         .fit = try scene.SunShadowFit.compute(.{ .centre = @splat(0), .radius = 100 }, look.day.toward, gpu.Frame3D.shadow_map_size),
         .dirty = false,
     };
-    try testing.expect(!cache.needsBake(look.day, false));
-    try testing.expect(cache.needsBake(look.day, true));
+    try testing.expect(!cache.needsBake(look.day));
+    cache.moved = true;
+    try testing.expect(!cache.needsBake(look.day));
+    cache.moved = false;
     cache.dirty = true;
-    try testing.expect(cache.needsBake(look.day, false));
+    try testing.expect(cache.needsBake(look.day));
     cache.dirty = false;
     look.day.source = .moon;
-    try testing.expect(cache.needsBake(look.day, false));
+    try testing.expect(cache.needsBake(look.day));
     look.day.source = .sun;
     const elevation = std.math.degreesToRadians(@as(f32, 50.2));
     look.day.toward = .{ @cos(elevation), @sin(elevation), 0 };
-    try testing.expect(!cache.needsBake(look.day, false));
+    try testing.expect(!cache.needsBake(look.day));
     const turned = std.math.degreesToRadians(@as(f32, 50.3));
     look.day.toward = .{ @cos(turned), @sin(turned), 0 };
-    try testing.expect(cache.needsBake(look.day, false));
+    try testing.expect(cache.needsBake(look.day));
     look.day.source = .none;
-    try testing.expect(!cache.needsBake(look.day, true));
+    cache.dirty = true;
+    try testing.expect(!cache.needsBake(look.day));
+}
+
+test "moving casters rebake alone once a whole bake exists and a source shines" {
+    var look: ZeroLook = .{};
+    var cache: Shadow = .{ .moved = true };
+    try testing.expect(!cache.needsMovingBake(look.day));
+    cache = .{
+        .source = .sun,
+        .fit = try scene.SunShadowFit.compute(.{ .centre = @splat(0), .radius = 100 }, look.day.toward, gpu.Frame3D.shadow_map_size),
+        .dirty = false,
+    };
+    try testing.expect(!cache.needsMovingBake(look.day));
+    cache.moved = true;
+    try testing.expect(cache.needsMovingBake(look.day));
+    look.day.source = .none;
+    try testing.expect(!cache.needsMovingBake(look.day));
+    look.day.source = .sun;
+    try testing.expect(cache.needsMovingBake(look.day));
 }
 
 test "reference extensions reject frame zero before touching device or input" {
