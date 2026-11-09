@@ -163,9 +163,10 @@ pub fn Hooks(comptime Component: type) type {
         // What they write ends with its own dependency to whatever reads it.
         depth: ?fn (*Component, *Engine, *Level, gpu.vk.CommandBuffer) anyerror!void = null,
         // Frame zero only: inside the glaze's rendering (`gpu.Frame3D.Glaze`),
-        // after the main pass and the fog. What is drawn here is laid over the
-        // picture after the palette and the fog, blended as it is, so a draw
-        // takes the fog in front of itself from the glaze's set.
+        // after the main pass and the fog. What is drawn here goes to the
+        // glaze, which the output's composition lays over the picture (the
+        // engine's own over the fog), so a draw takes the fog in front of
+        // itself from the glaze's set.
         glaze: ?fn (*Component, *Engine, *Level, gpu.vk.CommandBuffer) anyerror!void = null,
         // The overlay's geometry, built into the frame's own rings, and where a
         // widget reads what the routing decided. It carries no command buffer
@@ -302,7 +303,6 @@ pub const FrameZeroLook = struct {
     shadow_depth_bias_texels: f32 = 1.0,
     shadow_normal_offset_texels: f32 = 1.5,
     exposure: f32 = 1,
-    grade: gpu.Frame3D.Output.Grade = .{},
     // World rays to the star cube's catalogue frame, from the clock.
     star_rotation: [3][3]f32 = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
     // The air's transmittance straight up, which the stars dim by along their
@@ -311,26 +311,18 @@ pub const FrameZeroLook = struct {
     // What the stars are multiplied by, for an application whose fixed
     // exposure would leave them over a bright sky; zero draws none.
     star_gain: f32 = 1,
-    // What OKLab's chroma axes are scaled by when the palette's nearest colour
-    // is chosen. One is plain OKLab, where a muted picture matches almost by
-    // lightness alone; above one hue counts for more.
-    palette_chroma_weight: f32 = 1,
-    // How near the boundary between two palette colours the ordered pattern
-    // mixes them (`Output.Palette.dither`); zero always takes the nearer.
-    palette_dither: f32 = 0,
     // Rows for the application's own shaders, which the engine packs into the
     // light block as they are and never reads: the settings of a game's own
     // style files (`build.zig`'s `style`), or of the application's own passes.
     application: [gpu.Frame3D.application_rows][4]f32 = @splat(@splat(0)),
+    // Rows for a game's own composition (`compose.slang`), which the engine
+    // hands the output as they are and never reads.
+    compose: [gpu.Frame3D.compose_rows][4]f32 = @splat(@splat(0)),
     // Whether the overhead map is baked, for an application whose passes read
     // the height of what stands over the ground (rain landing on roofs and
     // crowns). Off by default: the bake redraws every caster whenever one
     // moves, and nothing in the frame reads it.
     overhead: bool = false,
-    // Whether the fog's colour is mapped onto the palette too. Its opacity
-    // never is: the veil stays smooth and its light and shade take the
-    // palette's flat tones.
-    palette_fog: bool = false,
     // The fog volumes' medium (`Engine.setFogVolumes`): the share of light it
     // scatters rather than absorbs, by channel; how strongly it scatters
     // forward, the Henyey-Greenstein anisotropy in (-1, 1); the share of the
@@ -928,10 +920,9 @@ pub const Engine = struct {
     high_cloud_bank: ?u1,
     star_bank: ?u1,
     moon_bank: ?u1,
-    // Frame zero's output palette: the bank holding it, and how many of its
-    // colours the output maps onto, zero mapping onto none.
-    palette_bank: ?u1,
-    palette_count: u32,
+    // Which of `style_texture_keys` holds the style's texture; null while the
+    // output reads the black fallback.
+    style_texture_bank: ?u1,
     // Frame zero's fog volumes as the light block carries them, and how many
     // the fog pass marches through.
     fog_rows: FogRows,
@@ -1259,7 +1250,7 @@ pub const Engine = struct {
             frame3d.sky.setMoonMap(try self.textures.fallback(.white, gpu.moonMapSampler));
             frame3d.sky.setStarSky(try self.textures.fallback(.black_cube, gpu.Frame3D.star_sky_sampler));
             frame3d.sky.setMoonGlow(try self.textures.fallback(.black_volume, gpu.Frame3D.moon_glow_sampler));
-            frame3d.output.setPalette(try self.textures.fallback(.black, gpu.Frame3D.palette_sampler));
+            frame3d.output.setTexture(try self.textures.fallback(.black, gpu.Frame3D.texture_sampler));
         }
         self.ui_white = try self.ui_pass.registry.add(
             &self.context,
@@ -1364,8 +1355,7 @@ pub const Engine = struct {
         self.high_cloud_bank = null;
         self.star_bank = null;
         self.moon_bank = null;
-        self.palette_bank = null;
-        self.palette_count = 0;
+        self.style_texture_bank = null;
         self.fog_rows = @splat(@splat(0));
         self.fog_count = 0;
         self.moon_glow_bank = null;
@@ -1439,7 +1429,7 @@ pub const Engine = struct {
                 if (self.star_field) |*field| field.deinit();
                 if (self.star_bank) |bank| self.textures.release(star_keys[bank]);
                 if (self.moon_bank) |bank| self.textures.release(moon_keys[bank]);
-                if (self.palette_bank) |bank| self.textures.release(palette_keys[bank]);
+                if (self.style_texture_bank) |bank| self.textures.release(style_texture_keys[bank]);
                 if (self.moon_glow_bank) |bank| self.textures.release(moon_glow_keys[bank]);
                 if (self.frame3d) |frame3d| {
                     frame3d.deinit();
@@ -1823,26 +1813,21 @@ pub const Engine = struct {
         self.moon_bank = bank;
     }
 
-    // The colours frame zero's output maps the picture onto, at most
-    // `scene.palette.capacity`, in display sRGB. Replaces any earlier palette.
-    // Descriptor replacement and release happen only after all readers finish.
-    pub fn setPalette(self: *Engine, colours: []const [3]u8) !void {
-        comptime std.debug.assert(scene.palette.capacity == gpu.Frame3D.palette_capacity);
+    // The texture a game's own composition reads (`compose.slang`): a palette,
+    // a colour table. Replaces any earlier one. Descriptor replacement and
+    // release happen only after all readers finish.
+    pub fn setStyleTexture(self: *Engine, source: gpu.Raw, format: gpu.vk.Format) !void {
         const frame3d = self.frame3d orelse return error.FrameZeroOnly;
-        var texels: scene.palette.Texels = undefined;
-        try scene.palette.pack(colours, &texels);
-        const source: gpu.Raw = .{ .width = scene.palette.capacity, .height = 2, .bytes = std.mem.sliceAsBytes(&texels) };
         try self.context.waitIdle();
-        const bank: u1 = if (self.palette_bank) |old| old ^ 1 else 0;
+        const bank: u1 = if (self.style_texture_bank) |old| old ^ 1 else 0;
         var transfer: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
         defer transfer.deinit();
-        const bound = try self.textures.acquireRaw(palette_keys[bank], source, .r16g16b16a16_sfloat, gpu.Frame3D.palette_sampler, &transfer);
-        errdefer if (!transfer.abandoned()) self.textures.release(palette_keys[bank]);
+        const bound = try self.textures.acquireRaw(style_texture_keys[bank], source, format, gpu.Frame3D.texture_sampler, &transfer);
+        errdefer if (!transfer.abandoned()) self.textures.release(style_texture_keys[bank]);
         try transfer.finish();
-        frame3d.output.setPalette(bound);
-        if (self.palette_bank) |old| self.textures.release(palette_keys[old]);
-        self.palette_bank = bank;
-        self.palette_count = @intCast(colours.len);
+        frame3d.output.setTexture(bound);
+        if (self.style_texture_bank) |old| self.textures.release(style_texture_keys[old]);
+        self.style_texture_bank = bank;
     }
 
     // The level's fog volumes for frame zero's fog pass as the engine's fog
@@ -1870,11 +1855,6 @@ pub const Engine = struct {
         self.fog_rows = @splat(@splat(0));
         @memcpy(self.fog_rows[0..rows.len], rows);
         self.fog_count = @intCast(count);
-    }
-
-    // The picture's own colours again, until the next `setPalette`.
-    pub fn clearPalette(self: *Engine) void {
-        self.palette_count = 0;
     }
 
     // Frame zero's stars and diffuse map, baked into one cube of `extent`
@@ -2712,19 +2692,13 @@ pub const Engine = struct {
             var overhead_fit: ?scene.SunShadowFit = null;
             const zero_output = if (self.frame3d != null) try gpu.Frame3D.Output.pushConstants(
                 look.frame_zero.exposure,
-                look.frame_zero.grade,
                 if (self.renderer_options.pixel_art) |art| .{
                     .scale = pixelGrid(self.swapchain.currentExtent(), art).scale,
                     .margin = pixel_margin,
                     .shift = pixel_shift,
                 } else null,
-                if (self.palette_count > 0) .{
-                    .count = self.palette_count,
-                    .chroma_weight = if (look.frame_zero.palette_chroma_weight > 0 and look.frame_zero.palette_chroma_weight < std.math.inf(f32)) look.frame_zero.palette_chroma_weight else 1,
-                    .fog = look.frame_zero.palette_fog,
-                    .dither = if (look.frame_zero.palette_dither >= 0) @min(look.frame_zero.palette_dither, 0.5) else 0,
-                } else null,
                 .{ .offset = dither_offset },
+                look.frame_zero.compose,
             ) else null;
             if (self.frame3d) |frame3d| {
                 // Caster changes during ambient-only twilight must survive
@@ -3724,6 +3698,6 @@ fn withFrame(clouds: gpu.Clouds, index: u64) gpu.Clouds {
 const star_keys = [2][]const u8{ "lenore.stars.0", "lenore.stars.1" };
 
 const moon_keys = [2][]const u8{ "lenore.moon.0", "lenore.moon.1" };
-const palette_keys = [2][]const u8{ "lenore.palette.0", "lenore.palette.1" };
+const style_texture_keys = [2][]const u8{ "lenore.style_texture.0", "lenore.style_texture.1" };
 
 const moon_glow_keys = [2][]const u8{ "lenore.moon_glow.0", "lenore.moon_glow.1" };
