@@ -85,7 +85,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    addShaders(b, engine, "assets/shaders");
+    // A game's own style: its files are found ahead of the engine's
+    // `assets/shaders/style/` by the frame's shaders that include them by name,
+    // so the game changes how the frame looks without a line of the engine.
+    const style = b.option(std.Build.LazyPath, "style", "A directory of the game's style files, found ahead of the engine's");
+    addShaders(b, engine, "assets/shaders", style);
     // Given the same arguments as `lenore_gpu` above, so both resolve one
     // `lenore-gpu` and the upscaler's types are the engine's.
     if (fsr_enabled) {
@@ -176,7 +180,7 @@ pub fn build(b: *std.Build) void {
         // to the engine's is one this cannot embed; the engine's defaults stay
         // where they are and an example that draws with them declares no
         // directory at all.
-        addShaders(b, module, b.fmt("examples/{s}/shaders", .{name}));
+        addShaders(b, module, b.fmt("examples/{s}/shaders", .{name}), null);
 
         const example = b.addExecutable(.{ .name = name, .root_module = module });
         const install = b.addInstallArtifact(example, .{});
@@ -345,7 +349,14 @@ const spirv_profile = "spirv_1_6+spvImageGatherExtended";
 //
 // With the default the same sum runs over zmath's columns instead, and every
 // matrix reaches the shader transposed.
-fn addShaders(b: *std.Build, module: *std.Build.Module, dir_path: []const u8) void {
+//
+// A shader includes a style file by name, and the include path decides whose
+// it gets: `style` first, the game's, then the engine's `assets/shaders/style/`,
+// then `assets/shaders/` for `include/` as seen from a style file. Measured on
+// slangc 2026.20 (2026-11-09, two files of one name): a file beside the
+// including shader wins over every `-I`, and among the `-I` directories the
+// first wins. So no style file may sit beside the shaders that include it.
+fn addShaders(b: *std.Build, module: *std.Build.Module, dir_path: []const u8, style: ?std.Build.LazyPath) void {
     for (filesIn(b, dir_path, ".slang")) |name| {
         const stem = name[0 .. name.len - ".slang".len];
         const command = b.addSystemCommand(&.{
@@ -363,14 +374,17 @@ fn addShaders(b: *std.Build, module: *std.Build.Module, dir_path: []const u8) vo
             "-fvk-use-entrypoint-name",
         });
         command.addFileArg(b.path(b.fmt("{s}/{s}", .{ dir_path, name })));
-        // Files under `include/` are pulled in by `#include` and are not
-        // modules of their own (`filesIn` does not descend into them). slangc
-        // reads them behind the build's back, so each is declared an input of
-        // every module: editing one recompiles whatever might include it
-        // rather than leaving a stale binary in the cache.
-        for (filesIn(b, b.fmt("{s}/include", .{dir_path}), ".slang")) |included| {
-            command.addFileInput(b.path(b.fmt("{s}/include/{s}", .{ dir_path, included })));
-        }
+        if (style) |directory| command.addDirectoryArg2(directory, .{ .prefix = "-I" });
+        command.addDirectoryArg2(b.path(b.fmt("{s}/style", .{dir_path})), .{ .prefix = "-I" });
+        command.addDirectoryArg2(b.path(dir_path), .{ .prefix = "-I" });
+        // Files under `include/` and `style/` are pulled in by `#include` and
+        // are not modules of their own (`filesIn` does not descend into them).
+        // slangc names every file it read in a Makefile dependency list, which
+        // the build takes as the module's inputs: editing one recompiles
+        // whatever included it, a game's style files among them, rather than
+        // leaving a stale binary in the cache.
+        command.addArg("-depfile");
+        _ = command.addDepFileOutputArg2(b.fmt("{s}.d", .{stem}), .{});
         command.addArg("-o");
         const spirv = command.addOutputFileArg(b.fmt("{s}.spv", .{stem}));
 

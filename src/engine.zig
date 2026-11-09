@@ -93,7 +93,6 @@ const RendererOptions = struct {
     scene_shading: ?gpu.SceneShading,
     background_shader: ?gpu.SkyShader,
     post_shader: ?gpu.PostShader,
-    fog_shader: ?gpu.Frame3D.FogShader,
 };
 
 // The device, the window and the one frame loop.
@@ -327,8 +326,8 @@ pub const FrameZeroLook = struct {
     // mixes them (`Output.Palette.dither`); zero always takes the nearer.
     palette_dither: f32 = 0,
     // Rows for the application's own shaders, which the engine packs into the
-    // light block as they are and never reads: the settings of a fog shader
-    // given in `Options.fog_shader`, or of the application's own passes.
+    // light block as they are and never reads: the settings of a game's own
+    // style files (`build.zig`'s `style`), or of the application's own passes.
     application: [gpu.Frame3D.application_rows][4]f32 = @splat(@splat(0)),
     // Whether the overhead map is baked, for an application whose passes read
     // the height of what stands over the ground (rain landing on roofs and
@@ -750,14 +749,6 @@ pub const Options = struct {
     // belongs to one game rather than to every application built on this
     // engine.
     post_shader: ?gpu.PostShader = null,
-
-    // Frame zero's fog pass with the application's shader in place of the
-    // engine's: what the medium is and how it looks is one game's style,
-    // while the pass, its targets and the way the output lays it over are the
-    // engine's. A supplied one takes the engine shader's sets and push
-    // constants (`gpu.Frame3D.Fog`), the overhead map's set among them, and
-    // reads its own settings from the light block's `application` rows.
-    fog_shader: ?gpu.Frame3D.FogShader = null,
 };
 
 pub const Engine = struct {
@@ -1140,7 +1131,6 @@ pub const Engine = struct {
             .scene_shading = options.scene_shading,
             .background_shader = options.background_shader,
             .post_shader = options.post_shader,
-            .fog_shader = options.fog_shader,
         };
         self.init_phase = .device;
     }
@@ -1155,7 +1145,6 @@ pub const Engine = struct {
             (scene_extra_layout != null or options.metering or options.atmosphere or options.clouds or
                 options.temporal or options.upscaler == .fsr or options.scene_shading != null or
                 options.background_shader != null or options.post_shader != null)) return error.ReferenceFrameOnly;
-        if (options.frame_renderer == .reference and options.fog_shader != null) return error.FrameZeroOnly;
 
         // The engine's table with the application-owned look substitutions.
         // Geometry placement, depth coverage and pass layouts remain the
@@ -1208,7 +1197,7 @@ pub const Engine = struct {
                 .render_extent = .{ .width = extent.width, .height = extent.height },
                 .present_format = self.swapchain.surface_format.format,
                 .output_sampler = self.output_sampler,
-                .shaders = .{ .surfaces = shaders.frame3d_opaque, .shadow = shaders.frame3d_shadow, .sky = shaders.frame3d_sky, .output = shaders.frame3d_output, .fog = options.fog_shader orelse shaders.frame3d_fog },
+                .shaders = .{ .surfaces = shaders.frame3d_opaque, .shadow = shaders.frame3d_shadow, .sky = shaders.frame3d_sky, .output = shaders.frame3d_output, .fog = shaders.frame3d_fog },
             });
             self.frame3d = frame3d;
         }
@@ -1877,11 +1866,11 @@ pub const Engine = struct {
         self.fog_count = @intCast(volumes.len);
     }
 
-    // The fog rows as an application's own fog shader (`Options.fog_shader`)
-    // reads them, packed by the application, and `count`, the volumes its
-    // march loops over. The rows past `rows` are cleared. The shader reads a
-    // volume's rows by its own stride, so `count` has to agree with what was
-    // packed; that much the engine cannot check.
+    // The fog rows as a game's own fog (`build.zig`'s `style`) reads them,
+    // packed by the application, and `count`, the volumes its march loops over.
+    // The rows past `rows` are cleared. The shader reads a volume's rows by its
+    // own stride, so `count` has to agree with what was packed; that much the
+    // engine cannot check.
     pub fn setFogRows(self: *Engine, rows: []const [4]f32, count: usize) !void {
         if (self.frame3d == null) return error.FrameZeroOnly;
         if (rows.len > self.fog_rows.len or count > self.fog_rows.len) return error.TooManyFogRows;
