@@ -2,7 +2,9 @@
 // one colour texture, its emission and the geometry's normal, and how it is
 // lit, which is a style file's (`lenore`'s `build.zig`, `style`):
 // `surface.slang` gives `lit(Surface)`, the light the texel sends to the eye,
-// fog included. It may read the frame set and `shadow_map`, declared here.
+// fog included, and what the style says of the texel beside it, which goes
+// to the style target for its output to read. It may read the frame set and
+// `shadow_map`, declared here.
 // The engine's own lights it as `albedo x (hemisphere + visibility x N.L x
 // direct) + emission`, through one comparison against the cached shadow map.
 //
@@ -55,6 +57,14 @@ struct Surface
     float3 world;
     // The texel on the target, for a pattern laid on the texels.
     float2 texel;
+};
+
+// What a style's `lit` gives for a texel: its light, and four values in zero
+// to one for the style target (`lenore-gpu`'s `targets.style_format`).
+struct Lit
+{
+    float3 colour;
+    float4 style;
 };
 
 #include "surface.slang"
@@ -174,7 +184,15 @@ float2 transformedUv(TexTransform transform, float2 uv0, float2 uv1)
     return float2(dot(transform.rs.xy, uv), dot(transform.rs.zw, uv)) + transform.params.xy;
 }
 
-float4 shade(Varying varying, bool front_facing, bool masked)
+// The colour target's and the style target's. A blended surface's style is
+// not written (`pipeline.Formats.extra`).
+struct Shaded
+{
+    float4 colour : SV_Target0;
+    float4 style : SV_Target1;
+};
+
+Shaded shade(Varying varying, bool front_facing, bool masked)
 {
     const MaterialData material = materials[varying.material_index];
     const float4 sampled = base_colour.Sample(transformedUv(material.tex[texture_slot_base_colour], varying.uv, varying.uv1));
@@ -188,17 +206,21 @@ float4 shade(Varying varying, bool front_facing, bool masked)
     surface.normal = normalize(varying.normal) * (front_facing ? 1.0 : -1.0);
     surface.world = varying.world_position;
     surface.texel = floor(varying.position.xy);
-    return float4(lit(surface), alpha);
+    const Lit given = lit(surface);
+    Shaded shaded;
+    shaded.colour = float4(given.colour, alpha);
+    shaded.style = given.style;
+    return shaded;
 }
 
 [shader("fragment")]
-float4 fragmentMain(Varying varying, bool front_facing : SV_IsFrontFace) : SV_Target
+Shaded fragmentMain(Varying varying, bool front_facing : SV_IsFrontFace)
 {
     return shade(varying, front_facing, false);
 }
 
 [shader("fragment")]
-float4 maskFragmentMain(Varying varying, bool front_facing : SV_IsFrontFace) : SV_Target
+Shaded maskFragmentMain(Varying varying, bool front_facing : SV_IsFrontFace)
 {
     return shade(varying, front_facing, true);
 }
