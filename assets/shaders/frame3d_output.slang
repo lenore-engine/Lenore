@@ -54,7 +54,9 @@ struct OutputPushConstants
     // target over the image instead.
     float4 pixel;
     // xy where the ordered pattern starts, in texels, so noise laid on the
-    // texels stays on the world as the view pans. zw not read.
+    // texels stays on the world as the view pans. z the output pixels a
+    // texel is shown over when the picture is enlarged about its middle past
+    // the whole scale, zero for the scale. w not read.
     float4 pattern;
     // The style's own rows, as the application packs them.
     float4 compose[4];
@@ -117,7 +119,10 @@ float4 fragmentMain(Varying varying) : SV_Target
         // The centre of one texel, where a tap weighs that texel alone.
         float width, height;
         resolved.GetDimensions(width, height);
-        const float2 texel = floor(varying.position.xy / output.pixel.x + output.pixel.y + output.pixel.zw);
+        // The image's middle stays on the same texel whatever the zoom.
+        const float zoom = output.pattern.z > 0.0 ? output.pattern.z : output.pixel.x;
+        const float2 middle = (float2(width, height) - 2.0 * output.pixel.y) * output.pixel.x * 0.5;
+        const float2 texel = floor((varying.position.xy - middle) / zoom + middle / output.pixel.x + output.pixel.y + output.pixel.zw);
         return float4(resolved.SampleLevel((texel + 0.5) / float2(width, height), 0.0).rgb, 1.0);
     }
     return float4(shade(varying.uv, floor(varying.position.xy)), 1.0);

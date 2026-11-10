@@ -73,6 +73,9 @@ const RendererOptions = struct {
     frame_renderer: FrameRenderer,
     render_scale: f32,
     pixel_art: ?PixelArt,
+    // Output pixels a texel of the grid is shown over, zero for the grid's
+    // own whole scale (`setPixelZoom`).
+    pixel_zoom: f32 = 0,
     frame_capacity: gpu.FrameCapacity,
     material_capacity: u32,
     shadow_map_size: u32,
@@ -2397,6 +2400,30 @@ pub const Engine = struct {
         self.swapchain_stale = true;
     }
 
+    pub fn pixelArt(self: *const Engine) ?PixelArt {
+        return self.renderer_options.pixel_art;
+    }
+
+    // Another grid for an engine made with one: the target is rebuilt at the
+    // new grid's extent as it is for a resized window.
+    pub fn setPixelArt(self: *Engine, art: PixelArt) !void {
+        const current = self.renderer_options.pixel_art orelse return error.InvalidRenderScale;
+        if (art.min_height == 0) return error.InvalidRenderScale;
+        if (art.min_height == current.min_height) return;
+        self.renderer_options.pixel_art = art;
+        self.swapchain_stale = true;
+    }
+
+    // The picture enlarged about its middle so a texel covers `zoom` output
+    // pixels, at least the grid's whole scale; zero for that scale. The
+    // target and what is drawn into it stay as the grid has them.
+    pub fn setPixelZoom(self: *Engine, zoom: f32) !void {
+        const art = self.renderer_options.pixel_art orelse return error.InvalidRenderScale;
+        const scale: f32 = @floatFromInt(pixelGrid(self.swapchain.currentExtent(), art).scale);
+        if (zoom != 0 and !(zoom >= scale and std.math.isFinite(zoom))) return error.InvalidRenderScale;
+        self.renderer_options.pixel_zoom = zoom;
+    }
+
     // A camera cut: the next frame's resolve takes that frame alone, and the
     // motion it is drawn with starts from its own camera rather than from the
     // view it cut away from.
@@ -2718,6 +2745,7 @@ pub const Engine = struct {
                     .scale = pixelGrid(self.swapchain.currentExtent(), art).scale,
                     .margin = pixel_margin,
                     .shift = pixel_shift,
+                    .zoom = self.renderer_options.pixel_zoom,
                 } else null,
                 .{ .offset = dither_offset },
                 look.frame_zero.compose,
