@@ -27,7 +27,7 @@ platform's clock.
 
 ## Building
 
-Needs Zig 0.17.0 and `slangc` on `PATH`; the shaders in `assets/shaders/` are
+Needs Zig 0.17.1 and `slangc` on `PATH`; the shaders in `assets/shaders/` are
 compiled by the build. A program links `libwayland-client` and `libxkbcommon`,
 and opens `libvulkan.so.1` and `libfontconfig.so.1` when it starts. It needs a
 Vulkan 1.3 driver; without fontconfig it runs with no system font and no
