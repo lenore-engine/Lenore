@@ -240,7 +240,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
     for (returned) |byte| intact = intact and byte == 0xA5;
     std.log.info("readback: {d} bytes, contents intact {}", .{ returned.len, intact });
 
-    var swapchain: gpu.Swapchain = try .init(&context, surface, gpa, .{ .width = 1280, .height = 720 }, .fifo);
+    var swapchain: gpu.Swapchain = try .init(&context, surface, gpa, .{ .width = 1280, .height = 720 }, .fifo, .ignored);
     defer swapchain.deinit();
 
     var frame: gpu.Frame = try .init(&context);

@@ -111,6 +111,7 @@ pub const FontError = font.Error;
 pub const FontId = font.FontId;
 pub const FontRendering = font.Rendering;
 pub const fontAdvance = font.advance;
+pub const fontAtlasChannels = font.atlas_channels;
 pub const fontPixelsFor = font.pixelsFor;
 
 pub const World = world.World;

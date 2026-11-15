@@ -1022,6 +1022,7 @@ pub const Engine = struct {
             allocator,
             options.extent,
             options.present,
+            .ignored,
         );
         errdefer self.swapchain.deinit();
 
