@@ -70,6 +70,7 @@ fn report(event: platform.Event) void {
             "cursor {d:.1} {d:.1}",
             .{ cursor.logical_position[0], cursor.logical_position[1] },
         ),
+        .cursor_leave => std.log.info("cursor left", .{}),
         .mouse_button => |button| std.log.info("button {t} {t}", .{ button.button, button.action }),
         .scroll => |scroll| std.log.info("scroll {d:.2}", .{scroll.line_delta[1]}),
         .focus => |focus| std.log.info("focus {}", .{focus.focused}),

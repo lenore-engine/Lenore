@@ -262,6 +262,9 @@ pub const UiEvents = struct {
                     return null;
                 return .{ .pointer_move = position };
             },
+            // The UI has no word for a pointer that left. Its hover stays on
+            // the last position until the pointer comes back and moves.
+            .cursor_leave => return null,
             .mouse_button => |button| {
                 const mapped: imui.PointerButton = switch (button.button) {
                     .left => .primary,
