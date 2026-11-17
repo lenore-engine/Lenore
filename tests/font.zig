@@ -129,6 +129,58 @@ test "the store holds the faces it was given room for and no more" {
     );
 }
 
+test "a removed face gives its number back and the others keep theirs" {
+    var store: lenore.Fonts = try .init(testing.allocator, .{ .faces = 2 });
+    defer store.deinit(testing.allocator);
+
+    const small = try store.add(testing.allocator, ahem, 0, pixel_size, .{});
+    const large = try store.add(testing.allocator, ahem, 0, 2 * pixel_size, .{});
+    try testing.expectError(error.TooManyFaces, store.add(testing.allocator, ahem, 0, 3 * pixel_size, .{}));
+
+    try store.remove(testing.allocator, small);
+    try testing.expectError(error.NoSuchFont, store.metrics(small));
+    try testing.expectError(error.NoSuchFont, store.remove(testing.allocator, small));
+    try testing.expectEqual(@as(u32, 2 * pixel_size), try store.pixelSize(large));
+
+    const third = try store.add(testing.allocator, ahem, 0, 3 * pixel_size, .{});
+    try testing.expectEqual(small, third);
+    try testing.expectEqual(@as(u32, 3 * pixel_size), try store.pixelSize(third));
+    try testing.expectEqual(@as(u32, 2 * pixel_size), try store.pixelSize(large));
+}
+
+test "a face that stays shapes its prewarmed range without touching the atlas after a removal" {
+    var store: lenore.Fonts = try .init(testing.allocator, .{});
+    defer store.deinit(testing.allocator);
+    const gone = try store.add(testing.allocator, ahem, 0, pixel_size, .{});
+    const kept = try store.add(testing.allocator, ahem, 0, 2 * pixel_size, .{});
+    _ = store.takeDirty();
+
+    try store.remove(testing.allocator, gone);
+    // The kept face was rasterised again into the cleared atlas.
+    try testing.expect(store.takeDirty() != null);
+
+    var glyphs: [run_glyphs]res.ShapedGlyph = undefined;
+    var placements: [run_placements]res.GlyphPlacement = undefined;
+    const run = try store.shape(testing.allocator, kept, "abc", &glyphs, &placements);
+    try testing.expect(run.isValid());
+    try testing.expectEqual(@as(?text.AtlasBox, null), store.takeDirty());
+}
+
+// What `remove` is for: an application that changes a face's size again and
+// again, which without the room coming back would fill the atlas.
+test "faces opened and removed in turn never fill the atlas" {
+    // Room for about two faces at this size and no more (see Capacity).
+    var store: lenore.Fonts = try .init(testing.allocator, .{ .atlas_size = 512 });
+    defer store.deinit(testing.allocator);
+    var current = try store.add(testing.allocator, ahem, 0, pixel_size, .{});
+    for (0..8) |_| {
+        const next = try store.add(testing.allocator, ahem, 0, pixel_size, .{});
+        try store.remove(testing.allocator, current);
+        current = next;
+    }
+    try testing.expectEqual(@as(u32, pixel_size), try store.pixelSize(current));
+}
+
 test "a face that will not open leaves the store as it was" {
     var store: lenore.Fonts = try .init(testing.allocator, .{});
     defer store.deinit(testing.allocator);

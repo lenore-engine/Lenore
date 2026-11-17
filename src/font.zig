@@ -196,10 +196,9 @@ fn subpixelFor(pixel_size: u32) res.SubpixelBuckets {
 }
 
 pub const Error = error{
-    // Every face this store can hold is taken. Faces are never removed, so it
-    // is a budget rather than a moment.
+    // Every face this store can hold is open. `remove` gives one back.
     TooManyFaces,
-    // A face number no `add` returned.
+    // A face number no `add` returned, or one since removed.
     NoSuchFont,
 } || text.Error || text.ShapeError || text.AtlasError || text.AtlasSizeError || Allocator.Error;
 
@@ -209,6 +208,9 @@ const Entry = struct {
     // memory the caller keeps, which is a game's own embedded font.
     owned: ?[]u8,
     pixel_size: u32,
+    // A removed face leaves its slot, so that the numbers of the others do
+    // not move, and the next face opened takes it.
+    live: bool,
 };
 
 pub const Fonts = struct {
@@ -216,6 +218,7 @@ pub const Fonts = struct {
     shaper: text.Shaper,
     atlas: text.Atlas,
     entries: []Entry,
+    // How many slots have ever been used. Below it a slot is live or free.
     count: u32,
 
     pub fn init(allocator: Allocator, capacity: Capacity) Error!Fonts {
@@ -240,6 +243,7 @@ pub const Fonts = struct {
 
     pub fn deinit(self: *Fonts, allocator: Allocator) void {
         for (self.entries[0..self.count]) |*entry| {
+            if (!entry.live) continue;
             entry.face.deinit();
             if (entry.owned) |bytes| allocator.free(bytes);
         }
@@ -265,7 +269,7 @@ pub const Fonts = struct {
         rendering: Rendering,
     ) Error!FontId {
         const id = try self.open(bytes, face_index, pixel_size, rendering, null);
-        errdefer self.dropLast(allocator);
+        errdefer self.close(allocator, id);
         try self.prewarm(allocator, id);
         return id;
     }
@@ -283,19 +287,39 @@ pub const Fonts = struct {
         pixel_size: u32,
         rendering: Rendering,
     ) !FontId {
-        if (self.count == self.entries.len) return error.TooManyFaces;
+        if (self.freeSlot() == null) return error.TooManyFaces;
 
         const bytes = try directory.readFileAlloc(io, path, allocator, .limited(max_font_bytes));
         // The bytes become the store's the moment a face is opened over them,
-        // and `dropLast` frees them from then on. An `errdefer` covering both
+        // and `close` frees them from then on. An `errdefer` covering both
         // would free them twice.
         const id = self.open(bytes, face_index, pixel_size, rendering, bytes) catch |err| {
             allocator.free(bytes);
             return err;
         };
-        errdefer self.dropLast(allocator);
+        errdefer self.close(allocator, id);
         try self.prewarm(allocator, id);
         return id;
+    }
+
+    // Closes a face and gives its number and its room in the atlas back.
+    //
+    // The atlas keeps no free list, so its room comes back by clearing it
+    // whole, and every face still open has its printable range rasterised
+    // again: a frame drawing Latin text still rasterises nothing afterwards.
+    // Anything else is rasterised the next time it is shaped, as an unseen
+    // glyph always is. A placement taken before this is stale.
+    //
+    // The face is closed whatever follows. An error is from rasterising the
+    // others again, and leaves the glyphs it did not reach to be rasterised
+    // when they are shaped.
+    pub fn remove(self: *Fonts, allocator: Allocator, id: FontId) Error!void {
+        _ = try self.entryOf(id);
+        self.close(allocator, id);
+        self.atlas.clear();
+        for (self.entries[0..self.count], 0..) |entry, other| {
+            if (entry.live) try self.prewarm(allocator, @intCast(other));
+        }
     }
 
     pub fn metrics(self: *const Fonts, id: FontId) Error!res.FontMetrics {
@@ -388,7 +412,7 @@ pub const Fonts = struct {
         rendering: Rendering,
         owned: ?[]u8,
     ) Error!FontId {
-        if (self.count == self.entries.len) return error.TooManyFaces;
+        const slot = self.freeSlot() orelse return error.TooManyFaces;
 
         const face: text.Face = try .open(self.library, bytes, .{
             .face_index = face_index,
@@ -397,25 +421,35 @@ pub const Fonts = struct {
             .subpixel = subpixelFor(pixel_size),
             .antialias = rendering.antialias,
         });
-        self.entries[self.count] = .{ .face = face, .owned = owned, .pixel_size = pixel_size };
-        self.count += 1;
-        return self.count - 1;
+        self.entries[slot] = .{ .face = face, .owned = owned, .pixel_size = pixel_size, .live = true };
+        if (slot == self.count) self.count += 1;
+        return slot;
     }
 
-    // Undoes the last `open`, for a face that was opened and then failed to
-    // rasterise. It is the only removal there is.
+    // The first slot a face may be opened in: a removed face's, or the next
+    // never used.
+    fn freeSlot(self: *const Fonts) ?FontId {
+        for (self.entries[0..self.count], 0..) |entry, slot| {
+            if (!entry.live) return @intCast(slot);
+        }
+        if (self.count == self.entries.len) return null;
+        return self.count;
+    }
+
+    // Closes the face in `id` and frees its slot: for `remove`, and to undo
+    // an `open` whose prewarm failed.
     //
     // The number goes back, so what the face put in the atlas has to go with
     // it. A prewarm that stops partway is the ordinary case here rather than a
     // remote one: it is what `AtlasFull` and a glyph FreeType will not render
     // both look like, and every entry written before that point is keyed by a
     // number the next face to be added will be given.
-    fn dropLast(self: *Fonts, allocator: Allocator) void {
-        self.count -= 1;
-        self.atlas.forget(self.count);
-        const last = &self.entries[self.count];
-        last.face.deinit();
-        if (last.owned) |bytes| allocator.free(bytes);
+    fn close(self: *Fonts, allocator: Allocator, id: FontId) void {
+        const entry = &self.entries[id];
+        self.atlas.forget(id);
+        entry.face.deinit();
+        if (entry.owned) |bytes| allocator.free(bytes);
+        entry.live = false;
     }
 
     // Rasterises the printable range, so that a frame drawing Latin text
@@ -457,7 +491,7 @@ pub const Fonts = struct {
     }
 
     fn entryOf(self: *const Fonts, id: FontId) Error!*Entry {
-        if (id >= self.count) return error.NoSuchFont;
+        if (id >= self.count or !self.entries[id].live) return error.NoSuchFont;
         return &self.entries[id];
     }
 };
