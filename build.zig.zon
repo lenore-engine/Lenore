@@ -16,8 +16,8 @@
         .lenore_scene = .{ .path = "lenore-scene" },
         .lenore_text = .{ .path = "lenore-text" },
         .zignal = .{
-            .url = "https://github.com/arrufat/zignal/archive/69249c3f3126f8b7d8432ff96dfeb7841fba1e37.tar.gz",
-            .hash = "zignal-0.11.0-dev-OrZ3s97cNwBv24vlzlK2CJ-Yfk5jSS7FUhm0MMSLNPgH",
+            .url = "https://github.com/arrufat/zignal/archive/10cbe1f41cdfad7bed1b71fdf6d8282d748da3ef.tar.gz",
+            .hash = "zignal-0.12.0-dev-OrZ3swqzKgDKP5npYEsP1LNj-t7aM6q2BJux66T1I9iv",
         },
         .zmath = .{
             .url = "https://github.com/lenore-engine/zmath/archive/db8679b72e1d8e4a5f73d25b6d12c9274c6666d2.tar.gz",
