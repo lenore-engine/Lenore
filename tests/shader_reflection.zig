@@ -1413,6 +1413,19 @@ test "the overlay writes two sources into one attachment" {
     }
 }
 
+// The overlay's push block against the host's mirror. Both stages read it:
+// the vertex stage the extent, the fragment stage the kind.
+test "the overlay push block is what its shader reads, field by field" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    const parsed = try parse(arena.allocator(), reflectionFor("ui"));
+    const push = find(parsed.parameters, "ui") orelse return error.MissingUiPushConstants;
+    try testing.expectEqualStrings("pushConstantBuffer", push.binding.kind);
+    try expectMirrors(gpu.UiPushConstants, try block(push));
+    try testing.expectEqual(@as(u32, @sizeOf(gpu.UiPushConstants)), try uniformSize(try block(push)));
+}
+
 // The occlusion pass's push block and its three bindings, against the host's
 // mirror and table: the depth at slot 0, the blur's source at slot 1 and the
 // distance chain at slot 2.

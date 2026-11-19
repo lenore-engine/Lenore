@@ -6,14 +6,16 @@
 //
 // One vertex stage and one fragment stage, with no variants. The fragment stage
 // multiplies the interpolated colour by the sampled texel unconditionally: a
-// solid fill samples a white texel and is the colour, and a tinted glyph
-// samples coverage and is the colour scaled by it. There is no branch between
-// the two cases and no second pipeline.
+// solid fill samples a white texel and is the colour, a tinted glyph samples
+// coverage and is the colour scaled by it, and a picture samples its own
+// colour.
 //
-// The image holds four channels of coverage per texel. For a glyph rasterised
-// per colour stripe they differ, RGB being the coverage of each stripe and A
-// that of the whole pixel; for everything else all four are the same number.
-// That is what lets one expression serve both.
+// What differs is what the target is scaled down by, and the draw says which
+// through `kind`. A coverage image holds four channels of coverage per texel.
+// For a glyph rasterised per colour stripe they differ, RGB being the coverage
+// of each stripe and A that of the whole pixel; for a fill or a mask all four
+// are the same number. A colour image holds a premultiplied colour and its
+// alpha, and only the alpha says how much of the target it covers.
 
 struct Varying
 {
@@ -34,6 +36,13 @@ struct UiPushConstants
     // the extent, so the position below costs a multiply rather than a divide
     // at every vertex.
     float2 inverse_extent;
+    // How the image is read: 0 for coverage, 1 for colour. The values are the
+    // host's `ImageKind`, pushed only when a draw's image differs in kind from
+    // the draw before.
+    uint kind;
+    // The block's size rounded up to the alignment of `inverse_extent`, named
+    // so the host's mirror can declare the same bytes.
+    uint padding;
 };
 
 [[vk::push_constant]]
@@ -96,9 +105,12 @@ Fragment fragmentMain(Varying varying)
     // channel by a coverage stays premultiplied, so the product is in the same
     // encoding the blend state expects.
     fragment.colour = varying.colour * sampled;
-    // The alpha alone, times the same coverage. For a solid fill the sample is
-    // one in every channel and this is the alpha in all four, which makes the
-    // blend arithmetic identical to a single-source premultiplied one.
-    fragment.coverage = varying.colour.a * sampled;
+    // The alpha alone, times the texel's coverage. For a solid fill the sample
+    // is one in every channel and this is the alpha in all four, which makes
+    // the blend arithmetic identical to a single-source premultiplied one. A
+    // colour texel covers by its alpha alone: read per channel, its colour
+    // would decide how much of the target shows through it.
+    const float4 covered = ui.kind == 0 ? sampled : sampled.aaaa;
+    fragment.coverage = varying.colour.a * covered;
     return fragment;
 }

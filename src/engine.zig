@@ -1281,6 +1281,7 @@ pub const Engine = struct {
             allocator,
             white.view,
             white.sampler,
+            .coverage,
         );
 
         self.fonts = try .init(allocator, options.font_capacity);
@@ -1330,6 +1331,7 @@ pub const Engine = struct {
             allocator,
             self.glyph_image.view,
             glyph_sampler,
+            .coverage,
         );
 
         // Into the layout the frame path expects to find it in. Nothing has

@@ -17,6 +17,7 @@ const font = @import("font.zig");
 const images = @import("images.zig");
 const level = @import("level.zig");
 const shaders = @import("shaders.zig");
+const picture = @import("picture.zig");
 const translate = @import("translate.zig");
 const ui = @import("ui.zig");
 const camera_control = @import("camera_control.zig");
@@ -26,6 +27,7 @@ const journal = @import("journal.zig");
 const link = @import("link.zig");
 const frame_log = @import("frame_log.zig");
 const world = @import("world.zig");
+const surface2d = @import("surface2d.zig");
 
 pub const Engine = engine.Engine;
 pub const EngineOptions = engine.Options;
@@ -84,6 +86,24 @@ pub const packLight = translate.packLight;
 pub const packDocumentLights = translate.packDocumentLights;
 pub const UiEvents = translate.UiEvents;
 pub const uiScale = translate.uiScale;
+
+pub const Picture = picture.Picture;
+pub const PicturePixel = picture.Pixel;
+pub const PictureLimits = picture.Limits;
+pub const decodePicture = picture.decode;
+pub const decodePictureFile = picture.decodeFile;
+pub const premultiply = picture.premultiply;
+pub const premultiplyChannel = picture.scaled;
+
+pub const Device2D = surface2d.Device;
+pub const Device2DOptions = surface2d.DeviceOptions;
+pub const Surface2D = surface2d.Surface;
+pub const Surface2DOptions = surface2d.SurfaceOptions;
+pub const DynamicSource = surface2d.DynamicSource;
+pub const DynamicRows = surface2d.Rows;
+pub const DynamicImage = surface2d.DynamicImage;
+pub const ImageId = surface2d.ImageId;
+pub const max_dynamic_images = surface2d.max_dynamic_images;
 
 pub const UiHost = ui.Host;
 pub const WidgetCapacity = ui.Capacity;

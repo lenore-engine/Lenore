@@ -1,0 +1,732 @@
+const std = @import("std");
+const gpu = @import("lenore-gpu");
+const imui = @import("lenore-imui");
+const platform = @import("lenore-platform");
+const res = @import("lenore-resources");
+const font = @import("font.zig");
+const shaders = @import("shaders.zig");
+
+const Allocator = std.mem.Allocator;
+const log = std.log.scoped(.surface2d);
+
+// DECIDE: the name. `surface2d` with `Device2D` and `Surface2D` exported says
+// what it is to someone who knows `Engine` is the three-dimensional path;
+// `flat` was the other candidate. Closed by Kira's choice, not by a measurement.
+
+// Drawing a two-dimensional application: the device its surfaces share, and one
+// surface's half of drawing.
+//
+// `Device` holds what is the same for every surface: the context, device
+// memory, the faces, the images whose texels change while they are drawn, and
+// the images the application uploads. `Surface` holds what one surface needs of
+// its own: a swapchain, the overlay pass drawing straight into it and the frames
+// in flight. A popup or a second window is a second `Surface` on the same
+// `Device`, so it costs a swapchain and not a second device.
+//
+// There is no scene and no tone operator under the overlay, which is what
+// separates this from `Engine`. The draw list is display colour already, so the
+// presentable image is cleared and the list is the whole picture.
+//
+// A frame is drawn when the caller asks for one and at no other time. Nothing
+// here runs on a clock.
+
+// Two, so that a frame can be built while the one before it is still being
+// read by the device. A surface that redraws once a minute never has two in
+// flight, and one that animates does.
+const frames_in_flight = 2;
+
+// The glyph atlas and three an application adds: an icon atlas, a sheet of
+// thumbnails, and one to spare. Each costs every surface a staging slot per
+// frame in flight at the image's full size, so the bound is kept small.
+pub const max_dynamic_images = 4;
+
+// Every image here is RGBA8, one texel to a `u32`.
+const texel_bytes = 4;
+const texel_format: gpu.vk.Format = .r8g8b8a8_unorm;
+
+// "surface2d." and the twenty digits of the largest u64.
+const key_capacity = 32;
+
+pub const DeviceOptions = struct {
+    // The application's name as the graphics instance is created with it.
+    application: [:0]const u8,
+    // A handful of images and panels. Each is one block, so these are also the
+    // least the process holds.
+    memory: gpu.MemoryConfig = .{
+        .device_buffer_block_size = 4 << 20,
+        .device_image_block_size = 8 << 20,
+        .upload_buffer_block_size = 4 << 20,
+        .readback_buffer_block_size = 1 << 20,
+    },
+    staging: gpu.StagingConfig = .{
+        .block_capacity = 64 << 10,
+        .max_blocks = 4,
+    },
+    fonts: font.Capacity = .{ .atlas_size = 512 },
+};
+
+pub const SurfaceOptions = struct {
+    // `premultiplied` shows what is behind the surface wherever the picture
+    // leaves it uncovered. `ignored` is an ordinary opaque window.
+    alpha: gpu.SwapchainAlpha = .premultiplied,
+    // Mailbox, because a frame here is an answer to a change and not a beat:
+    // nothing is gained by holding the picture for the next refresh, and a
+    // present that waits on the compositor would wait for as long as the
+    // surface is not shown.
+    present: gpu.PresentModePreference = .mailbox,
+    // What a pixel the draw list leaves uncovered shows, premultiplied.
+    // Nothing by default, so a transparent surface shows the desktop there.
+    clear: [4]f32 = .{ 0, 0, 0, 0 },
+    capacity: gpu.UiCapacity = .{},
+};
+
+// Rows of a dynamic image, top first.
+pub const Rows = struct {
+    first: u32,
+    count: u32,
+};
+
+// An image whose texels live in host memory and change while it is drawn: a
+// glyph atlas, an icon atlas, a sheet of thumbnails. RGBA8, premultiplied, rows
+// tightly packed at the image's width.
+//
+// Taken rather than pushed. A frame asks whether anything changed and carries
+// the changed rows as one copy, because a run of whole rows is contiguous in
+// both the texels and the image.
+pub const DynamicSource = struct {
+    // A glyph atlas or a mask is coverage, a sheet of thumbnails is colour
+    // (`gpu.UiImageKind`).
+    kind: gpu.UiImageKind,
+    context: *anyopaque,
+    // The rows changed since the last call, which clears them, or null.
+    take_dirty: *const fn (context: *anyopaque) ?Rows,
+    // Every texel, width * height * 4 bytes.
+    pixels: *const fn (context: *const anyopaque) []const u8,
+};
+
+// A dynamic image of a `Device`, in the order they were added.
+pub const DynamicImage = enum(u8) {
+    glyph_atlas = 0,
+    _,
+};
+
+// An uploaded image of a `Device`. The low half is the slot and the high half
+// the slot's generation, so an id kept past `removeImage` names nothing rather
+// than whatever took the slot next.
+pub const ImageId = enum(u64) {
+    _,
+
+    fn of(index: u32, age: u32) ImageId {
+        return @fromBackingInt(@as(u64, age) << 32 | index);
+    }
+
+    fn slot(self: ImageId) u32 {
+        return @truncate(@backingInt(self));
+    }
+
+    fn generation(self: ImageId) u32 {
+        return @truncate(@backingInt(self) >> 32);
+    }
+};
+
+const Dynamic = struct {
+    image: gpu.Image,
+    width: u32,
+    height: u32,
+    source: DynamicSource,
+};
+
+const Uploaded = struct {
+    key_buffer: [key_capacity]u8,
+    key_len: u8,
+    bound: gpu.BoundTexture,
+    generation: u32,
+    live: bool,
+    // Surfaces that have it registered. A surface's pass names the view, so
+    // it is destroyed only once this is zero.
+    bindings: u32,
+
+    fn key(self: *const Uploaded) []const u8 {
+        return self.key_buffer[0..self.key_len];
+    }
+};
+
+pub const AddDynamicError = error{
+    // Every surface stages every dynamic image, so one is added only while no
+    // surface is open.
+    SurfacesOpen,
+    TooManyDynamicImages,
+};
+
+pub const FrameError = error{
+    // A dynamic source reported rows outside its image, or texels that are not
+    // its image's size.
+    InvalidDynamicRows,
+};
+
+pub const Device = struct {
+    allocator: Allocator,
+
+    context: gpu.Context,
+    memory: gpu.MemoryAllocator,
+    staging: gpu.StagingPool,
+    setup_pool: gpu.OneShotPool,
+    // No surface's frame opens a slot of this. Each surface counts its own
+    // frames, and a slot opened by one would destroy what another's frame may
+    // still read. A release therefore drains the device and collects every
+    // slot at once (`removeImage`), which is a cold path.
+    retirement: gpu.ResourceRetirement,
+    textures: gpu.TextureCache,
+
+    // What a solid fill samples, as each surface registers it.
+    white: gpu.BoundTexture,
+
+    fonts: font.Fonts,
+    // Every dynamic image is sampled through this. A glyph quad is placed on
+    // whole pixels and sized in whole texels, so the filter only ever reads
+    // texel centres, and an icon or a thumbnail is drawn one texel to a pixel
+    // too. Clamped because an atlas pads its entries with unwritten texels and
+    // a repeat would wrap the far edge into them.
+    pixel_sampler: gpu.vk.Sampler,
+
+    dynamics: [max_dynamic_images]Dynamic,
+    dynamic_count: u8,
+
+    images: std.ArrayList(Uploaded),
+    next_key: u64,
+
+    surfaces: u32,
+
+    // In place, because everything below the context holds its address, and
+    // the glyph atlas's source holds `fonts`'.
+    pub fn init(self: *Device, allocator: Allocator, io: std.Io, host: *platform.Platform, options: DeviceOptions) !void {
+        self.allocator = allocator;
+        self.dynamic_count = 0;
+        self.images = .empty;
+        self.next_key = 0;
+        self.surfaces = 0;
+
+        self.context = try .init(allocator, options.application, host.nativeDisplay());
+        errdefer self.context.deinit();
+
+        self.memory = try .init(&self.context, allocator, io, options.memory);
+        errdefer _ = self.memory.deinit();
+
+        self.staging = try .init(&self.context, &self.memory, allocator, options.staging);
+        errdefer self.staging.deinit();
+
+        self.setup_pool = try .init(&self.context);
+        errdefer self.setup_pool.deinit(&self.context);
+
+        self.retirement = try .init(allocator, frames_in_flight);
+        errdefer self.retirement.deinit(allocator);
+
+        var setup: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
+        self.textures = textures: {
+            errdefer setup.deinit();
+            break :textures try .init(&self.context, &self.memory, allocator, &setup, &self.retirement);
+        };
+        errdefer _ = self.textures.deinit();
+        {
+            errdefer setup.deinit();
+            try setup.finish();
+        }
+        setup.deinit();
+
+        self.white = try self.textures.fallback(.white, .{});
+
+        self.pixel_sampler = try self.textures.sampler(.{
+            .address_mode_u = .clamp_to_edge,
+            .address_mode_v = .clamp_to_edge,
+            .mipmap_mode = .nearest,
+            .anisotropic = false,
+        });
+
+        self.fonts = try .init(allocator, options.fonts);
+        errdefer self.fonts.deinit(allocator);
+
+        const atlas_size = options.fonts.atlas_size;
+        _ = try self.addDynamic(atlas_size, atlas_size, .{
+            .kind = .coverage,
+            .context = &self.fonts,
+            .take_dirty = takeGlyphRows,
+            .pixels = glyphPixels,
+        });
+
+        log.info("device: {s}", .{self.context.deviceName()});
+    }
+
+    // After every surface on it.
+    pub fn deinit(self: *Device) void {
+        std.debug.assert(self.surfaces == 0);
+        self.context.waitIdle() catch |err| log.err("the device did not drain: {t}", .{err});
+
+        for (self.images.items) |*uploaded| {
+            if (uploaded.live) self.textures.release(uploaded.key());
+        }
+        self.images.deinit(self.allocator);
+        for (self.dynamics[0..self.dynamic_count]) |*dynamic| dynamic.image.deinit();
+        self.fonts.deinit(self.allocator);
+        if (self.textures.deinit() == .leak) log.err("texture references outstanding", .{});
+        self.retirement.deinit(self.allocator);
+        self.setup_pool.deinit(&self.context);
+        self.staging.deinit();
+        if (self.memory.deinit() == .leak) log.err("device memory leaked", .{});
+        self.context.deinit();
+        self.* = undefined;
+    }
+
+    // Adds an image whose texels `source` keeps, `width` by `height`. Its
+    // handle on each surface is `Surface.dynamicHandle`.
+    pub fn addDynamic(self: *Device, width: u32, height: u32, source: DynamicSource) !DynamicImage {
+        if (self.surfaces != 0) return error.SurfacesOpen;
+        if (self.dynamic_count == max_dynamic_images) return error.TooManyDynamicImages;
+
+        var image: gpu.Image = try .init(&self.context, &self.memory, .{
+            .width = width,
+            .height = height,
+            .format = texel_format,
+            .usage = .{ .sampled_bit = true, .transfer_dst_bit = true },
+        });
+        errdefer image.deinit();
+
+        // Into the layout a frame expects to find it in. What the image holds
+        // is undefined until the source reports rows, and sound: a texel is
+        // sampled only where the application has drawn something, and it draws
+        // only what it wrote.
+        var setup: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
+        defer setup.deinit();
+        image.recordLayoutTransition(setup.commandBuffer(), .to_transfer_destination);
+        image.recordLayoutTransition(setup.commandBuffer(), .toShaderRead(.{ .fragment_shader_bit = true }));
+        try setup.finish();
+
+        const index = self.dynamic_count;
+        self.dynamics[index] = .{ .image = image, .width = width, .height = height, .source = source };
+        self.dynamic_count += 1;
+        return @fromBackingInt(index);
+    }
+
+    // Uploads `source` as an image surfaces can register with `bindImage`.
+    //
+    // RGBA8 with premultiplied alpha, registered as a colour image: what is
+    // behind it is covered by its alpha. Mips are the caller's, as `gpu.Raw`
+    // takes them, and `sampler` decides whether they are read.
+    //
+    // The upload is waited for, so this is a cold path.
+    pub fn addImage(self: *Device, source: gpu.Raw, sampler: res.SamplerConfig) !ImageId {
+        const index = for (self.images.items, 0..) |uploaded, slot| {
+            if (!uploaded.live) break slot;
+        } else index: {
+            try self.images.append(self.allocator, .{
+                .key_buffer = undefined,
+                .key_len = 0,
+                .bound = undefined,
+                .generation = 0,
+                .live = false,
+                .bindings = 0,
+            });
+            break :index self.images.items.len - 1;
+        };
+        const slot: u32 = @intCast(index);
+
+        const uploaded = &self.images.items[index];
+        // Fits by `key_capacity`, which is this prefix and the widest u64.
+        const key = std.fmt.bufPrint(&uploaded.key_buffer, "surface2d.{d}", .{self.next_key}) catch unreachable;
+        self.next_key += 1;
+
+        var transfer: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
+        defer transfer.deinit();
+        const bound = try self.textures.acquireRaw(key, source, texel_format, sampler, &transfer);
+        errdefer self.textures.release(key);
+        try transfer.finish();
+
+        uploaded.key_len = @intCast(key.len);
+        uploaded.bound = bound;
+        uploaded.live = true;
+        uploaded.bindings = 0;
+        return .of(slot, uploaded.generation);
+    }
+
+    // Destroys an image `addImage` gave. Every surface that registered it has
+    // let go of it first. An id that names nothing is ignored.
+    pub fn removeImage(self: *Device, id: ImageId) !void {
+        const uploaded = self.uploadedOf(id) orelse return;
+        std.debug.assert(uploaded.bindings == 0);
+
+        // Vulkan specification, vkDestroyImage: submitted work using the image
+        // must have completed. No frame opens a slot of `retirement`, so the
+        // drain is what establishes it, and every slot is collected after it.
+        try self.context.waitIdle();
+        self.textures.release(uploaded.key());
+        for (0..frames_in_flight) |slot| self.retirement.beginFrame(slot);
+
+        uploaded.live = false;
+        uploaded.generation +%= 1;
+    }
+
+    // The face the host answers `request` with, at `pixels`. Null when the
+    // host has none, which costs the application its text and not its surface.
+    pub fn openSystemFont(
+        self: *Device,
+        io: std.Io,
+        request: platform.SystemFontRequest,
+        pixels: u32,
+    ) !?font.FontId {
+        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const found = platform.findSystemFont(&path, request) catch |err| {
+            log.warn("the host's font lookup failed: {t}", .{err});
+            return null;
+        } orelse return null;
+
+        log.info("font: {s}, face {d} at {d} px", .{ found.path, found.index, pixels });
+        return self.fonts.addFile(
+            self.allocator,
+            io,
+            .cwd(),
+            found.path,
+            found.index,
+            pixels,
+            .fromHost(found.rendering),
+        ) catch |err| switch (err) {
+            error.OutOfMemory, error.TooManyFaces => |budget| return budget,
+            else => {
+                log.warn("the font did not open: {t}", .{err});
+                return null;
+            },
+        };
+    }
+
+    // Closes a face `openSystemFont` gave. Its glyphs and those of every face
+    // still open are drawn from a cleared atlas afterwards, which the next
+    // frame uploads as it rasterises them.
+    pub fn closeFont(self: *Device, id: font.FontId) void {
+        self.fonts.remove(self.allocator, id) catch |err| {
+            log.warn("closing a font left glyphs to rasterise when drawn: {t}", .{err});
+        };
+    }
+
+    // Shapes into the caller's scratch and returns the run to draw from it.
+    pub fn shape(
+        self: *Device,
+        id: font.FontId,
+        source: []const u8,
+        glyphs: []res.ShapedGlyph,
+        placements: []res.GlyphPlacement,
+    ) !res.GlyphRun {
+        return self.fonts.shape(self.allocator, id, source, glyphs, placements);
+    }
+
+    fn uploadedOf(self: *Device, id: ImageId) ?*Uploaded {
+        if (id.slot() >= self.images.items.len) return null;
+        const uploaded = &self.images.items[id.slot()];
+        if (!uploaded.live or uploaded.generation != id.generation()) return null;
+        return uploaded;
+    }
+};
+
+fn takeGlyphRows(context: *anyopaque) ?Rows {
+    const fonts: *font.Fonts = @ptrCast(@alignCast(context));
+    const box = fonts.takeDirty() orelse return null;
+    return .{ .first = box.y, .count = box.height };
+}
+
+fn glyphPixels(context: *const anyopaque) []const u8 {
+    const fonts: *const font.Fonts = @ptrCast(@alignCast(context));
+    return fonts.coverage();
+}
+
+comptime {
+    // The glyph atlas is staged as a dynamic image, which assumes a glyph's
+    // coverage is one RGBA8 texel.
+    std.debug.assert(font.atlas_channels == texel_bytes);
+}
+
+pub const Surface = struct {
+    device: *Device,
+
+    surface: gpu.Surface,
+    swapchain: gpu.Swapchain,
+    frames: [frames_in_flight]gpu.Frame,
+    frame_index: usize,
+    clear: [4]f32,
+
+    ui_pass: gpu.UiPass,
+    // The device's white image and glyph atlas as this surface's pass names
+    // them.
+    white: res.ImageHandle,
+    glyph_atlas: res.ImageHandle,
+
+    // One per dynamic image of the device, in its order. A staging slot holds
+    // the image's whole size as `u32`, which carries the multiple of four a
+    // buffer-to-image copy requires of its offset. The surface's own, though
+    // the image is shared: a slot here is free once this surface's frame in it
+    // has completed, and the fence that says so is this surface's. Another
+    // surface's frame may still be copying out of a slot of the same number.
+    dynamic_handles: [max_dynamic_images]res.ImageHandle,
+    dynamic_staging: [max_dynamic_images]gpu.PerFrame(u32),
+
+    // The uploaded images this surface's pass names, and by what.
+    bound: std.ArrayList(Binding),
+
+    // Set when the surface no longer matches the swapchain, and acted on at
+    // the start of the next frame, where nothing is in flight to wait for.
+    stale: bool,
+    // What the surface last said its size was, for that replacement.
+    pending_extent: ?platform.Extent2D,
+
+    const Binding = struct {
+        id: ImageId,
+        handle: res.ImageHandle,
+    };
+
+    // In place, because the frames and the pass hold the context's address
+    // through `device`.
+    pub fn init(
+        self: *Surface,
+        device: *Device,
+        window: *platform.Window,
+        initial: platform.Extent2D,
+        options: SurfaceOptions,
+    ) !void {
+        const context = &device.context;
+        const allocator = device.allocator;
+        self.device = device;
+        self.frame_index = 0;
+        self.clear = options.clear;
+        self.bound = .empty;
+        self.stale = false;
+        self.pending_extent = null;
+
+        self.surface = try .init(context, window.nativeHandles());
+        errdefer self.surface.deinit(context);
+
+        self.swapchain = try .init(context, self.surface, allocator, initial, options.present, options.alpha);
+        errdefer self.swapchain.deinit();
+
+        var created: usize = 0;
+        errdefer for (self.frames[0..created]) |slot| slot.deinit(context);
+        for (&self.frames) |*slot| {
+            slot.* = try .init(context);
+            created += 1;
+        }
+
+        self.ui_pass = try .init(
+            context,
+            &device.memory,
+            allocator,
+            frames_in_flight,
+            options.capacity,
+            shaders.ui,
+            self.swapchain.surface_format.format,
+        );
+        errdefer self.ui_pass.deinit();
+
+        self.white = try self.ui_pass.registry.add(context, allocator, device.white.view, device.white.sampler, .coverage);
+
+        var staged: usize = 0;
+        errdefer for (self.dynamic_staging[0..staged]) |*staging| staging.deinit();
+        for (device.dynamics[0..device.dynamic_count], 0..) |*dynamic, index| {
+            self.dynamic_handles[index] = try self.ui_pass.registry.add(
+                context,
+                allocator,
+                dynamic.image.view,
+                device.pixel_sampler,
+                dynamic.source.kind,
+            );
+            self.dynamic_staging[index] = try .init(
+                context,
+                &device.memory,
+                frames_in_flight,
+                @as(usize, dynamic.width) * dynamic.height,
+                .{ .transfer_src_bit = true },
+            );
+            staged += 1;
+        }
+        self.glyph_atlas = self.dynamic_handles[@backingInt(DynamicImage.glyph_atlas)];
+
+        device.surfaces += 1;
+    }
+
+    // Before the window it presents to.
+    pub fn deinit(self: *Surface) void {
+        const device = self.device;
+        const context = &device.context;
+        // Every submission that names the swapchain's images, this surface's
+        // staging or its pass has to finish first, and the device's queue is
+        // the only thing that knows when the last of them did.
+        context.waitIdle() catch |err| log.err("the device did not drain: {t}", .{err});
+
+        for (self.bound.items) |binding| {
+            if (device.uploadedOf(binding.id)) |uploaded| uploaded.bindings -= 1;
+        }
+        self.bound.deinit(device.allocator);
+        for (self.dynamic_staging[0..device.dynamic_count]) |*staging| staging.deinit();
+        self.ui_pass.deinit();
+        for (self.frames) |slot| slot.deinit(context);
+        self.swapchain.deinit();
+        self.surface.deinit(context);
+        device.surfaces -= 1;
+        self.* = undefined;
+    }
+
+    pub fn extent(self: *const Surface) platform.Extent2D {
+        return self.swapchain.currentExtent();
+    }
+
+    // The surface changed size. Nothing is rebuilt here: the swapchain is
+    // replaced at the start of the next frame.
+    pub fn resized(self: *Surface, to: platform.Extent2D) void {
+        if (!self.swapchain.matchesExtent(to)) self.stale = true;
+        self.pending_extent = to;
+    }
+
+    // What a draw list names the device's dynamic image `image` by.
+    pub fn dynamicHandle(self: *const Surface, image: DynamicImage) res.ImageHandle {
+        return self.dynamic_handles[@backingInt(image)];
+    }
+
+    // Registers an image `Device.addImage` gave, for draw lists to name.
+    pub fn bindImage(self: *Surface, id: ImageId) !res.ImageHandle {
+        const device = self.device;
+        const uploaded = device.uploadedOf(id) orelse return error.StaleImage;
+
+        // A slot `unbindImage` freed was drained before it was, so its set is
+        // not named by any pending submission and the write is sound
+        // (Vulkan specification, vkUpdateDescriptorSets).
+        const handle = try self.ui_pass.registry.add(
+            &device.context,
+            device.allocator,
+            uploaded.bound.view,
+            uploaded.bound.sampler,
+            .colour,
+        );
+        errdefer self.ui_pass.registry.remove(handle);
+        try self.bound.append(device.allocator, .{ .id = id, .handle = handle });
+        uploaded.bindings += 1;
+        return handle;
+    }
+
+    // Lets go of a handle `bindImage` gave. A handle that names nothing is
+    // ignored.
+    pub fn unbindImage(self: *Surface, handle: res.ImageHandle) !void {
+        const index = for (self.bound.items, 0..) |binding, at| {
+            if (binding.handle == handle) break at;
+        } else return;
+
+        // The slot's set is written again by the next bind, which no pending
+        // submission may be using (Vulkan specification,
+        // vkUpdateDescriptorSets).
+        try self.device.context.waitIdle();
+        self.ui_pass.registry.remove(handle);
+        const binding = self.bound.swapRemove(index);
+        if (self.device.uploadedOf(binding.id)) |uploaded| uploaded.bindings -= 1;
+    }
+
+    // Draws one frame. `draw` fills the canvas; everything it adds is in
+    // framebuffer pixels with the origin at the top left.
+    //
+    // Returns false when the frame was not presented because the surface had
+    // moved on, in which case the caller draws again.
+    pub fn frame(self: *Surface, context: anytype, comptime draw: anytype) !bool {
+        const device = &self.device.context;
+        if (self.stale) {
+            // Every submission that names the old images has to finish first
+            // (Vulkan specification, vkDestroySwapchainKHR).
+            try device.waitIdle();
+            try self.swapchain.recreate(self.pending_extent orelse self.swapchain.currentExtent());
+            self.stale = false;
+        }
+
+        const slot = self.frames[self.frame_index];
+        try slot.waitForGpu(device);
+
+        const target_extent = self.swapchain.currentExtent();
+        var canvas: imui.Canvas = try .init(self.ui_pass.storage(self.frame_index));
+        try canvas.begin(.{
+            .x = 0,
+            .y = 0,
+            .width = @floatFromInt(target_extent.width),
+            .height = @floatFromInt(target_extent.height),
+        });
+        try draw(context, self, &canvas);
+
+        const acquired = self.swapchain.acquireNextImage(slot.image_acquired) catch |err| switch (err) {
+            error.OutOfDateKHR => {
+                self.stale = true;
+                return false;
+            },
+            else => return err,
+        };
+        if (acquired.state == .suboptimal) self.stale = true;
+
+        const commands = try slot.beginCommands(device);
+        for (0..self.device.dynamic_count) |index| try self.uploadDynamic(commands, index);
+
+        const image = self.swapchain.images[acquired.image_index];
+        const target: gpu.PostTarget = .{
+            .image = image.image,
+            .view = image.view,
+            .extent = .{ .width = target_extent.width, .height = target_extent.height },
+        };
+        gpu.PostPass.beginCleared(device, commands, target, self.clear);
+        self.ui_pass.record(commands, self.frame_index, canvas.commands(), target.extent);
+        gpu.PostPass.end(device, commands, target);
+
+        try slot.submit(device, .{
+            .wait = slot.image_acquired,
+            // The first thing done to the image is rendering into it, and the
+            // opening barrier names this stage.
+            .wait_stage = .{ .color_attachment_output_bit = true },
+            .signal = try self.swapchain.renderFinishedSemaphore(acquired.image_index),
+            // After the transition to the presentable layout as well.
+            .signal_stage = .{ .all_commands_bit = true },
+        });
+
+        const presented = self.swapchain.present(acquired.image_index) catch |err| switch (err) {
+            error.OutOfDateKHR => {
+                self.stale = true;
+                self.frame_index = (self.frame_index + 1) % frames_in_flight;
+                return false;
+            },
+            else => return err,
+        };
+        if (presented == .suboptimal) self.stale = true;
+
+        self.frame_index = (self.frame_index + 1) % frames_in_flight;
+        return true;
+    }
+
+    // Carries whatever a dynamic image gained to the device, as whole rows.
+    //
+    // The rows are taken once, by whichever surface draws first, and the image
+    // is shared, so every surface samples the result. The first barrier makes
+    // the copy wait for the fragment reads of any frame still in flight, this
+    // surface's or another's, since all of them are on the one queue; the
+    // second makes every later frame's sampling wait for the copy. A frame
+    // whose sources report nothing records nothing.
+    fn uploadDynamic(self: *Surface, commands: gpu.vk.CommandBuffer, index: usize) !void {
+        const dynamic = &self.device.dynamics[index];
+        const rows = dynamic.source.take_dirty(dynamic.source.context) orelse return;
+        const pixels = dynamic.source.pixels(dynamic.source.context);
+
+        const row_bytes = @as(usize, dynamic.width) * texel_bytes;
+        if (pixels.len != row_bytes * dynamic.height) return error.InvalidDynamicRows;
+        if (rows.first > dynamic.height or rows.count > dynamic.height - rows.first)
+            return error.InvalidDynamicRows;
+
+        const first = @as(usize, rows.first) * row_bytes;
+        const length = @as(usize, rows.count) * row_bytes;
+        const staging = &self.dynamic_staging[index];
+        const slot = std.mem.sliceAsBytes(staging.slice(self.frame_index));
+        @memcpy(slot[0..length], pixels[first..][0..length]);
+
+        dynamic.image.recordLayoutTransition(commands, .fromShaderRead(.{ .fragment_shader_bit = true }));
+        try dynamic.image.recordCopyFrom(staging.storageBuffer(), commands, .{
+            .buffer_offset = staging.dynamicOffset(self.frame_index),
+            .mip_level = 0,
+            .first_row = rows.first,
+            .row_count = rows.count,
+        });
+        dynamic.image.recordLayoutTransition(commands, .toShaderRead(.{ .fragment_shader_bit = true }));
+    }
+};

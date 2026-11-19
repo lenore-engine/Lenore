@@ -1,3 +1,4 @@
+const imui = @import("lenore-imui");
 const lenore = @import("lenore");
 
 // What the compiler would otherwise never look at.
@@ -77,4 +78,29 @@ test "the device-facing surface is compiled" {
     _ = &lenore.Console.draw;
     _ = &lenore.DebugOverlay.init;
     _ = &lenore.DebugOverlay.draw;
+}
+
+test "the two-dimensional surface is compiled" {
+    _ = &lenore.Device2D.init;
+    _ = &lenore.Device2D.deinit;
+    _ = &lenore.Device2D.addDynamic;
+    _ = &lenore.Device2D.addImage;
+    _ = &lenore.Device2D.removeImage;
+    _ = &lenore.Device2D.openSystemFont;
+    _ = &lenore.Device2D.closeFont;
+    _ = &lenore.Device2D.shape;
+    _ = &lenore.Surface2D.init;
+    _ = &lenore.Surface2D.deinit;
+    _ = &lenore.Surface2D.resized;
+    _ = &lenore.Surface2D.dynamicHandle;
+    _ = &lenore.Surface2D.bindImage;
+    _ = &lenore.Surface2D.unbindImage;
+
+    // `frame` is generic over its drawing, so naming it compiles nothing. The
+    // inferred error set of a call forces the body to be analysed.
+    const Draw = struct {
+        fn draw(_: void, _: *lenore.Surface2D, _: *imui.Canvas) !void {}
+    };
+    var surface: lenore.Surface2D = undefined;
+    _ = @TypeOf(surface.frame({}, Draw.draw));
 }
