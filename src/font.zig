@@ -421,7 +421,7 @@ pub const Fonts = struct {
             .subpixel = subpixelFor(pixel_size),
             .antialias = rendering.antialias,
         });
-        self.entries[slot] = .{ .face = face, .owned = owned, .pixel_size = pixel_size, .live = true };
+        self.entries[slot] = .{ .face = face, .owned = owned, .pixel_size = face.pixel_size, .live = true };
         if (slot == self.count) self.count += 1;
         return slot;
     }
