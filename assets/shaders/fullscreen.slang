@@ -130,3 +130,24 @@ float4 bloomFragmentMain(Varying varying) : SV_Target
     const float3 glow = bloom_chain.Sample(varying.uv).rgb * post.bloom;
     return present(radiance + glow);
 }
+
+// The bloom chain laid over a two-dimensional application's picture, which is
+// display colour already and premultiplied: no exposure, no operator and no
+// encoding, because nothing under it is radiance.
+//
+// The glow adds to the colour and leaves the coverage as it was. Where the
+// picture is uncovered that writes colour with no alpha, which a compositor
+// blending premultiplied colour adds onto whatever is behind the surface
+// (wayland.xml, wl_buffer: alpha is premultiplied unless otherwise
+// specified), so the halo lights the desktop rather than darkening it.
+//
+// The sum is taken in display colour rather than linear light, so a halo is
+// brighter near its source than the same chain over radiance would be. It is
+// a look, and the intensity is what tunes it.
+[shader("fragment")]
+float4 overlayFragmentMain(Varying varying) : SV_Target
+{
+    const float4 picture = scene.Sample(varying.uv);
+    const float3 glow = bloom_chain.Sample(varying.uv).rgb * post.bloom;
+    return float4(picture.rgb + glow, picture.a);
+}

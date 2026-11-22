@@ -78,6 +78,16 @@ pub const SurfaceOptions = struct {
     // Nothing by default, so a transparent surface shows the desktop there.
     clear: [4]f32 = .{ 0, 0, 0, 0 },
     capacity: gpu.UiCapacity = .{},
+    // Light spilled around whatever is bright in the picture, by the bloom
+    // chain. Null draws the overlay straight into the presentable image, as
+    // without it nothing else is needed. With it the overlay goes through an
+    // image of its own, which costs that image and the chain, about one and
+    // two thirds of the surface's pixels at eight bytes each.
+    //
+    // The picture is display colour, so the threshold is in display colour
+    // where one is white (`gpu.OverlayGlow`). On a premultiplied surface the
+    // glow outside what was drawn reaches the desktop as added light.
+    glow: ?gpu.BloomSettings = null,
 };
 
 // Rows of a dynamic image, top first.
@@ -450,6 +460,8 @@ pub const Surface = struct {
     frame_index: usize,
     clear: [4]f32,
 
+    // Null when the options asked for no glow.
+    glow: ?gpu.OverlayGlow,
     ui_pass: gpu.UiPass,
     // The device's white image and glyph atlas as this surface's pass names
     // them.
@@ -510,6 +522,19 @@ pub const Surface = struct {
             created += 1;
         }
 
+        const swapchain_extent = self.swapchain.currentExtent();
+        self.glow = if (options.glow) |settings| try .init(
+            context,
+            &device.memory,
+            allocator,
+            .{ .width = swapchain_extent.width, .height = swapchain_extent.height },
+            self.swapchain.surface_format.format,
+            settings,
+            shaders.bloom,
+            shaders.overlay_glow,
+        ) else null;
+        errdefer if (self.glow) |*glow| glow.deinit();
+
         self.ui_pass = try .init(
             context,
             &device.memory,
@@ -517,7 +542,7 @@ pub const Surface = struct {
             frames_in_flight,
             options.capacity,
             shaders.ui,
-            self.swapchain.surface_format.format,
+            if (self.glow != null) gpu.overlay_glow_format else self.swapchain.surface_format.format,
         );
         errdefer self.ui_pass.deinit();
 
@@ -562,6 +587,7 @@ pub const Surface = struct {
         self.bound.deinit(device.allocator);
         for (self.dynamic_staging[0..device.dynamic_count]) |*staging| staging.deinit();
         self.ui_pass.deinit();
+        if (self.glow) |*glow| glow.deinit();
         for (self.frames) |slot| slot.deinit(context);
         self.swapchain.deinit();
         self.surface.deinit(context);
@@ -634,6 +660,10 @@ pub const Surface = struct {
             // (Vulkan specification, vkDestroySwapchainKHR).
             try device.waitIdle();
             try self.swapchain.recreate(self.pending_extent orelse self.swapchain.currentExtent());
+            if (self.glow) |*glow| {
+                const recreated = self.swapchain.currentExtent();
+                try glow.recreate(.{ .width = recreated.width, .height = recreated.height });
+            }
             self.stale = false;
         }
 
@@ -668,9 +698,15 @@ pub const Surface = struct {
             .view = image.view,
             .extent = .{ .width = target_extent.width, .height = target_extent.height },
         };
-        gpu.PostPass.beginCleared(device, commands, target, self.clear);
-        self.ui_pass.record(commands, self.frame_index, canvas.commands(), target.extent);
-        gpu.PostPass.end(device, commands, target);
+        if (self.glow) |*glow| {
+            glow.begin(commands, self.clear);
+            self.ui_pass.record(commands, self.frame_index, canvas.commands(), target.extent);
+            glow.end(commands, target);
+        } else {
+            gpu.PostPass.beginCleared(device, commands, target, self.clear);
+            self.ui_pass.record(commands, self.frame_index, canvas.commands(), target.extent);
+            gpu.PostPass.end(device, commands, target);
+        }
 
         try slot.submit(device, .{
             .wait = slot.image_acquired,
