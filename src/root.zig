@@ -99,6 +99,7 @@ pub const Device2D = surface2d.Device;
 pub const Device2DOptions = surface2d.DeviceOptions;
 pub const Surface2D = surface2d.Surface;
 pub const Surface2DOptions = surface2d.SurfaceOptions;
+pub const Surface2DTape = @import("lenore-gpu").OverlayGlowTape;
 pub const DynamicSource = surface2d.DynamicSource;
 pub const DynamicRows = surface2d.Rows;
 pub const DynamicImage = surface2d.DynamicImage;

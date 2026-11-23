@@ -405,9 +405,22 @@ test "the post push constants are what the fullscreen shader reads" {
     const parsed = try parse(arena.allocator(), reflectionFor("fullscreen"));
     const post = find(parsed.parameters, "post") orelse return error.MissingPostPushConstants;
     try testing.expectEqualStrings("pushConstantBuffer", post.binding.kind);
-    // The engine's own two floats, which the shader it ships reads. The rest of
-    // the range is a supplied shader's, and this one does not name it.
-    try expectMirrorsPart(gpu.PostPass.PushConstants, try block(post), &.{ "exposure", "bloom" });
+    // The engine's own floats, which the shader it ships reads. The rest of
+    // the range is a supplied shader's, but for the overlay composite's tape,
+    // which lies where an application's bytes start.
+    const contents = try block(post);
+    var own: std.ArrayList(Reflection.Parameter) = .empty;
+    for (contents.fields) |field| {
+        if (!std.mem.eql(u8, field.name, "tape")) {
+            try own.append(arena.allocator(), field);
+            continue;
+        }
+        try testing.expectEqual(@as(u32, gpu.postApplicationOffset), field.binding.offset);
+        try testing.expectEqual(@as(u32, @sizeOf(gpu.OverlayGlowTape)), field.binding.size);
+    }
+    var engine_part = contents.*;
+    engine_part.fields = own.items;
+    try expectMirrorsPart(gpu.PostPass.PushConstants, &engine_part, &.{ "exposure", "bloom" });
 
     var push_count: usize = 0;
     for (parsed.parameters) |parameter| {
