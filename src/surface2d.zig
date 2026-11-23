@@ -40,6 +40,12 @@ const frames_in_flight = 2;
 // frame in flight at the image's full size, so the bound is kept small.
 pub const max_dynamic_images = 4;
 
+// Rectangles a frame may keep out of its glow (`Surface.quiet`): a picker's
+// page of pictures and some to spare. Past it a rectangle glows as the rest.
+pub const max_quiet = 32;
+// Past any surface's side, and well inside an i32 either way.
+const quiet_reach: f32 = 1 << 24;
+
 // Every image here is RGBA8, one texel to a `u32`.
 const texel_bytes = 4;
 const texel_format: gpu.vk.Format = .r8g8b8a8_unorm;
@@ -86,8 +92,9 @@ pub const SurfaceOptions = struct {
     //
     // The picture is display colour, so the threshold is in display colour
     // where one is white (`gpu.OverlayGlow`). On a premultiplied surface the
-    // glow outside what was drawn reaches the desktop as added light.
-    glow: ?gpu.BloomSettings = null,
+    // glow outside what was drawn reaches the desktop as added light. The
+    // same pass draws scanlines, if they are asked for, over the result.
+    glow: ?gpu.OverlayGlowSettings = null,
 };
 
 // Rows of a dynamic image, top first.
@@ -462,6 +469,10 @@ pub const Surface = struct {
 
     // Null when the options asked for no glow.
     glow: ?gpu.OverlayGlow,
+    // This frame's rectangles that give no glow, in framebuffer pixels, as
+    // `quiet` added them; emptied as each frame starts.
+    quiet_rects: [max_quiet]gpu.vk.Rect2D,
+    quiet_count: usize,
     ui_pass: gpu.UiPass,
     // The device's white image and glyph atlas as this surface's pass names
     // them.
@@ -505,6 +516,7 @@ pub const Surface = struct {
         self.device = device;
         self.frame_index = 0;
         self.clear = options.clear;
+        self.quiet_count = 0;
         self.bound = .empty;
         self.stale = false;
         self.pending_extent = null;
@@ -648,6 +660,29 @@ pub const Surface = struct {
         if (self.device.uploadedOf(binding.id)) |uploaded| uploaded.bindings -= 1;
     }
 
+    // Keeps `rect` of the frame being drawn out of its glow, called from the
+    // `draw` of `frame`: a picture whose own bright pixels are not to light
+    // what is round them. In framebuffer pixels, as the canvas is; it lights
+    // nothing on a surface without glow. Light drawn over the picture inside
+    // it does not glow either, and its outermost couple of pixels still
+    // spill a little (`gpu.Bloom.BloomPass.record`). Past `max_quiet` in one
+    // frame a rectangle glows as the rest.
+    pub fn quiet(self: *Surface, rect: res.Rect) void {
+        if (self.glow == null or self.quiet_count == max_quiet) return;
+        // Clamped where an i32 and a u32 both hold the result; a NaN fails
+        // the comparison below.
+        const x0 = std.math.clamp(@round(rect.x), -quiet_reach, quiet_reach);
+        const y0 = std.math.clamp(@round(rect.y), -quiet_reach, quiet_reach);
+        const x1 = std.math.clamp(@round(rect.x + rect.width), -quiet_reach, quiet_reach);
+        const y1 = std.math.clamp(@round(rect.y + rect.height), -quiet_reach, quiet_reach);
+        if (!(x1 > x0 and y1 > y0)) return;
+        self.quiet_rects[self.quiet_count] = .{
+            .offset = .{ .x = @trunc(x0), .y = @trunc(y0) },
+            .extent = .{ .width = @trunc(x1 - x0), .height = @trunc(y1 - y0) },
+        };
+        self.quiet_count += 1;
+    }
+
     // Draws one frame. `draw` fills the canvas; everything it adds is in
     // framebuffer pixels with the origin at the top left.
     //
@@ -671,6 +706,7 @@ pub const Surface = struct {
         try slot.waitForGpu(device);
 
         const target_extent = self.swapchain.currentExtent();
+        self.quiet_count = 0;
         var canvas: imui.Canvas = try .init(self.ui_pass.storage(self.frame_index));
         try canvas.begin(.{
             .x = 0,
@@ -701,7 +737,7 @@ pub const Surface = struct {
         if (self.glow) |*glow| {
             glow.begin(commands, self.clear);
             self.ui_pass.record(commands, self.frame_index, canvas.commands(), target.extent);
-            glow.end(commands, target);
+            glow.end(commands, target, self.quiet_rects[0..self.quiet_count]);
         } else {
             gpu.PostPass.beginCleared(device, commands, target, self.clear);
             self.ui_pass.record(commands, self.frame_index, canvas.commands(), target.extent);
