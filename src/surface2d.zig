@@ -473,6 +473,8 @@ pub const Surface = struct {
     // `quiet` added them; emptied as each frame starts.
     quiet_rects: [max_quiet]gpu.vk.Rect2D,
     quiet_count: usize,
+    // How the glow's composite plays the frames (`play`); none at first.
+    tape: gpu.OverlayGlowTape = .{},
     ui_pass: gpu.UiPass,
     // The device's white image and glyph atlas as this surface's pass names
     // them.
@@ -683,6 +685,13 @@ pub const Surface = struct {
         self.quiet_count += 1;
     }
 
+    // Plays the frames from the next on as `tape` (`gpu.OverlayGlowTape`),
+    // until it is played otherwise; all zero plays them as drawn. It shows
+    // nothing on a surface without glow, whose frames skip the composite.
+    pub fn play(self: *Surface, tape: gpu.OverlayGlowTape) void {
+        self.tape = tape;
+    }
+
     // Draws one frame. `draw` fills the canvas; everything it adds is in
     // framebuffer pixels with the origin at the top left.
     //
@@ -737,7 +746,7 @@ pub const Surface = struct {
         if (self.glow) |*glow| {
             glow.begin(commands, self.clear);
             self.ui_pass.record(commands, self.frame_index, canvas.commands(), target.extent);
-            glow.end(commands, target, self.quiet_rects[0..self.quiet_count]);
+            glow.end(commands, target, self.quiet_rects[0..self.quiet_count], self.tape);
         } else {
             gpu.PostPass.beginCleared(device, commands, target, self.clear);
             self.ui_pass.record(commands, self.frame_index, canvas.commands(), target.extent);

@@ -45,6 +45,18 @@ struct PostPushConstants
     // and the reciprocal of the series the chain's upsample generates, so that
     // a window admitting one level fewer does not dim the glow.
     float bloom;
+
+    // The overlay composite's dark rows, one in every `scanline_period`
+    // pixels, each kept to `1 - scanline_depth` of its light. A period below
+    // two draws none. Zero on every other entry point, which reads neither.
+    float scanline_period;
+    float scanline_depth;
+
+    // The overlay composite's tape (`overlay_glow.Tape`): curve, chroma in
+    // pixels, noise, time in seconds. At offset 16, where an application's
+    // bytes start (`post.application_offset`); every other entry point leaves
+    // them to the application and does not read them.
+    float4 tape;
 };
 
 [[vk::push_constant]]
@@ -131,6 +143,22 @@ float4 bloomFragmentMain(Varying varying) : SV_Target
     return present(radiance + glow);
 }
 
+// How much light a row keeps under the scanlines. The last row of each period
+// is the dark one, so a period's first row is lit and the pattern starts at the
+// top edge with light. `position.y` lies inside the pixel's row, at its
+// centre or its edge, so its floor is the row either way.
+//
+// Over the sum and not the picture alone: the glow is striped with what it
+// comes from, as a screen's would be, and the coverage is left as it was, so a
+// dark row of a panel is darker and not more transparent.
+float scanline(float y)
+{
+    if (post.scanline_period < 2.0)
+        return 1.0;
+    const float row = fmod(floor(y), post.scanline_period);
+    return row >= post.scanline_period - 1.0 ? 1.0 - post.scanline_depth : 1.0;
+}
+
 // The bloom chain laid over a two-dimensional application's picture, which is
 // display colour already and premultiplied: no exposure, no operator and no
 // encoding, because nothing under it is radiance.
@@ -147,7 +175,68 @@ float4 bloomFragmentMain(Varying varying) : SV_Target
 [shader("fragment")]
 float4 overlayFragmentMain(Varying varying) : SV_Target
 {
+    if (any(post.tape.xyz > 0.0))
+        return played(varying);
     const float4 picture = scene.Sample(varying.uv);
     const float3 glow = bloom_chain.Sample(varying.uv).rgb * post.bloom;
-    return float4(picture.rgb + glow, picture.a);
+    return float4(scanline(varying.position.y) * (picture.rgb + glow), picture.a);
+}
+
+// From zero to one for a point, the same for the same point. Dave Hoskins,
+// "Hash without Sine" (2014), hash12.
+float hash(float2 p)
+{
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+// The picture and its glow at `uv`, red and blue `chroma` pixels apart.
+float4 composite(float2 uv, float chroma_uv)
+{
+    const float4 middle = scene.Sample(uv);
+    const float red = scene.Sample(uv + float2(chroma_uv, 0.0)).r;
+    const float blue = scene.Sample(uv - float2(chroma_uv, 0.0)).b;
+    const float3 glow = bloom_chain.Sample(uv).rgb * post.bloom;
+    return float4(float3(red, middle.g, blue) + glow, middle.a);
+}
+
+// The overlay composite as worn tape on a curved tube plays it
+// (`overlay_glow.Tape`).
+float4 played(Varying varying)
+{
+    const float curve = post.tape.x;
+    const float chroma = post.tape.y;
+    const float noise = post.tape.z;
+    const float time = post.tape.w;
+    float2 size;
+    scene.GetDimensions(size.x, size.y);
+
+    // Each point is read from further out the further it is from the middle,
+    // so the picture bows and its corners, read from past its edge, go.
+    float2 centred = varying.uv * 2.0 - 1.0;
+    centred *= 1.0 + curve * dot(centred, centred);
+    float2 uv = centred * 0.5 + 0.5;
+    if (any(uv < 0.0) || any(uv > 1.0))
+        return float4(0.0, 0.0, 0.0, 1.0);
+
+    // Pairs of rows shaken sideways, a few at a time and more with more
+    // noise, changing thirty times a second; and a band rolling down that
+    // drags what it crosses.
+    const float row = floor(uv.y * size.y * 0.5);
+    const float frame = floor(time * 30.0);
+    float shift = 0.0;
+    if (hash(float2(row, frame)) > 1.0 - noise * 0.35)
+        shift += (hash(float2(frame, row)) - 0.5) * noise * 24.0;
+    const float band = abs(uv.y - frac(time * 0.45));
+    const float in_band = saturate(1.0 - band / 0.05);
+    shift += in_band * noise * 14.0;
+    uv.x += shift / size.x;
+
+    float4 picture = composite(uv, chroma / size.x);
+    // Grain over what is drawn, brighter in the band; none where nothing is,
+    // so it does not light what lies behind the surface.
+    const float grain = (hash(varying.position.xy + frame * 17.0) - 0.5) * noise * (0.35 + in_band * 0.5);
+    picture.rgb += grain * picture.a;
+    return float4(scanline(varying.position.y) * max(picture.rgb, 0.0), picture.a);
 }
