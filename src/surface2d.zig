@@ -101,6 +101,11 @@ pub const SurfaceOptions = struct {
 pub const Rows = struct {
     first: u32,
     count: u32,
+
+    // The rows a box of written texels lies in.
+    pub fn of(box: res.Box) Rows {
+        return .{ .first = box.y, .count = box.height };
+    }
 };
 
 // An image whose texels live in host memory and change while it is drawn: a
@@ -443,8 +448,7 @@ pub const Device = struct {
 
 fn takeGlyphRows(context: *anyopaque) ?Rows {
     const fonts: *font.Fonts = @ptrCast(@alignCast(context));
-    const box = fonts.takeDirty() orelse return null;
-    return .{ .first = box.y, .count = box.height };
+    return .of(fonts.takeDirty() orelse return null);
 }
 
 fn glyphPixels(context: *const anyopaque) []const u8 {
