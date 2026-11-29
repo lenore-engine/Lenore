@@ -37,6 +37,16 @@ Sampler2D scene;
 [[vk::binding(1, 0)]]
 Sampler2D bloom_chain;
 
+// `overlay_glow.Tape`, whose layout it mirrors.
+struct OverlayTape
+{
+    float curve;
+    float chroma;
+    float noise;
+    float time;
+    float tear;
+};
+
 struct PostPushConstants
 {
     float exposure;
@@ -52,11 +62,10 @@ struct PostPushConstants
     float scanline_period;
     float scanline_depth;
 
-    // The overlay composite's tape (`overlay_glow.Tape`): curve, chroma in
-    // pixels, noise, time in seconds. At offset 16, where an application's
+    // The overlay composite's tape. At offset 16, where an application's
     // bytes start (`post.application_offset`); every other entry point leaves
     // them to the application and does not read them.
-    float4 tape;
+    OverlayTape tape;
 };
 
 [[vk::push_constant]]
@@ -175,7 +184,7 @@ float scanline(float y)
 [shader("fragment")]
 float4 overlayFragmentMain(Varying varying) : SV_Target
 {
-    if (any(post.tape.xyz > 0.0))
+    if (post.tape.curve > 0.0 || post.tape.chroma > 0.0 || post.tape.noise > 0.0 || post.tape.tear > 0.0)
         return played(varying);
     const float4 picture = scene.Sample(varying.uv);
     const float3 glow = bloom_chain.Sample(varying.uv).rgb * post.bloom;
@@ -201,14 +210,33 @@ float4 composite(float2 uv, float chroma_uv)
     return float4(float3(red, middle.g, blue) + glow, middle.a);
 }
 
+// How far, in pixels, the chunk of the picture holding row `y` is torn
+// sideways. Cells of rows, each cut in two at a height of its own, so chunks
+// differ in height and a third of them are out of place; and thin slices over
+// them, fewer and shifted less. A new tear twenty times a second.
+float torn(float y, float time)
+{
+    const float step = floor(time * 20.0);
+    const float cell = floor(y / 36.0);
+    const float cut = hash(float2(cell + 19.0, step)) * 36.0;
+    const float chunk = cell * 2.0 + (y - cell * 36.0 > cut ? 1.0 : 0.0);
+    float shift = 0.0;
+    if (hash(float2(chunk, step)) < 0.33)
+        shift += (hash(float2(step, chunk + 7.0)) - 0.5) * 2.0;
+    const float slice = floor(y / 4.0);
+    if (hash(float2(slice + 41.0, step)) < 0.1)
+        shift += (hash(float2(step, slice + 3.0)) - 0.5) * 0.7;
+    return round(shift * post.tape.tear);
+}
+
 // The overlay composite as worn tape on a curved tube plays it
 // (`overlay_glow.Tape`).
 float4 played(Varying varying)
 {
-    const float curve = post.tape.x;
-    const float chroma = post.tape.y;
-    const float noise = post.tape.z;
-    const float time = post.tape.w;
+    const float curve = post.tape.curve;
+    const float chroma = post.tape.chroma;
+    const float noise = post.tape.noise;
+    const float time = post.tape.time;
     float2 size;
     scene.GetDimensions(size.x, size.y);
 
@@ -231,7 +259,13 @@ float4 played(Varying varying)
     const float band = abs(uv.y - frac(time * 0.45));
     const float in_band = saturate(1.0 - band / 0.05);
     shift += in_band * noise * 14.0;
+    if (post.tape.tear > 0.0)
+        shift += torn(uv.y * size.y, time);
     uv.x += shift / size.x;
+    // A chunk torn past the edge leaves nothing behind, not the edge's pixels
+    // drawn out.
+    if (post.tape.tear > 0.0 && (uv.x < 0.0 || uv.x > 1.0))
+        return float4(0.0);
 
     float4 picture = composite(uv, chroma / size.x);
     // Grain over what is drawn, brighter in the band; none where nothing is,
