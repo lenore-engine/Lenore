@@ -34,7 +34,7 @@ comptime {
 // out of this list and still named by a material stops the load with
 // `TextureNotUploaded` rather than binding a fallback, so the two lists
 // disagreeing is loud rather than silent.
-pub const decoded_slots = [_]gpu.MaterialSlot{
+pub const decoded_slots = [_]gpu.upload.MaterialSlot{
     .base_colour,
     .metallic_roughness,
     .normal,
@@ -278,8 +278,8 @@ const DecodeQueue = struct {
 pub const ImageLoader = struct {
     // Parallel to model.images. A slot present in `uses` gets an upload, and the
     // resident image it produced lands in `bound` under the same slot.
-    uses: []std.EnumSet(gpu.MaterialSlot),
-    bound: []std.EnumArray(gpu.MaterialSlot, ?gpu.ResidentTexture),
+    uses: []std.EnumSet(gpu.upload.MaterialSlot),
+    bound: []std.EnumArray(gpu.upload.MaterialSlot, ?gpu.texture_cache.Resident),
     // Put in front of every image key this loader hands the texture cache, and
     // empty for none. Borrowed; read only while `load` runs.
     //
@@ -298,12 +298,12 @@ pub const ImageLoader = struct {
         model: *const gltf.importer.Model,
         namespace: []const u8,
     ) !ImageLoader {
-        const uses = try allocator.alloc(std.EnumSet(gpu.MaterialSlot), model.images.len);
+        const uses = try allocator.alloc(std.EnumSet(gpu.upload.MaterialSlot), model.images.len);
         errdefer allocator.free(uses);
         @memset(uses, .empty);
 
         const bound = try allocator.alloc(
-            std.EnumArray(gpu.MaterialSlot, ?gpu.ResidentTexture),
+            std.EnumArray(gpu.upload.MaterialSlot, ?gpu.texture_cache.Resident),
             model.images.len,
         );
         errdefer allocator.free(bound);
@@ -340,7 +340,7 @@ pub const ImageLoader = struct {
         allocator: Allocator,
         io: std.Io,
         clock: platform.Clock,
-        batch: *gpu.UploadBatch,
+        batch: *gpu.upload.Batch,
         model: *const gltf.importer.Model,
         report: *Report,
     ) !void {
@@ -363,7 +363,7 @@ pub const ImageLoader = struct {
             // Where such bytes come from is not decided here. They are whatever
             // the caller put in the model, which is what lets a converted asset
             // tree and a source one go through the same load.
-            if (gpu.isKtx2(bytes)) {
+            if (gpu.ktx2.isKtx2(bytes)) {
                 try self.uploadResident(allocator, index, bytes, batch, model, report);
                 continue;
             }
@@ -391,7 +391,7 @@ pub const ImageLoader = struct {
         allocator: Allocator,
         index: usize,
         bytes: []const u8,
-        batch: *gpu.UploadBatch,
+        batch: *gpu.upload.Batch,
         model: *const gltf.importer.Model,
         report: *Report,
     ) !void {
@@ -402,7 +402,7 @@ pub const ImageLoader = struct {
 
         const key = try self.cacheKey(allocator, model, index);
         defer if (self.namespace.len > 0) allocator.free(key);
-        const request: gpu.TextureRequest = .{
+        const request: gpu.upload.TextureRequest = .{
             .key = key,
             .source = .{ .ktx2 = bytes },
         };
@@ -421,7 +421,7 @@ pub const ImageLoader = struct {
         self: *ImageLoader,
         allocator: Allocator,
         queue: *DecodeQueue,
-        batch: *gpu.UploadBatch,
+        batch: *gpu.upload.Batch,
         model: *const gltf.importer.Model,
         report: *Report,
     ) !void {
@@ -458,7 +458,7 @@ pub const ImageLoader = struct {
 
         const key = try self.cacheKey(allocator, model, index);
         defer if (self.namespace.len > 0) allocator.free(key);
-        const request: gpu.TextureRequest = .{
+        const request: gpu.upload.TextureRequest = .{
             .key = key,
             .source = .{ .raw = .{
                 .width = produced.image.cols,
@@ -496,8 +496,8 @@ pub const ImageLoader = struct {
         self: *const ImageLoader,
         model: *const gltf.importer.Model,
         reference: anytype,
-        which: gpu.MaterialSlot,
-    ) !?gpu.TextureSlot {
+        which: gpu.upload.MaterialSlot,
+    ) !?gpu.upload.TextureSlot {
         const key = reference.path orelse return null;
         const index = try imageIndex(model, key);
         const held = self.bound[index].get(which) orelse return error.TextureNotUploaded;
@@ -509,7 +509,7 @@ pub const ImageLoader = struct {
         self: *const ImageLoader,
         model: *const gltf.importer.Model,
         material: *const res.MaterialInfo,
-    ) !gpu.TextureSetRequest {
+    ) !gpu.upload.TextureSetRequest {
         return .{
             .base_colour = try self.slot(model, material.textures.base_colour, .base_colour),
             .metallic_roughness = try self.slot(

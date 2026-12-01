@@ -150,7 +150,7 @@ test "a slot whose image was never uploaded is refused rather than left neutral"
     // A slot the material leaves empty is null rather than an error: that is a
     // material falling back to its factors, which is a legitimate asset.
     try testing.expectEqual(
-        @as(?gpu.TextureSlot, null),
+        @as(?gpu.upload.TextureSlot, null),
         try loader.slot(&model, materials[0].textures.normal, .normal),
     );
 }
@@ -181,7 +181,7 @@ test "a report with a record for every image and none decoded is empty, not wron
 test "a report sized for the wrong document is refused before the device is touched" {
     // The guard returns before the batch, the clock and the Io are read, which
     // is what makes undefined ones safe here and is the property under test.
-    var batch: gpu.UploadBatch = undefined;
+    var batch: gpu.upload.Batch = undefined;
     var images = [_]gltf.importer.Image{ image("a"), image("b") };
     var materials = [_]res.MaterialInfo{material(.{})};
     const model = modelWith(&images, &materials);

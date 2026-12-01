@@ -43,9 +43,9 @@ pub const BatchError = error{
 pub fn recordBatches(
     batches: []const RecordPlan.Batch,
     ordered: []const u32,
-    sources: []const ?gpu.MeshVertexSource,
-    destination: []gpu.RecordBatch,
-) BatchError![]gpu.RecordBatch {
+    sources: []const ?gpu.mesh.VertexSource,
+    destination: []gpu.renderer.RecordBatch,
+) BatchError![]gpu.renderer.RecordBatch {
     if (destination.len < batches.len) return error.BatchDestinationTooSmall;
 
     for (batches, destination[0..batches.len]) |batch, *record| {
@@ -97,10 +97,10 @@ pub const VertexSourceError = error{VertexSourceCountMismatch};
 // A morphed mesh reads the slot the prepass is about to write for `frame`, and
 // every other one reads its own buffer, which `RecordBatch` spells as null.
 pub fn fillVertexSources(
-    pass: *const gpu.MorphPass,
+    pass: *const gpu.morph.MorphPass,
     registrations: []const ?u32,
     frame: usize,
-    destination: []?gpu.MeshVertexSource,
+    destination: []?gpu.mesh.VertexSource,
 ) VertexSourceError!void {
     if (registrations.len != destination.len) return error.VertexSourceCountMismatch;
     for (registrations, destination) |registration, *source| {
@@ -146,9 +146,9 @@ pub fn sceneLight(entry: gltf.importer.Light) scene.LightError!scene.Light {
 // A scene light in the layout the shader reads. The two types are separate
 // because `lenore-gpu` does not know `lenore-scene`, which is what keeps a
 // device layout out of the module that has no device in it.
-pub fn packLight(light: scene.Light) gpu.LightUniform {
+pub fn packLight(light: scene.Light) gpu.uniforms.Light {
     const colour = [3]f32{ light.colour[0], light.colour[1], light.colour[2] };
-    var uniform: gpu.LightUniform = switch (light.kind) {
+    var uniform: gpu.uniforms.Light = switch (light.kind) {
         .directional => |direction| .directional(colour, light.intensity, .{
             direction[0], direction[1], direction[2],
         }),
@@ -176,8 +176,8 @@ pub fn packLight(light: scene.Light) gpu.LightUniform {
 // against the length it passed in.
 pub fn packDocumentLights(
     document_lights: []const gltf.importer.Light,
-    out: *[gpu.max_lights]gpu.LightUniform,
-) []const gpu.LightUniform {
+    out: *[gpu.uniforms.max_lights]gpu.uniforms.Light,
+) []const gpu.uniforms.Light {
     var count: usize = 0;
     for (document_lights, 0..) |entry, index| {
         if (count == out.len) break;
@@ -342,6 +342,8 @@ pub const UiEvents = struct {
                     .y = -wheel.line_delta[1] * wheel_step * ratio.y,
                 } };
             },
+            // No widget zooms or turns.
+            .pinch => return null,
         }
     }
 

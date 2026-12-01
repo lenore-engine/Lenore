@@ -25,7 +25,7 @@ const tolerance: f32 = 0.03;
 fn direction(index: usize) ![3]f32 {
     const x = index % side;
     const y = (index / side) % side;
-    return gpu.cubeDirection(@intCast(index / (side * side)), .{
+    return gpu.atmosphere.cubeDirection(@intCast(index / (side * side)), .{
         (@as(f32, @floatFromInt(x)) + 0.5) / side,
         (@as(f32, @floatFromInt(y)) + 0.5) / side,
     });
@@ -134,5 +134,5 @@ pub fn main() !void {
     }
     std.debug.print("max relative error={d:.5}; tolerance={d:.5}\n", .{ maximum, tolerance });
     if (maximum > tolerance) return error.SkyMismatch;
-    if (gpu.validationErrorCount() != 0) return error.ValidationErrors;
+    if (gpu.context.validationErrorCount() != 0) return error.ValidationErrors;
 }

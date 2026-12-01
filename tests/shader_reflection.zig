@@ -122,7 +122,7 @@ fn reflectionFor(name: []const u8) []const u8 {
 // renderer resolves it. A literal would agree with the table by being copied
 // from it, which is the one way this cannot be wrong.
 fn sceneVertexName(streams: res.VertexStreams) [*:0]const u8 {
-    const index = gpu.sceneVariantIndex(gpu.sceneVariantFor(streams));
+    const index = gpu.renderer.sceneVariantIndex(gpu.renderer.sceneVariantFor(streams));
     return lenore.Shaders.scene.vertex_entry[index];
 }
 
@@ -233,7 +233,7 @@ test "the camera block is what the shaders read, field by field" {
     for ([_][]const u8{ "scene", "sky" }) |module| {
         const parsed = try parse(arena.allocator(), reflectionFor(module));
         const camera = find(parsed.parameters, "camera") orelse return error.MissingCameraBlock;
-        try expectMirrors(gpu.CameraUniform, try block(camera));
+        try expectMirrors(gpu.uniforms.Camera, try block(camera));
     }
 }
 
@@ -251,9 +251,9 @@ test "the background samples the cube the surfaces reflect" {
 
     // The slot comes from the environment's own list, which is where the scene
     // set's layout is built from as well.
-    try testing.expectEqual(@as(u32, gpu.scene_set_index), ggx.binding.space);
-    try testing.expectEqual(gpu.environment_bindings[1].slot, ggx.binding.index);
-    try testing.expectEqual(gpu.environment_bindings[1].kind, try descriptorTypeOf(ggx));
+    try testing.expectEqual(@as(u32, gpu.renderer.scene_set_index), ggx.binding.space);
+    try testing.expectEqual(gpu.environment.bindings[1].slot, ggx.binding.index);
+    try testing.expectEqual(gpu.environment.bindings[1].kind, try descriptorTypeOf(ggx));
     try testing.expectEqualStrings("textureCube", ggx.type.baseShape);
 
     // The camera and the lights out of the frame set, at the slots the frame
@@ -263,21 +263,21 @@ test "the background samples the cube the surfaces reflect" {
     // material set's slot zero it would read an image where it expects a
     // buffer.
     const camera = find(parsed.parameters, "camera") orelse return error.MissingCameraBlock;
-    try testing.expectEqual(@as(u32, gpu.frame_set_index), camera.binding.space);
-    try testing.expectEqual(gpu.FrameSetBindings[0].slot, camera.binding.index);
+    try testing.expectEqual(@as(u32, gpu.renderer.frame_set_index), camera.binding.space);
+    try testing.expectEqual(gpu.frame_set.bindings[0].slot, camera.binding.index);
     const lights = find(parsed.parameters, "lights") orelse return error.MissingLightsBlock;
-    try testing.expectEqual(@as(u32, gpu.frame_set_index), lights.binding.space);
-    try testing.expectEqual(gpu.FrameSetBindings[2].slot, lights.binding.index);
+    try testing.expectEqual(@as(u32, gpu.renderer.frame_set_index), lights.binding.space);
+    try testing.expectEqual(gpu.frame_set.bindings[2].slot, lights.binding.index);
 
     // The cloud pass's result, which the scene set holds beside the cube.
     const layer = find(parsed.parameters, "cloud_layer") orelse return error.MissingCloudLayer;
-    try testing.expectEqual(@as(u32, gpu.scene_set_index), layer.binding.space);
-    try testing.expectEqual(gpu.CloudPass.scene_bindings[0].slot, layer.binding.index);
-    try testing.expectEqual(gpu.CloudPass.scene_bindings[0].kind, try descriptorTypeOf(layer));
+    try testing.expectEqual(@as(u32, gpu.renderer.scene_set_index), layer.binding.space);
+    try testing.expectEqual(gpu.clouds.scene_bindings[0].slot, layer.binding.index);
+    try testing.expectEqual(gpu.clouds.scene_bindings[0].kind, try descriptorTypeOf(layer));
     try testing.expectEqualStrings("texture2D", layer.type.baseShape);
-    for (gpu.high_cloud_map_bindings) |binding| {
+    for (gpu.cloud_map.high_bindings) |binding| {
         const high = find(parsed.parameters, binding.name) orelse return error.MissingHighCloudTexture;
-        try testing.expectEqual(@as(u32, gpu.scene_set_index), high.binding.space);
+        try testing.expectEqual(@as(u32, gpu.renderer.scene_set_index), high.binding.space);
         try testing.expectEqual(binding.slot, high.binding.index);
         try testing.expectEqual(binding.kind, try descriptorTypeOf(high));
         try testing.expectEqualStrings("texture2D", high.type.baseShape);
@@ -296,23 +296,23 @@ test "the lights block is what the shaders read, field by field" {
         const parsed = try parse(arena.allocator(), reflectionFor(module));
         const lights = find(parsed.parameters, "lights") orelse return error.MissingLightsBlock;
         const contents = try block(lights);
-        try expectMirrors(gpu.LightsUniform, contents);
+        try expectMirrors(gpu.uniforms.Lights, contents);
         const local = find(contents.fields, "local_shadow") orelse return error.MissingLocalShadow;
-        try expectMirrors(gpu.LocalShadowUniform, &local.type);
+        try expectMirrors(gpu.uniforms.LocalShadow, &local.type);
         const ambient = find(contents.fields, "ambient") orelse return error.MissingAmbient;
-        try expectMirrors(gpu.AmbientUniform, &ambient.type);
+        try expectMirrors(gpu.uniforms.Ambient, &ambient.type);
         const stars = find(contents.fields, "stars") orelse return error.MissingStars;
-        try expectMirrors(gpu.Stars, &stars.type);
+        try expectMirrors(gpu.uniforms.Stars, &stars.type);
         const moon = find(contents.fields, "moon") orelse return error.MissingMoon;
-        try expectMirrors(gpu.Moon, &moon.type);
+        try expectMirrors(gpu.uniforms.Moon, &moon.type);
         const high = find(contents.fields, "high_clouds") orelse return error.MissingHighClouds;
-        try expectMirrors(gpu.HighClouds, &high.type);
+        try expectMirrors(gpu.uniforms.HighClouds, &high.type);
         const occlusion = find(contents.fields, "box_occlusion") orelse return error.MissingBoxOcclusion;
-        try expectMirrors(gpu.BoxOcclusionParams, &occlusion.type);
+        try expectMirrors(gpu.uniforms.BoxOcclusionParams, &occlusion.type);
         const boxes = find(contents.fields, "occluders") orelse return error.MissingOccluders;
-        try testing.expectEqual(gpu.max_occluders, boxes.type.elementCount);
-        try testing.expectEqual(@sizeOf(gpu.OccluderBox), boxes.binding.elementStride);
-        try expectMirrors(gpu.OccluderBox, boxes.type.elementType orelse return error.MissingOccluderType);
+        try testing.expectEqual(gpu.uniforms.max_occluders, boxes.type.elementCount);
+        try testing.expectEqual(@sizeOf(gpu.uniforms.OccluderBox), boxes.binding.elementStride);
+        try expectMirrors(gpu.uniforms.OccluderBox, boxes.type.elementType orelse return error.MissingOccluderType);
     }
 }
 
@@ -325,7 +325,7 @@ test "the sun shadow block is what the main pass reads, field by field" {
 
     const scene = try parse(arena.allocator(), reflectionFor("scene"));
     const in_scene = find(scene.parameters, "sun_shadow") orelse return error.MissingSunShadowBlock;
-    try expectMirrors(gpu.SunShadowUniform, try block(in_scene));
+    try expectMirrors(gpu.uniforms.SunShadow, try block(in_scene));
 }
 
 // The bake reads the instance ring the main pass reads, at the same slot in the
@@ -339,18 +339,18 @@ test "the bake reads the frame rings the main pass writes" {
     const parsed = try parse(arena.allocator(), reflectionFor("shadow"));
 
     const instances = find(parsed.parameters, "instances") orelse return error.MissingInstances;
-    try testing.expectEqual(@as(u32, gpu.frame_set_index), instances.binding.space);
+    try testing.expectEqual(@as(u32, gpu.renderer.frame_set_index), instances.binding.space);
     const element = instances.type.resultType orelse return error.NotAStructuredBuffer;
-    try expectMirrors(gpu.Instance, element);
+    try expectMirrors(gpu.frame_set.Instance, element);
 
     const joints = find(parsed.parameters, "joints") orelse return error.MissingJoints;
-    try testing.expectEqual(@as(u32, gpu.frame_set_index), joints.binding.space);
+    try testing.expectEqual(@as(u32, gpu.renderer.frame_set_index), joints.binding.space);
 
     // Every slot it reads out of set zero is one the frame set declares. The
     // bake binds that set with the same dynamic offsets the main pass does, so a
     // slot the table does not carry would take another ring's offset.
     for ([_]Reflection.Parameter{ instances, joints }) |parameter| {
-        _ = for (gpu.FrameSetBindings) |binding| {
+        _ = for (gpu.frame_set.bindings) |binding| {
             if (binding.slot == parameter.binding.index) break binding;
         } else return error.BindingNotDeclared;
     }
@@ -359,9 +359,9 @@ test "the bake reads the frame rings the main pass writes" {
     // texture set, at the slot that set puts the base colour in.
     const base_colour = find(parsed.parameters, "base_colour") orelse
         return error.MissingBaseColourTexture;
-    try testing.expectEqual(@as(u32, gpu.material_set_index), base_colour.binding.space);
+    try testing.expectEqual(@as(u32, gpu.renderer.material_set_index), base_colour.binding.space);
     try testing.expectEqual(
-        @as(u32, gpu.RendererMaterialBindings[0].slot),
+        @as(u32, gpu.renderer.material_bindings[0].slot),
         base_colour.binding.index,
     );
 
@@ -370,10 +370,10 @@ test "the bake reads the frame rings the main pass writes" {
     // out of it would be read from a set nothing binds.
     for (parsed.parameters) |parameter| {
         if (std.mem.eql(u8, parameter.binding.kind, "pushConstantBuffer")) continue;
-        try testing.expect(parameter.binding.space != gpu.scene_set_index);
+        try testing.expect(parameter.binding.space != gpu.renderer.scene_set_index);
         // And nothing out of the map's own set, which is the whole point of it
         // being separate: the bake must not have the image it writes bound.
-        try testing.expect(parameter.binding.space != gpu.shadow_set_index);
+        try testing.expect(parameter.binding.space != gpu.renderer.shadow_set_index);
     }
 }
 
@@ -389,13 +389,13 @@ test "the bake's matrix and cutoff are pushed, field by field" {
     const bake = find(parsed.parameters, "bake") orelse return error.MissingBakePushConstants;
     try testing.expectEqualStrings("pushConstantBuffer", bake.binding.kind);
     const contents = try block(bake);
-    try expectMirrors(gpu.Shadow.PushConstants, contents);
+    try expectMirrors(gpu.shadow.PushConstants, contents);
     try testing.expectEqual(
-        @as(u32, @sizeOf(gpu.Shadow.PushConstants)),
+        @as(u32, @sizeOf(gpu.shadow.PushConstants)),
         try uniformSize(contents),
     );
     const mask = find(contents.fields, "mask") orelse return error.MissingField;
-    try expectMirrors(gpu.Shadow.Mask, &mask.type);
+    try expectMirrors(gpu.shadow.Mask, &mask.type);
 }
 
 test "the post push constants are what the fullscreen shader reads" {
@@ -415,12 +415,12 @@ test "the post push constants are what the fullscreen shader reads" {
             try own.append(arena.allocator(), field);
             continue;
         }
-        try testing.expectEqual(@as(u32, gpu.postApplicationOffset), field.binding.offset);
-        try testing.expectEqual(@as(u32, @sizeOf(gpu.OverlayGlowTape)), field.binding.size);
+        try testing.expectEqual(@as(u32, gpu.post.application_offset), field.binding.offset);
+        try testing.expectEqual(@as(u32, @sizeOf(gpu.overlay_glow.Tape)), field.binding.size);
     }
     var engine_part = contents.*;
     engine_part.fields = own.items;
-    try expectMirrorsPart(gpu.PostPass.PushConstants, &engine_part, &.{ "exposure", "bloom" });
+    try expectMirrorsPart(gpu.post.PushConstants, &engine_part, &.{ "exposure", "bloom" });
 
     var push_count: usize = 0;
     for (parsed.parameters) |parameter| {
@@ -436,18 +436,18 @@ test "the bloom chain's push block is what its shader reads, field by field" {
     const parsed = try parse(arena.allocator(), reflectionFor("bloom"));
     const push = find(parsed.parameters, "bloom") orelse return error.MissingBloomPushConstants;
     try testing.expectEqualStrings("pushConstantBuffer", push.binding.kind);
-    try expectMirrors(gpu.Bloom.PushConstants, try block(push));
+    try expectMirrors(gpu.bloom.PushConstants, try block(push));
 
     // The compiler's own length, which is what the pipeline layout's range has
     // to cover: a mirror shorter than the block leaves the fields past it
     // unwritten, and the shader reads whatever the command buffer held there.
     try testing.expectEqual(
-        @as(u32, @sizeOf(gpu.Bloom.PushConstants)),
+        @as(u32, @sizeOf(gpu.bloom.PushConstants)),
         try uniformSize(try block(push)),
     );
     try testing.expectEqual(
-        @as(u32, @sizeOf(gpu.Bloom.PushConstants)),
-        gpu.bloomPushConstantRange.size,
+        @as(u32, @sizeOf(gpu.bloom.PushConstants)),
+        gpu.bloom.push_constant_range.size,
     );
 }
 
@@ -462,7 +462,7 @@ test "the bloom chain declares one source, in the space and slot the host binds"
     // check that only finds a parameter named `source` passes while it sits in
     // a set nothing binds.
     try testing.expectEqual(@as(u32, 0), source.binding.space);
-    try testing.expectEqual(@as(u32, gpu.bloom_bindings[0].slot), source.binding.index);
+    try testing.expectEqual(@as(u32, gpu.bloom.bindings[0].slot), source.binding.index);
 
     // Nothing else out of any set. The chain's whole interface is one source
     // and one push block, which is what lets one pipeline layout serve both
@@ -481,11 +481,11 @@ test "the post pass reads the chain out of its own set, beside the target" {
 
     const scene = find(parsed.parameters, "scene") orelse return error.MissingSceneTexture;
     try testing.expectEqual(@as(u32, 0), scene.binding.space);
-    try testing.expectEqual(@as(u32, gpu.PostBindings[0].slot), scene.binding.index);
+    try testing.expectEqual(@as(u32, gpu.post.bindings[0].slot), scene.binding.index);
 
     const chain = find(parsed.parameters, "bloom_chain") orelse return error.MissingBloomChain;
     try testing.expectEqual(@as(u32, 0), chain.binding.space);
-    try testing.expectEqual(@as(u32, gpu.PostBindings[1].slot), chain.binding.index);
+    try testing.expectEqual(@as(u32, gpu.post.bindings[1].slot), chain.binding.index);
 }
 
 test "the post pass has one composite that reads the chain and one that cannot" {
@@ -519,13 +519,13 @@ test "a light is the element the shader's array steps through" {
     // than the shader's element still fits inside the block, and every light
     // after the first is then read from the wrong offset.
     try testing.expectEqual(
-        @as(u32, @intCast(@sizeOf(gpu.LightUniform))),
+        @as(u32, @intCast(@sizeOf(gpu.uniforms.Light))),
         array.binding.elementStride,
     );
-    try testing.expectEqual(@as(u32, gpu.max_lights), array.type.elementCount);
+    try testing.expectEqual(@as(u32, gpu.uniforms.max_lights), array.type.elementCount);
 
     const element = array.type.elementType orelse return error.NotAnArray;
-    try expectMirrors(gpu.LightUniform, element);
+    try expectMirrors(gpu.uniforms.Light, element);
 }
 
 test "the descriptor sets are split by how often they are written" {
@@ -554,102 +554,102 @@ test "the descriptor sets are split by how often they are written" {
     const occlusion_texture = find(parsed.parameters, "occlusion_texture") orelse
         return error.MissingOcclusionTexture;
 
-    try testing.expectEqual(@as(u32, gpu.frame_set_index), camera.binding.space);
+    try testing.expectEqual(@as(u32, gpu.renderer.frame_set_index), camera.binding.space);
     try testing.expectEqual(@as(u32, 0), camera.binding.index);
-    try testing.expectEqual(@as(u32, gpu.frame_set_index), instances.binding.space);
+    try testing.expectEqual(@as(u32, gpu.renderer.frame_set_index), instances.binding.space);
     try testing.expectEqual(@as(u32, 1), instances.binding.index);
-    try testing.expectEqual(@as(u32, gpu.scene_set_index), materials.binding.space);
-    try testing.expectEqual(@as(u32, gpu.MaterialArrayBindings[0].slot), materials.binding.index);
-    try testing.expectEqual(@as(u32, gpu.scene_set_index), lightmap.binding.space);
-    try testing.expectEqual(@as(u32, gpu.lightmap_bindings[0].slot), lightmap.binding.index);
-    try testing.expectEqual(@as(u32, gpu.scene_set_index), lightmap_direction.binding.space);
+    try testing.expectEqual(@as(u32, gpu.renderer.scene_set_index), materials.binding.space);
+    try testing.expectEqual(@as(u32, gpu.materials.bindings[0].slot), materials.binding.index);
+    try testing.expectEqual(@as(u32, gpu.renderer.scene_set_index), lightmap.binding.space);
+    try testing.expectEqual(@as(u32, gpu.lightmap.bindings[0].slot), lightmap.binding.index);
+    try testing.expectEqual(@as(u32, gpu.renderer.scene_set_index), lightmap_direction.binding.space);
     try testing.expectEqual(
-        @as(u32, gpu.lightmap_bindings[1].slot),
+        @as(u32, gpu.lightmap.bindings[1].slot),
         lightmap_direction.binding.index,
     );
-    try testing.expectEqual(@as(u32, gpu.material_set_index), base_colour.binding.space);
-    try testing.expectEqual(@as(u32, gpu.RendererMaterialBindings[0].slot), base_colour.binding.index);
-    try testing.expectEqual(@as(u32, gpu.material_set_index), metallic_roughness.binding.space);
+    try testing.expectEqual(@as(u32, gpu.renderer.material_set_index), base_colour.binding.space);
+    try testing.expectEqual(@as(u32, gpu.renderer.material_bindings[0].slot), base_colour.binding.index);
+    try testing.expectEqual(@as(u32, gpu.renderer.material_set_index), metallic_roughness.binding.space);
     try testing.expectEqual(
-        @as(u32, gpu.RendererMaterialBindings[1].slot),
+        @as(u32, gpu.renderer.material_bindings[1].slot),
         metallic_roughness.binding.index,
     );
-    try testing.expectEqual(@as(u32, gpu.material_set_index), normal_texture.binding.space);
+    try testing.expectEqual(@as(u32, gpu.renderer.material_set_index), normal_texture.binding.space);
     try testing.expectEqual(
-        @as(u32, gpu.RendererMaterialBindings[2].slot),
+        @as(u32, gpu.renderer.material_bindings[2].slot),
         normal_texture.binding.index,
     );
-    try testing.expectEqual(@as(u32, gpu.material_set_index), emissive_texture.binding.space);
+    try testing.expectEqual(@as(u32, gpu.renderer.material_set_index), emissive_texture.binding.space);
     try testing.expectEqual(
-        @as(u32, gpu.RendererMaterialBindings[3].slot),
+        @as(u32, gpu.renderer.material_bindings[3].slot),
         emissive_texture.binding.index,
     );
-    try testing.expectEqual(@as(u32, gpu.material_set_index), occlusion_texture.binding.space);
+    try testing.expectEqual(@as(u32, gpu.renderer.material_set_index), occlusion_texture.binding.space);
     try testing.expectEqual(
-        @as(u32, gpu.RendererMaterialBindings[4].slot),
+        @as(u32, gpu.renderer.material_bindings[4].slot),
         occlusion_texture.binding.index,
     );
 
     // The descriptor type the shader asks for has to be the one the set layout
     // declares. A storage buffer bound as a uniform one is a validation error at
     // draw time and nothing sooner.
-    try testing.expectEqual(gpu.MaterialArrayBindings[0].kind, try descriptorTypeOf(materials));
-    try testing.expectEqual(gpu.lightmap_bindings[0].kind, try descriptorTypeOf(lightmap));
+    try testing.expectEqual(gpu.materials.bindings[0].kind, try descriptorTypeOf(materials));
+    try testing.expectEqual(gpu.lightmap.bindings[0].kind, try descriptorTypeOf(lightmap));
     try testing.expectEqual(
-        gpu.lightmap_bindings[1].kind,
+        gpu.lightmap.bindings[1].kind,
         try descriptorTypeOf(lightmap_direction),
     );
-    try testing.expectEqual(gpu.RendererMaterialBindings[0].kind, try descriptorTypeOf(base_colour));
+    try testing.expectEqual(gpu.renderer.material_bindings[0].kind, try descriptorTypeOf(base_colour));
     try testing.expectEqual(
-        gpu.RendererMaterialBindings[1].kind,
+        gpu.renderer.material_bindings[1].kind,
         try descriptorTypeOf(metallic_roughness),
     );
     try testing.expectEqual(
-        gpu.RendererMaterialBindings[2].kind,
+        gpu.renderer.material_bindings[2].kind,
         try descriptorTypeOf(normal_texture),
     );
     try testing.expectEqual(
-        gpu.RendererMaterialBindings[3].kind,
+        gpu.renderer.material_bindings[3].kind,
         try descriptorTypeOf(emissive_texture),
     );
     try testing.expectEqual(
-        gpu.RendererMaterialBindings[4].kind,
+        gpu.renderer.material_bindings[4].kind,
         try descriptorTypeOf(occlusion_texture),
     );
 
     var material_binding_count: usize = 0;
     var scene_binding_count: usize = 0;
     for (parsed.parameters) |parameter| {
-        if (parameter.binding.space == gpu.material_set_index) material_binding_count += 1;
-        if (parameter.binding.space == gpu.scene_set_index) scene_binding_count += 1;
+        if (parameter.binding.space == gpu.renderer.material_set_index) material_binding_count += 1;
+        if (parameter.binding.space == gpu.renderer.scene_set_index) scene_binding_count += 1;
     }
     // The map's own set, which exists so that it is never a bound texture while
     // it is the attachment being written. A slot moved back into any of the
     // three sets above passes every other check in this file and is caught here.
     const sun_shadow_map = find(parsed.parameters, "sun_shadow_map") orelse
         return error.MissingSunShadowMap;
-    try testing.expectEqual(@as(u32, gpu.shadow_set_index), sun_shadow_map.binding.space);
+    try testing.expectEqual(@as(u32, gpu.renderer.shadow_set_index), sun_shadow_map.binding.space);
     try testing.expectEqual(
-        @as(u32, gpu.Shadow.bindings[0].slot),
+        @as(u32, gpu.shadow.bindings[0].slot),
         sun_shadow_map.binding.index,
     );
-    try testing.expectEqual(gpu.Shadow.bindings[0].kind, try descriptorTypeOf(sun_shadow_map));
+    try testing.expectEqual(gpu.shadow.bindings[0].kind, try descriptorTypeOf(sun_shadow_map));
 
     var shadow_binding_count: usize = 0;
     for (parsed.parameters) |parameter| {
-        if (parameter.binding.space == gpu.shadow_set_index) shadow_binding_count += 1;
+        if (parameter.binding.space == gpu.renderer.shadow_set_index) shadow_binding_count += 1;
     }
-    try testing.expectEqual(gpu.Shadow.bindings.len, shadow_binding_count);
+    try testing.expectEqual(gpu.shadow.bindings.len, shadow_binding_count);
 
-    try testing.expectEqual(gpu.RendererMaterialBindings.len, material_binding_count);
+    try testing.expectEqual(gpu.renderer.material_bindings.len, material_binding_count);
     // The scene set is assembled from the passes' binding lists. A slot
     // added to one of them and not declared in the shader leaves a descriptor
     // the layout reserves and nothing reads; the reverse is a read of a
     // descriptor that was never written. The cloud pass's result and high
     // map are read only by the background.
-    try testing.expectEqual(gpu.SceneSetBindings.len - gpu.CloudPass.scene_bindings.len - gpu.high_cloud_map_bindings.len - gpu.star_bindings.len - gpu.moon_bindings.len, scene_binding_count);
-    try testing.expect(find(parsed.parameters, gpu.CloudPass.scene_bindings[0].name) == null);
-    try testing.expect(find(parsed.parameters, gpu.high_cloud_map_bindings[0].name) == null);
+    try testing.expectEqual(gpu.renderer.scene_bindings.len - gpu.clouds.scene_bindings.len - gpu.cloud_map.high_bindings.len - gpu.star_field.bindings.len - gpu.renderer.moon_bindings.len, scene_binding_count);
+    try testing.expect(find(parsed.parameters, gpu.clouds.scene_bindings[0].name) == null);
+    try testing.expect(find(parsed.parameters, gpu.cloud_map.high_bindings[0].name) == null);
 }
 
 // The environment's three descriptors, checked against the same binding list the
@@ -670,13 +670,13 @@ test "the environment is three descriptors of the shapes the maps have" {
 
     // Slots 1, 2 and 3 of the scene set, continuing after the material array.
     // The indices come from the environment's own list rather than as literals.
-    const expected = [_]gpu.DescriptorBinding{
-        gpu.environment_bindings[0],
-        gpu.environment_bindings[1],
-        gpu.environment_bindings[2],
+    const expected = [_]gpu.descriptors.Binding{
+        gpu.environment.bindings[0],
+        gpu.environment.bindings[1],
+        gpu.environment.bindings[2],
     };
     for ([_]Reflection.Parameter{ lambertian, ggx, lut }, expected) |parameter, binding| {
-        try testing.expectEqual(@as(u32, gpu.scene_set_index), parameter.binding.space);
+        try testing.expectEqual(@as(u32, gpu.renderer.scene_set_index), parameter.binding.space);
         try testing.expectEqual(binding.slot, parameter.binding.index);
         try testing.expectEqual(binding.kind, try descriptorTypeOf(parameter));
     }
@@ -747,7 +747,7 @@ test "the material record strides at the size the host packs" {
     // holds that length, every field offset and the field count at once, which
     // is what keeps the unread `tex` tail from being dropped as dead weight.
     const element = materials.type.resultType orelse return error.MissingElementType;
-    try expectMirrors(gpu.MaterialData, element);
+    try expectMirrors(gpu.materials.MaterialData, element);
 }
 
 test "every entry point a module declares is in the module's words" {
@@ -929,7 +929,7 @@ test "the material index reaches the fragment stage flat" {
 // What descriptor type a reflected parameter has to be bound as. Only the
 // shapes this engine's shaders use are here; an unrecognised one is a shader
 // that grew a binding nothing on this side knows how to declare.
-fn descriptorTypeOf(parameter: Reflection.Parameter) !gpu.DescriptorType {
+fn descriptorTypeOf(parameter: Reflection.Parameter) !gpu.vk.DescriptorType {
     const kind = parameter.type.kind;
     if (std.mem.eql(u8, kind, "constantBuffer")) return .uniform_buffer;
     if (std.mem.eql(u8, kind, "resource")) {
@@ -947,7 +947,7 @@ fn descriptorTypeOf(parameter: Reflection.Parameter) !gpu.DescriptorType {
 
 // A dynamic descriptor is the same resource reached through an offset supplied
 // at bind time, so it has to match its static counterpart.
-fn withoutDynamic(kind: gpu.DescriptorType) gpu.DescriptorType {
+fn withoutDynamic(kind: gpu.vk.DescriptorType) gpu.vk.DescriptorType {
     return switch (kind) {
         .uniform_buffer_dynamic => .uniform_buffer,
         .storage_buffer_dynamic => .storage_buffer,
@@ -972,7 +972,7 @@ test "the frame set declares exactly what set zero of the shader holds" {
         if (parameter.binding.space != 0) continue;
         counted += 1;
 
-        const declared = for (gpu.FrameSetBindings) |binding| {
+        const declared = for (gpu.frame_set.bindings) |binding| {
             if (binding.slot == parameter.binding.index) break binding;
         } else return error.BindingNotDeclared;
 
@@ -981,13 +981,13 @@ test "the frame set declares exactly what set zero of the shader holds" {
             withoutDynamic(declared.kind),
         );
     }
-    try testing.expectEqual(gpu.FrameSetBindings.len, counted);
+    try testing.expectEqual(gpu.frame_set.bindings.len, counted);
 }
 
 test "both frame bindings carry a dynamic offset" {
     // The whole reason one set serves every frame. A static descriptor here
     // would bind frame zero for every frame and never fail a validation layer.
-    for (gpu.FrameSetBindings) |binding| {
+    for (gpu.frame_set.bindings) |binding| {
         try testing.expect(binding.kind != withoutDynamic(binding.kind));
     }
 }
@@ -1004,7 +1004,7 @@ test "every fullscreen descriptor is one the post set declares" {
     for (parsed.parameters) |parameter| {
         if (std.mem.eql(u8, parameter.binding.kind, "pushConstantBuffer")) continue;
 
-        const declared = for (gpu.PostBindings) |binding| {
+        const declared = for (gpu.post.bindings) |binding| {
             if (binding.slot == parameter.binding.index) break binding;
         } else return error.BindingNotDeclared;
         try testing.expectEqual(try descriptorTypeOf(parameter), declared.kind);
@@ -1024,7 +1024,7 @@ test "an instance is what the shader steps through, field by field" {
     // because the matrix and the joint base could be the right eighty bytes in
     // the wrong order and the first instance would still look right.
     const element = instances.type.resultType orelse return error.NotAStructuredBuffer;
-    try expectMirrors(gpu.Instance, element);
+    try expectMirrors(gpu.frame_set.Instance, element);
 }
 
 test "a joint matrix is what the shader steps through" {
@@ -1042,7 +1042,7 @@ test "a joint matrix is what the shader steps through" {
 
     const element = joints.type.resultType orelse return error.NotAStructuredBuffer;
     try testing.expectEqual(
-        @as(u32, @intCast(@sizeOf(gpu.Joint))),
+        @as(u32, @intCast(@sizeOf(gpu.frame_set.Joint))),
         try uniformSize(element),
     );
 }
@@ -1072,22 +1072,22 @@ fn varyingLocation(entry: Reflection.EntryPoint, semantic: []const u8) !u32 {
 // Where the mesh's own layout puts an attribute, found by the offset of the
 // field it carries rather than by its position in the list.
 fn baseLocation(comptime field: []const u8) !u32 {
-    for (gpu.GpuVertex.attribute_descriptions) |attribute| {
-        if (attribute.offset == @offsetOf(gpu.GpuVertex, field)) return attribute.location;
+    for (gpu.vertex.GpuVertex.attribute_descriptions) |attribute| {
+        if (attribute.offset == @offsetOf(gpu.vertex.GpuVertex, field)) return attribute.location;
     }
     return error.NoAttributeForField;
 }
 
 fn skinLocation(comptime field: []const u8) !u32 {
-    for (gpu.GpuSkinVertex.attribute_descriptions) |attribute| {
-        if (attribute.offset == @offsetOf(gpu.GpuSkinVertex, field)) return attribute.location;
+    for (gpu.vertex.GpuSkinVertex.attribute_descriptions) |attribute| {
+        if (attribute.offset == @offsetOf(gpu.vertex.GpuSkinVertex, field)) return attribute.location;
     }
     return error.NoAttributeForField;
 }
 
 fn uv1Location(comptime field: []const u8) !u32 {
-    for (gpu.GpuUv1Vertex.attribute_descriptions) |attribute| {
-        if (attribute.offset == @offsetOf(gpu.GpuUv1Vertex, field)) return attribute.location;
+    for (gpu.vertex.GpuUv1Vertex.attribute_descriptions) |attribute| {
+        if (attribute.offset == @offsetOf(gpu.vertex.GpuUv1Vertex, field)) return attribute.location;
     }
     return error.NoAttributeForField;
 }
@@ -1177,7 +1177,7 @@ test "the skinned entry point takes the skinning stream at the locations the mes
     const base = find(skinned.parameters, "vertex") orelse return error.MissingBaseVertex;
     try testing.expectEqual(@as(u32, 0), base.binding.index);
     try testing.expectEqual(
-        @as(u32, gpu.GpuVertex.attribute_descriptions.len),
+        @as(u32, gpu.vertex.GpuVertex.attribute_descriptions.len),
         base.binding.count,
     );
     try testing.expectEqual(
@@ -1227,7 +1227,7 @@ test "a shadow caster declares exactly the attributes its vertex stage reads" {
         std.mem.sort(u32, read.items, {}, std.sort.asc(u32));
 
         var declared: std.ArrayList(u32) = .empty;
-        for (gpu.Shadow.vertexInput(skinned).declaredAttributes()) |attribute|
+        for (gpu.shadow.vertexInput(skinned).declaredAttributes()) |attribute|
             try declared.append(allocator, attribute.location);
         std.mem.sort(u32, declared.items, {}, std.sort.asc(u32));
 
@@ -1263,7 +1263,7 @@ test "the prepass dispatches over the workgroup the shader declares" {
     // two: a shader declaring 32 against a host dividing by 64 dispatches half
     // the groups a mesh needs and leaves its second half at the bind shape, with
     // no error anywhere. This is the only thing that holds them together.
-    try testing.expectEqualSlices(u32, &.{ gpu.morphGroupSize, 1, 1 }, entry.threadGroupSize);
+    try testing.expectEqualSlices(u32, &.{ gpu.morph.group_size, 1, 1 }, entry.threadGroupSize);
 }
 
 test "the prepass set declares exactly the descriptors the shader reads" {
@@ -1280,7 +1280,7 @@ test "the prepass set declares exactly the descriptors the shader reads" {
         // layout the pipeline was not built from.
         try testing.expectEqual(@as(u32, 0), parameter.binding.space);
 
-        const declared = for (gpu.morph_bindings) |binding| {
+        const declared = for (gpu.morph.bindings) |binding| {
             if (binding.slot == parameter.binding.index) break binding;
         } else return error.BindingNotDeclared;
         try testing.expectEqual(
@@ -1288,7 +1288,7 @@ test "the prepass set declares exactly the descriptors the shader reads" {
             withoutDynamic(declared.kind),
         );
     }
-    try testing.expectEqual(gpu.morph_bindings.len, counted);
+    try testing.expectEqual(gpu.morph.bindings.len, counted);
 }
 
 test "the prepass reads and writes vertices of the layout the mesh packs" {
@@ -1306,7 +1306,7 @@ test "the prepass reads and writes vertices of the layout the mesh packs" {
         const parameter = find(parsed.parameters, name) orelse return error.MissingVertexBuffer;
         const element = parameter.type.resultType orelse return error.NotAStructuredBuffer;
         try testing.expectEqual(
-            @as(u32, @sizeOf(gpu.GpuVertex)),
+            @as(u32, @sizeOf(gpu.vertex.GpuVertex)),
             try uniformSize(element),
         );
     }
@@ -1325,13 +1325,13 @@ test "the prepass push block is what the shader reads, field by field" {
     const parsed = try parse(arena.allocator(), reflectionFor("morph"));
     const push = find(parsed.parameters, "push") orelse return error.MissingPushConstants;
     try testing.expectEqualStrings("pushConstantBuffer", push.binding.kind);
-    try expectMirrors(gpu.MorphPushConstants, try block(push));
+    try expectMirrors(gpu.morph.PushConstants, try block(push));
 
     // The range the host pushes has to cover the block the shader reads. A short
     // range leaves the tail as whatever the previous pipeline pushed.
     try testing.expectEqual(
         try uniformSize(try block(push)),
-        gpu.morphPushConstantRange.size,
+        gpu.morph.push_constant_range.size,
     );
 }
 
@@ -1435,8 +1435,8 @@ test "the overlay push block is what its shader reads, field by field" {
     const parsed = try parse(arena.allocator(), reflectionFor("ui"));
     const push = find(parsed.parameters, "ui") orelse return error.MissingUiPushConstants;
     try testing.expectEqualStrings("pushConstantBuffer", push.binding.kind);
-    try expectMirrors(gpu.UiPushConstants, try block(push));
-    try testing.expectEqual(@as(u32, @sizeOf(gpu.UiPushConstants)), try uniformSize(try block(push)));
+    try expectMirrors(gpu.ui.PushConstants, try block(push));
+    try testing.expectEqual(@as(u32, @sizeOf(gpu.ui.PushConstants)), try uniformSize(try block(push)));
 }
 
 // The occlusion pass's push block and its three bindings, against the host's
@@ -1449,10 +1449,10 @@ test "the occlusion pass reads what the host pushes and binds" {
     const parsed = try parse(arena.allocator(), reflectionFor("ao"));
     const push = find(parsed.parameters, "ao") orelse return error.MissingAoPushConstants;
     try testing.expectEqualStrings("pushConstantBuffer", push.binding.kind);
-    try expectMirrors(gpu.Ao.PushConstants, try block(push));
-    try testing.expectEqual(@as(u32, @sizeOf(gpu.Ao.PushConstants)), try uniformSize(try block(push)));
+    try expectMirrors(gpu.ao.PushConstants, try block(push));
+    try testing.expectEqual(@as(u32, @sizeOf(gpu.ao.PushConstants)), try uniformSize(try block(push)));
 
-    for (gpu.Ao.bindings) |binding| {
+    for (gpu.ao.bindings) |binding| {
         const parameter = find(parsed.parameters, binding.name) orelse return error.MissingAoBinding;
         try testing.expectEqual(@as(u32, 0), parameter.binding.space);
         try testing.expectEqual(binding.slot, parameter.binding.index);
@@ -1468,10 +1468,10 @@ test "the temporal resolve reads what the host pushes and binds" {
     const parsed = try parse(arena.allocator(), reflectionFor("temporal"));
     const push = find(parsed.parameters, "temporal") orelse return error.MissingTemporalPushConstants;
     try testing.expectEqualStrings("pushConstantBuffer", push.binding.kind);
-    try expectMirrors(gpu.Temporal.PushConstants, try block(push));
-    try testing.expectEqual(@as(u32, @sizeOf(gpu.Temporal.PushConstants)), try uniformSize(try block(push)));
+    try expectMirrors(gpu.temporal.PushConstants, try block(push));
+    try testing.expectEqual(@as(u32, @sizeOf(gpu.temporal.PushConstants)), try uniformSize(try block(push)));
 
-    for (gpu.Temporal.bindings) |binding| {
+    for (gpu.temporal.bindings) |binding| {
         const parameter = find(parsed.parameters, binding.name) orelse return error.MissingTemporalBinding;
         try testing.expectEqual(@as(u32, 0), parameter.binding.space);
         try testing.expectEqual(binding.slot, parameter.binding.index);
@@ -1485,8 +1485,8 @@ test "the scene shader reads the occlusion result from its scene set slot" {
 
     const parsed = try parse(arena.allocator(), reflectionFor("scene"));
     const result = find(parsed.parameters, "ambient_occlusion") orelse return error.MissingOcclusionResult;
-    try testing.expectEqual(@as(u32, gpu.scene_set_index), result.binding.space);
-    try testing.expectEqual(gpu.Ao.scene_bindings[0].slot, result.binding.index);
+    try testing.expectEqual(@as(u32, gpu.renderer.scene_set_index), result.binding.space);
+    try testing.expectEqual(gpu.ao.scene_bindings[0].slot, result.binding.index);
 }
 
 // The probe update's push block and its seven bindings against the host's
@@ -1498,18 +1498,18 @@ test "the probe update reads what the host pushes and binds" {
     const parsed = try parse(arena.allocator(), reflectionFor("probes"));
     const lights = find(parsed.parameters, "probe_lights") orelse return error.MissingLightArray;
     const element = lights.type.resultType orelse return error.NotAStructuredBuffer;
-    try expectMirrors(gpu.LightUniform, element);
-    try testing.expectEqual(@as(u32, @sizeOf(gpu.LightUniform)), try uniformSize(element));
+    try expectMirrors(gpu.uniforms.Light, element);
+    try testing.expectEqual(@as(u32, @sizeOf(gpu.uniforms.Light)), try uniformSize(element));
     const push = find(parsed.parameters, "update") orelse return error.MissingProbePushConstants;
     try testing.expectEqualStrings("pushConstantBuffer", push.binding.kind);
     const contents = try block(push);
-    try expectMirrors(gpu.Probes.PushConstants, contents);
+    try expectMirrors(gpu.probes.PushConstants, contents);
     _ = find(contents.fields, "max_ray_radiance") orelse return error.MissingRayRadianceCap;
-    try testing.expectEqual(@as(u32, @sizeOf(gpu.Probes.PushConstants)), try uniformSize(contents));
+    try testing.expectEqual(@as(u32, @sizeOf(gpu.probes.PushConstants)), try uniformSize(contents));
     const grid = find(contents.fields, "grid") orelse return error.MissingField;
-    try expectMirrors(gpu.Probes.GridParams, &grid.type);
+    try expectMirrors(gpu.probes.GridParams, &grid.type);
 
-    for (gpu.Probes.bindings) |binding| {
+    for (gpu.probes.bindings) |binding| {
         const parameter = find(parsed.parameters, binding.name) orelse return error.MissingProbeBinding;
         try testing.expectEqual(@as(u32, 0), parameter.binding.space);
         try testing.expectEqual(binding.slot, parameter.binding.index);
@@ -1521,9 +1521,9 @@ test "motion is sampled from the scene slot and keeps the shaded varying locatio
     defer arena.deinit();
     const parsed = try parse(arena.allocator(), reflectionFor("scene"));
     const result = find(parsed.parameters, "motion_vectors") orelse return error.MissingMotionResult;
-    try testing.expectEqual(@as(u32, gpu.scene_set_index), result.binding.space);
-    try testing.expectEqual(gpu.Motion.scene_bindings[0].slot, result.binding.index);
-    try testing.expectEqual(gpu.Motion.scene_bindings[0].kind, try descriptorTypeOf(result));
+    try testing.expectEqual(@as(u32, gpu.renderer.scene_set_index), result.binding.space);
+    try testing.expectEqual(gpu.motion.scene_bindings[0].slot, result.binding.index);
+    try testing.expectEqual(gpu.motion.scene_bindings[0].kind, try descriptorTypeOf(result));
 
     for ([_][]const u8{ "motionFragmentMain", "maskFragmentMain", "colourMotionFragmentMain", "colourMaskFragmentMain" }, 0..) |name, axis| {
         const entry = entryPoint(parsed, name) orelse return error.EntryPointMissing;
@@ -1562,7 +1562,7 @@ test "atmosphere resources, parameter rows and push match the compute interface"
     defer arena.deinit();
     const parsed = try parse(arena.allocator(), reflectionFor("atmosphere"));
     const names = [_][]const u8{ "transmittance_lut", "multiple_lut", "model", "sky_cube" };
-    for (gpu.AtmosphereBindings, names) |binding, name| {
+    for (gpu.atmosphere.bindings, names) |binding, name| {
         const parameter = find(parsed.parameters, name) orelse return error.MissingAtmosphereResource;
         try testing.expectEqual(binding.slot, parameter.binding.index);
         try testing.expectEqual(@as(u32, 0), parameter.binding.space);
@@ -1574,7 +1574,7 @@ test "atmosphere resources, parameter rows and push match the compute interface"
     }
     const model = find(parsed.parameters, "model") orelse return error.MissingAtmosphereModel;
     const contents = model.type.resultType orelse return error.MissingAtmosphereModel;
-    try testing.expectEqual(@as(u32, @sizeOf(gpu.AtmosphereParameters)), try uniformSize(contents));
+    try testing.expectEqual(@as(u32, @sizeOf(gpu.atmosphere.Parameters)), try uniformSize(contents));
     const rows = [_][]const u8{ "radii", "ray", "mie", "extinction", "absorption", "ozone_tent", "knobs", "samples", "ground", "airglow" };
     for (rows, 0..) |name, index| {
         const field = find(contents.fields, name) orelse return error.MissingAtmosphereRow;
@@ -1583,8 +1583,8 @@ test "atmosphere resources, parameter rows and push match the compute interface"
     }
     const push = find(parsed.parameters, "push") orelse return error.MissingAtmospherePush;
     try testing.expectEqualStrings("pushConstantBuffer", push.binding.kind);
-    try expectMirrors(gpu.AtmospherePush, try block(push));
-    try testing.expectEqual(@as(u32, @sizeOf(gpu.AtmospherePush)), try uniformSize(try block(push)));
+    try expectMirrors(gpu.atmosphere.Push, try block(push));
+    try testing.expectEqual(@as(u32, @sizeOf(gpu.atmosphere.Push)), try uniformSize(try block(push)));
 }
 
 test "sky storage format is RGBA16F without unrequested formatless access" {
@@ -1613,21 +1613,21 @@ test "the cloud pass reads what the host pushes and binds" {
     const parsed = try parse(arena.allocator(), reflectionFor("cloud_march"));
     const push = find(parsed.parameters, "push") orelse return error.MissingCloudPushConstants;
     try testing.expectEqualStrings("pushConstantBuffer", push.binding.kind);
-    try expectMirrors(gpu.CloudPass.PushConstants, try block(push));
+    try expectMirrors(gpu.clouds.PushConstants, try block(push));
 
-    for (gpu.CloudPass.bindings) |binding| {
+    for (gpu.clouds.bindings) |binding| {
         const parameter = find(parsed.parameters, binding.name) orelse return error.MissingCloudBinding;
         try testing.expectEqual(@as(u32, 2), parameter.binding.space);
         try testing.expectEqual(binding.slot, parameter.binding.index);
     }
-    for (gpu.cloud_map_bindings) |binding| {
+    for (gpu.cloud_map.bindings) |binding| {
         const parameter = find(parsed.parameters, binding.name) orelse return error.MissingCloudTexture;
-        try testing.expectEqual(@as(u32, gpu.scene_set_index), parameter.binding.space);
+        try testing.expectEqual(@as(u32, gpu.renderer.scene_set_index), parameter.binding.space);
         try testing.expectEqual(binding.slot, parameter.binding.index);
     }
     const ggx = find(parsed.parameters, "ggx_environment") orelse return error.MissingGgxEnvironment;
-    try testing.expectEqual(@as(u32, gpu.scene_set_index), ggx.binding.space);
-    try testing.expectEqual(gpu.environment_bindings[1].slot, ggx.binding.index);
+    try testing.expectEqual(@as(u32, gpu.renderer.scene_set_index), ggx.binding.space);
+    try testing.expectEqual(gpu.environment.bindings[1].slot, ggx.binding.index);
 }
 
 // The probe light pass's push block and its own set: the depth at slot 0 and
@@ -1640,9 +1640,9 @@ test "the probe light pass reads what the host pushes and binds" {
     const parsed = try parse(arena.allocator(), reflectionFor("probe_light"));
     const push = find(parsed.parameters, "probe_light") orelse return error.MissingProbeLightPushConstants;
     try testing.expectEqualStrings("pushConstantBuffer", push.binding.kind);
-    try expectMirrors(gpu.ProbeLight.PushConstants, try block(push));
+    try expectMirrors(gpu.probe_light.PushConstants, try block(push));
 
-    for (gpu.ProbeLight.bindings) |binding| {
+    for (gpu.probe_light.bindings) |binding| {
         const parameter = find(parsed.parameters, binding.name) orelse return error.MissingProbeLightBinding;
         try testing.expectEqual(@as(u32, 1), parameter.binding.space);
         try testing.expectEqual(binding.slot, parameter.binding.index);
@@ -1655,15 +1655,15 @@ test "probe inspection readback matches the shader storage layout" {
     const parsed = try parse(arena.allocator(), reflectionFor("probe_light"));
     const output = find(parsed.parameters, "inspection") orelse return error.MissingInspection;
     const element = output.type.resultType orelse return error.NotAStructuredBuffer;
-    try expectMirrors(gpu.ProbeInspection, element);
+    try expectMirrors(gpu.probe_light.ProbeInspection, element);
     const corners = find(element.fields, "corners") orelse return error.MissingCorners;
-    try expectMirrors(gpu.ProbeCorner, corners.type.elementType orelse return error.NotAnArray);
-    try testing.expectEqual(@as(u32, @sizeOf(gpu.ProbeCorner)), corners.binding.elementStride);
+    try expectMirrors(gpu.probe_light.ProbeCorner, corners.type.elementType orelse return error.NotAnArray);
+    try testing.expectEqual(@as(u32, @sizeOf(gpu.probe_light.ProbeCorner)), corners.binding.elementStride);
     try testing.expectEqual(@as(u32, 8), corners.type.elementCount);
     const entry = entryPoint(parsed, std.mem.span(lenore.Shaders.probe_light.inspect_entry)) orelse return error.EntryPointMissing;
     try testing.expectEqualStrings("compute", entry.stage);
     try testing.expectEqualSlices(u32, &.{ 1, 1, 1 }, entry.threadGroupSize);
-    for (gpu.ProbeLight.inspect_bindings) |binding| {
+    for (gpu.probe_light.inspect_bindings) |binding| {
         const parameter = find(parsed.parameters, binding.name) orelse return error.MissingInspectBinding;
         try testing.expectEqual(@as(u32, 1), parameter.binding.space);
         try testing.expectEqual(binding.slot, parameter.binding.index);
@@ -1676,7 +1676,7 @@ test "probe ray readback matches the shader storage layout" {
     defer arena.deinit();
     const parsed = try parse(arena.allocator(), reflectionFor("probes"));
     const output = find(parsed.parameters, "probe_rays") orelse return error.MissingProbeRays;
-    try expectMirrors(gpu.ProbeRay, output.type.resultType orelse return error.NotAStructuredBuffer);
+    try expectMirrors(gpu.probes.ProbeRay, output.type.resultType orelse return error.NotAStructuredBuffer);
     try testing.expectEqual(@as(u32, 3), output.binding.space);
     try testing.expectEqual(@as(u32, 0), output.binding.index);
     try testing.expectEqual(gpu.vk.DescriptorType.storage_buffer, try descriptorTypeOf(output));
@@ -1691,7 +1691,7 @@ test "background star resources match the scene layout and record stride" {
     const parsed = try parse(arena.allocator(), reflectionFor("sky"));
     const records = find(parsed.parameters, "star_records") orelse return error.MissingStars;
     try expectMirrors(@import("lenore-scene").Star, records.type.resultType orelse return error.NotAStructuredBuffer);
-    for (gpu.star_bindings) |binding| {
+    for (gpu.star_field.bindings) |binding| {
         const parameter = find(parsed.parameters, binding.name) orelse return error.MissingStars;
         try testing.expectEqual(@as(u32, 1), parameter.binding.space);
         try testing.expectEqual(binding.slot, parameter.binding.index);
@@ -1702,7 +1702,7 @@ test "moon sampler matches scene binding" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const parsed = try parse(arena.allocator(), reflectionFor("sky"));
-    const binding = gpu.moon_bindings[0];
+    const binding = gpu.renderer.moon_bindings[0];
     const parameter = find(parsed.parameters, binding.name) orelse return error.MissingMoon;
     try testing.expectEqual(@as(u32, 1), parameter.binding.space);
     try testing.expectEqual(binding.slot, parameter.binding.index);
@@ -1714,16 +1714,16 @@ test "cloud shadow map uses the scene sampler and the frame light selection" {
     defer arena.deinit();
     const shadow = try parse(arena.allocator(), reflectionFor("cloud_shadow"));
     const push = find(shadow.parameters, "push") orelse return error.MissingCloudPushConstants;
-    try expectMirrors(gpu.CloudPass.ShadowPushConstants, try block(push));
+    try expectMirrors(gpu.clouds.ShadowPushConstants, try block(push));
     for ([_][]const u8{ "scene", "cloud_shadow" }) |name| {
         const parsed = try parse(arena.allocator(), reflectionFor(name));
         const camera = find(parsed.parameters, "camera") orelse return error.MissingCameraBlock;
-        try expectMirrors(gpu.CameraUniform, try block(camera));
+        try expectMirrors(gpu.uniforms.Camera, try block(camera));
     }
     const scene = try parse(arena.allocator(), reflectionFor("scene"));
-    const binding = gpu.CloudPass.shadow_bindings[0];
+    const binding = gpu.clouds.shadow_bindings[0];
     const parameter = find(scene.parameters, binding.name) orelse return error.MissingCloudBinding;
-    try testing.expectEqual(@as(u32, gpu.scene_set_index), parameter.binding.space);
+    try testing.expectEqual(@as(u32, gpu.renderer.scene_set_index), parameter.binding.space);
     try testing.expectEqual(binding.slot, parameter.binding.index);
     try testing.expectEqual(binding.kind, try descriptorTypeOf(parameter));
 }
@@ -1733,9 +1733,9 @@ test "screen shadows use the host push layout bindings and wave size" {
     defer arena.deinit();
     const parsed = try parse(arena.allocator(), reflectionFor("screen_shadow"));
     const push = find(parsed.parameters, "push") orelse return error.MissingScreenShadowPush;
-    try expectMirrors(gpu.ScreenShadow.PushConstants, try block(push));
-    try testing.expectEqual(@as(u32, @sizeOf(gpu.ScreenShadow.PushConstants)), try uniformSize(try block(push)));
-    for (gpu.ScreenShadow.bindings) |binding| {
+    try expectMirrors(gpu.screen_shadow.PushConstants, try block(push));
+    try testing.expectEqual(@as(u32, @sizeOf(gpu.screen_shadow.PushConstants)), try uniformSize(try block(push)));
+    for (gpu.screen_shadow.bindings) |binding| {
         const parameter = find(parsed.parameters, binding.name) orelse return error.MissingScreenShadowBinding;
         try testing.expectEqual(@as(u32, 0), parameter.binding.space);
         try testing.expectEqual(binding.slot, parameter.binding.index);
@@ -1760,7 +1760,7 @@ test "screen shadows use the host push layout bindings and wave size" {
     try testing.expectEqual(@as(usize, 1), storage_images);
     const scene = try parse(arena.allocator(), reflectionFor("scene"));
     const result = find(scene.parameters, "screen_shadow") orelse return error.MissingScreenShadowResult;
-    try testing.expectEqual(gpu.scene_set_index, result.binding.space);
-    try testing.expectEqual(gpu.ScreenShadow.scene_bindings[0].slot, result.binding.index);
-    try testing.expectEqual(gpu.ScreenShadow.scene_bindings[0].kind, try descriptorTypeOf(result));
+    try testing.expectEqual(gpu.renderer.scene_set_index, result.binding.space);
+    try testing.expectEqual(gpu.screen_shadow.scene_bindings[0].slot, result.binding.index);
+    try testing.expectEqual(gpu.screen_shadow.scene_bindings[0].kind, try descriptorTypeOf(result));
 }

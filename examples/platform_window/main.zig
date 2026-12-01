@@ -4,7 +4,7 @@ const platform = @import("lenore-platform");
 // DebugAllocator keeps metadata per allocation to catch leaks and use-after-free
 // and pays time and memory for it. A build with safety off takes smp_allocator,
 // which std documents as the one designed for ReleaseFast.
-const checking = std.debug.runtime_safety;
+const checking = @import("builtin").mode.runtimeSafety();
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 
 pub fn main() !void {
@@ -73,6 +73,10 @@ fn report(event: platform.Event) void {
         .cursor_leave => std.log.info("cursor left", .{}),
         .mouse_button => |button| std.log.info("button {t} {t}", .{ button.button, button.action }),
         .scroll => |scroll| std.log.info("scroll {d:.2}", .{scroll.line_delta[1]}),
+        .pinch => |pinch| std.log.info(
+            "pinch {t} scale {d:.3} rotation {d:.2}",
+            .{ pinch.phase, pinch.scale, pinch.rotation },
+        ),
         .focus => |focus| std.log.info("focus {}", .{focus.focused}),
         .surface_metrics => |metrics| std.log.info(
             "surface {d}x{d} scale {d:.2}",

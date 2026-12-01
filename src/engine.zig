@@ -5,15 +5,15 @@ const platform = @import("lenore-platform");
 const res = @import("lenore-resources");
 const scene = @import("lenore-scene");
 const gltf = @import("lenore-gltf");
-const build_options = @import("build_options");
 const zm = @import("zmath");
 
 // Frame zero's fog rows as the light block carries them: the engine's fog
 // shader's volumes, or an application's as it packs them.
-const FogRows = @FieldType(gpu.Frame3D.Light, "fog_volumes");
+const FogRows = @FieldType(gpu.frame3d.Light, "fog_volumes");
 
-const font_module = @import("font.zig");
-const level_module = @import("level.zig");
+const font_module = @import("text/fonts.zig");
+const GlyphAtlas = @import("text/atlas.zig").GlyphAtlas;
+const level_module = @import("world/level.zig");
 // The shading every pass below is built from. Named here rather than taken as
 // an option, because this is the engine's own composition and what it draws
 // with is the engine's answer. An application wanting another one builds the
@@ -21,6 +21,12 @@ const level_module = @import("level.zig");
 const shaders = @import("shaders.zig");
 const time_module = @import("time.zig");
 const translate = @import("translate.zig");
+const Banked = @import("3d/banked.zig").Banked;
+const indirect = @import("3d/indirect.zig");
+const look_module = @import("3d/look.zig");
+const shadow = @import("3d/shadow.zig");
+const sky = @import("3d/sky.zig");
+const upscaling = @import("3d/upscaler.zig");
 const ui_module = @import("ui.zig");
 
 const Allocator = std.mem.Allocator;
@@ -29,6 +35,8 @@ const FrameClock = time_module.FrameClock;
 const FrameMetrics = time_module.FrameMetrics;
 const FrameTime = time_module.FrameTime;
 const Level = level_module.Level;
+const Look = look_module.Look;
+const lane = look_module.lane;
 
 const InitPhase = enum {
     device,
@@ -76,12 +84,12 @@ const RendererOptions = struct {
     // Output pixels a texel of the grid is shown over, zero for the grid's
     // own whole scale (`setPixelZoom`).
     pixel_zoom: f32 = 0,
-    frame_capacity: gpu.FrameCapacity,
+    frame_capacity: gpu.frame_set.Capacity,
     material_capacity: u32,
     shadow_map_size: u32,
     sun_coarse_map_size: u32,
-    local_shadow_maps: gpu.Shadow.LocalMaps,
-    ui_capacity: gpu.UiCapacity,
+    local_shadow_maps: gpu.shadow.LocalMaps,
+    ui_capacity: gpu.ui.Capacity,
     ui_widgets: ui_module.Capacity,
     font_capacity: font_module.Capacity,
     interface_font: ?InterfaceFont,
@@ -91,11 +99,11 @@ const RendererOptions = struct {
     atmosphere: bool,
     clouds: bool,
     temporal: bool,
-    upscaler: Upscaler,
+    upscaler: upscaling.Upscaler,
     fsr_fp16: bool,
-    scene_shading: ?gpu.SceneShading,
-    background_shader: ?gpu.SkyShader,
-    post_shader: ?gpu.PostShader,
+    scene_shading: ?gpu.renderer.SceneShading,
+    background_shader: ?gpu.sky.Shader,
+    post_shader: ?gpu.post.Shader,
 };
 
 // The device, the window and the one frame loop.
@@ -161,11 +169,11 @@ pub fn Hooks(comptime Component: type) type {
         // call site for what may be recorded there and what may not.
         record: ?fn (*Component, *Engine, *Level, gpu.vk.CommandBuffer) anyerror!void = null,
         // After the main pass closes, with its depth stored and readable by
-        // compute in `gpu.MainPass.sampled_layout`. Dispatches only, and they
+        // compute in `gpu.main_pass.sampled_layout`. Dispatches only, and they
         // may only read depth: the next frame's prepass writes it after them.
         // What they write ends with its own dependency to whatever reads it.
         depth: ?fn (*Component, *Engine, *Level, gpu.vk.CommandBuffer) anyerror!void = null,
-        // Frame zero only: inside the glaze's rendering (`gpu.Frame3D.Glaze`),
+        // Frame zero only: inside the glaze's rendering (`gpu.frame3d.Glaze`),
         // after the main pass and the fog. What is drawn here goes to the
         // glaze, which the output's composition lays over the picture (the
         // engine's own over the fog), so a draw takes the fog in front of
@@ -232,372 +240,6 @@ inline fn callHooks(components: anytype, comptime hook_name: []const u8, args: a
     }
 }
 
-// What every frame is drawn with.
-//
-// The frame copies it below the last hook that can write it and reads nothing
-// but the copy afterwards. That is what gives the struct one deadline instead
-// of one per field: the lights and the shadow settings are wanted where the
-// rings are filled, the background, the bloom and the post operator where the
-// frame is planned, and the shadow decision later still.
-// What `Engine.setClouds` takes: the three textures' bytes and their sides.
-pub const CloudTextures = struct {
-    map: []const [4]u8,
-    map_side: u32,
-    shape: []const [4]u8,
-    shape_side: u32,
-    detail: []const [4]u8,
-    detail_side: u32,
-    flow: []const [4]u8,
-    flow_side: u32,
-};
-
-pub const StarMap = struct {
-    width: u32,
-    height: u32,
-    texels: []const [4]f16,
-};
-
-pub const HighCloudTexture = struct {
-    fibres: []const [4]u8,
-    fibre_side: u32,
-    fibre_levels: u32,
-    texels: []const [4]u8,
-    side: u32,
-    levels: u32,
-};
-
-// Application-resolved day light and the analytic sky's independent controls.
-pub const FrameZeroLook = struct {
-    day: scene.DayLight = .{
-        .source = .sun,
-        .toward = .{ 0.6427876, 0.7660444, 0 },
-        .direct = .{ 1, 0.6910, 0.44775 },
-        .ambient_sky = .{ 0.180, 0.210, 0.280 },
-        .ambient_ground = .{ 0.070, 0.085, 0.045 },
-        .zenith = .{ 0.07340, 0.13370, 0.44775 },
-        .horizon = .{ 0.31904, 0.35498, 0.44775 },
-        .fog = .{ 0.280, 0.320, 0.400 },
-        .fog_density = 0.0008,
-    },
-    sun_toward: res.Vec3 = .{ 0.6427876, 0.7660444, 0 },
-    moon_toward: res.Vec3 = .{ -0.6427876, -0.7660444, 0 },
-    // The celestial pole projected into the moon's facing plane: the map's
-    // north on the disc.
-    moon_north: res.Vec3 = .{ 0, 0, 1 },
-    // What the unlit part shows, in the disc's own scale.
-    moon_earthshine: f32 = 0.002,
-    // The installed moon map's mean linear albedo, which the disc's texture is
-    // normalised by. One for the white fallback.
-    moon_albedo_mean: f32 = 1,
-    sun_disc_radiance: res.Vec3 = .{ 8, 6, 4 },
-    // The full disc's mean radiance as drawn, and the scale of its glow; the
-    // phase is shaded from the sun's place.
-    moon_disc_radiance: res.Vec3 = .{ 0.08, 0.076, 0.0704 },
-    sun_angular_radius: f32 = std.math.degreesToRadians(0.266),
-    moon_angular_radius: f32 = std.math.degreesToRadians(0.26),
-    // Coverage, opacity, noise scale (m), wind speed (m/s).
-    clouds: [4]f32 = .{ 0, 0.6, 1000, 2 },
-    fog_reference_height: f32 = 0,
-    fog_scale_height: f32 = 80,
-    fog_max_distance: f32 = 2000,
-    // In texels of the bake's fit, so the offsets follow the map's resolution
-    // over the scene: one texel of depth toward the light, and up to one and a
-    // half along the normal on surfaces the light grazes.
-    shadow_depth_bias_texels: f32 = 1.0,
-    shadow_normal_offset_texels: f32 = 1.5,
-    exposure: f32 = 1,
-    // World rays to the star cube's catalogue frame, from the clock.
-    star_rotation: [3][3]f32 = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
-    // The air's transmittance straight up, which the stars dim by along their
-    // air mass. Zero, the default, draws none.
-    star_zenith_transmittance: res.Vec3 = @splat(0),
-    // What the stars are multiplied by, for an application whose fixed
-    // exposure would leave them over a bright sky; zero draws none.
-    star_gain: f32 = 1,
-    // Rows for the application's own shaders, which the engine packs into the
-    // light block as they are and never reads: the settings of a game's own
-    // style files (`build.zig`'s `style`), or of the application's own passes.
-    application: [gpu.Frame3D.application_rows][4]f32 = @splat(@splat(0)),
-    // Rows for a game's own composition (`compose.slang`), which the engine
-    // hands the output as they are and never reads.
-    compose: [gpu.Frame3D.compose_rows][4]f32 = @splat(@splat(0)),
-    // Whether the overhead map is baked, for an application whose passes read
-    // the height of what stands over the ground (rain landing on roofs and
-    // crowns). Off by default: the bake redraws every caster whenever one
-    // moves, and nothing in the frame reads it.
-    overhead: bool = false,
-    // The fog volumes' medium (`Engine.setFogVolumes`): the share of light it
-    // scatters rather than absorbs, by channel; how strongly it scatters
-    // forward, the Henyey-Greenstein anisotropy in (-1, 1); the share of the
-    // ambient it takes; and the steps along each ray through the volumes.
-    fog_albedo: res.Vec3 = .{ 0.9, 0.92, 0.95 },
-    fog_anisotropy: f32 = 0.4,
-    fog_ambient: f32 = 1,
-    fog_steps: u32 = 24,
-    // The fog's shadow on itself, toward the sun and the sky: what its optical
-    // depth is multiplied by, zero for none, and how far it is gathered from,
-    // in metres.
-    fog_self_shadow: f32 = 1,
-    fog_shadow_reach: f32 = 1.5,
-
-    pub fn pack(self: FrameZeroLook, shadow_matrix: gpu.Mat4, shadow_fit: ?scene.SunShadowFit, shadow_ready: bool) gpu.Frame3D.Light {
-        // A texel's depth in the forward [0, 1] the map stores is its world
-        // size over the fit's depth span.
-        const texel = if (shadow_fit) |fit| fit.texel_world_size else 0;
-        const depth_bias = if (shadow_fit) |fit| self.shadow_depth_bias_texels * texel / fit.depth_span else 0;
-        var toward = lane(self.day.toward);
-        toward[3] = if (self.day.source != .none and shadow_ready) 1 else 0;
-        var fog = lane(self.day.fog);
-        fog[3] = self.day.fog_density;
-        var moon = lane(self.moon_toward);
-        moon[3] = self.moon_earthshine;
-        var sun_disc = lane(self.sun_disc_radiance);
-        sun_disc[3] = @cos(self.sun_angular_radius);
-        var moon_disc = lane(self.moon_disc_radiance);
-        moon_disc[3] = @sin(self.moon_angular_radius);
-        return .{
-            .toward = toward,
-            .direct = lane(self.day.direct),
-            .ambient_sky = lane(self.day.ambient_sky),
-            .ambient_ground = lane(self.day.ambient_ground),
-            .zenith = lane(self.day.zenith),
-            .horizon = lane(self.day.horizon),
-            .fog = fog,
-            .fog_shape = .{ self.fog_reference_height, self.fog_scale_height, self.fog_max_distance, 0 },
-            .sun_toward = lane(self.sun_toward),
-            .moon_toward = moon,
-            .sun_disc = sun_disc,
-            .moon_disc = moon_disc,
-            .clouds = self.clouds,
-            .shadow_view_projection = shadow_matrix,
-            .shadow = .{ depth_bias, self.shadow_normal_offset_texels * texel, 0, 0 },
-            .moon_north = .{ self.moon_north[0], self.moon_north[1], self.moon_north[2], self.moon_albedo_mean },
-            .star_rotation = .{ lane(self.star_rotation[0]), lane(self.star_rotation[1]), lane(self.star_rotation[2]) },
-            .star_air = .{
-                self.star_zenith_transmittance[0],
-                self.star_zenith_transmittance[1],
-                self.star_zenith_transmittance[2],
-                if (@reduce(.Max, self.star_zenith_transmittance) > 0) @max(self.star_gain, 0) else 0,
-            },
-            // The frame's, set where the camera is snapped.
-            .pattern = @splat(0),
-            // The engine's bake, not the look's: written over these as the
-            // volumes are.
-            .overhead_view_projection = gpu.mat4(zm.identity()),
-            .overhead = @splat(0),
-            .application = self.application,
-            // The level's, not the look's: the engine writes its volumes over these.
-            .fog_volumes = @splat(@splat(0)),
-        };
-    }
-};
-
-// Only a recorded bake is retained. A pending fit stays on the frame's stack
-// until recordShadow has written its map before the main pass reads it.
-//
-// The map keeps the still casters apart from the moving ones (`RecordBatch.moves`),
-// so a bake is whole, when the still ones or the view changed, or of the moving
-// ones alone over the still ones as they were.
-pub const FrameZeroShadow = struct {
-    source: scene.DayLightSource = .none,
-    fit: ?scene.SunShadowFit = null,
-    // The still casters changed since the last whole bake.
-    dirty: bool = true,
-    // A moving caster moved since the last bake of either kind. Kept through
-    // ambient-only twilight, so the map catches up when a source shines again
-    // even if its direction is the one it left.
-    moved: bool = false,
-
-    // Whether a whole bake is due.
-    pub fn needsBake(self: FrameZeroShadow, day: scene.DayLight) bool {
-        if (day.source == .none) return false;
-        const fit = self.fit orelse return true;
-        return self.dirty or self.source != day.source or fit.stale(day.toward);
-    }
-
-    // Whether a bake of the moving casters is, when a whole one is not.
-    pub fn needsMovingBake(self: FrameZeroShadow, day: scene.DayLight) bool {
-        return self.moved and day.source != .none and self.fit != null;
-    }
-};
-
-// The overhead map's bake: as the shadow's, with no light to follow, since it
-// always looks straight down.
-pub const FrameZeroOverhead = struct {
-    fit: ?scene.SunShadowFit = null,
-    dirty: bool = true,
-    moved: bool = false,
-
-    pub fn needsBake(self: FrameZeroOverhead, wanted: bool) bool {
-        return wanted and (self.fit == null or self.dirty);
-    }
-
-    pub fn needsMovingBake(self: FrameZeroOverhead, wanted: bool) bool {
-        return wanted and self.moved and self.fit != null;
-    }
-};
-
-pub const Look = struct {
-    frame_zero: FrameZeroLook = .{},
-    // The block the shader reads. Whose lights these are is the application's
-    // decision: an asset's own, or one diagnostic sun over every model.
-    lights: []const gpu.LightUniform = &.{},
-    // How far the shown indirect light has gone from the older key toward the
-    // newer, in [0, 1].
-    indirect_blend: f32 = 0,
-    // The share of the preparation in progress that should be recorded by the
-    // end of this frame, in [0, 1]. The application paces it by its own clock.
-    indirect_progress: f32 = 0,
-    sun_shadow: scene.SunShadowSettings = .{},
-    // How the local lights' shadows are read. Off at the default strength of
-    // zero; which lights cast, and through what, is `refitLocalShadows`.
-    local_shadow: gpu.LocalShadowUniform = .{},
-    // Light from everywhere, added to the environment's; none by default.
-    ambient: gpu.AmbientUniform = .{},
-    // The glow the background draws around each directional light; none by
-    // default.
-    halo: gpu.Halo = .{},
-    // The low cloud layer the background draws over the sky and the surfaces
-    // take shadow from, in the textures `setClouds` installed; none by
-    // default (a zero period). The engine writes its `frame`.
-    clouds: gpu.Clouds = .{},
-    high_clouds: gpu.HighClouds = .{},
-    stars: gpu.Stars = .{},
-    moon: gpu.Moon = .{},
-    // One term of the main pass alone, for looking at it; the shaded frame
-    // by default.
-    debug_view: gpu.DebugView = .shaded,
-    // Temporary: `gpu.Debug.probe_test`.
-    probe_test: u32 = 0,
-    // How much of that ambient reaches each pixel, estimated from the depth.
-    // Off by default.
-    ambient_occlusion: scene.AmbientOcclusionSettings = .{},
-    screen_shadows: scene.ScreenShadowSettings = .{},
-    box_occlusion: gpu.BoxOcclusion = .{},
-    background: gpu.Background = .clear,
-    // Null runs no chain and composites none. Not a look with everything at
-    // zero: that would still cost the chain.
-    bloom: ?gpu.BloomSettings = null,
-    post: gpu.PostSettings = .{},
-    // How many frames the sub-pixel jitter cycles through (`scene.jitter`), or
-    // zero for none. Off by default: without a temporal pass that gathers the
-    // frames together, a jittered picture only shimmers.
-    jitter_phases: u32 = 0,
-    // Read only when `Options.upscaler` is `.fsr`.
-    fsr: FsrLook = .{},
-};
-
-// The temporal pass's two fillers. `resolve` is the engine's own draw;
-// `fsr` is AMD FSR 3.1 (`lenore-fsr`) writing the same picture from compute.
-// FSR needs storage images without a declared format, the HDR format as one,
-// and quad subgroup operations in compute; without them `initRenderer` fails.
-pub const Upscaler = enum { resolve, fsr };
-
-// Whether the engine was built with FSR (`zig build -Dfsr`). Without it
-// `lenore-fsr` is not part of the build, and `.fsr` fails `initRenderer`
-// rather than falling back to the resolve without saying so.
-pub const fsr_available = build_options.fsr;
-const fsr = if (fsr_available) @import("lenore-fsr") else struct {};
-
-// FSR's tuning, and nothing to tune in a build without it.
-pub const FsrTuning = if (fsr_available) fsr.Tuning else struct {};
-
-const FsrState = if (fsr_available) struct {
-    // Null when the resolve fills the picture. Rebuilt on a resize, at the
-    // new extents.
-    upscaler: ?*fsr.Upscaler = null,
-    // The tuning the upscaler holds, so a change in the look is applied once.
-    tuning: fsr.Tuning = .{},
-    // The next dispatch discards the history: the first one, a resize, a cut.
-    reset: bool = false,
-} else struct {};
-
-// FSR's settings that may change between frames.
-pub const FsrLook = struct {
-    // Contrast-adaptive sharpening after the upscale, 0 to 1, or none.
-    sharpness: ?f32 = null,
-    tuning: FsrTuning = .{},
-    // The upscaler's internal state in place of the picture.
-    debug_view: bool = false,
-};
-
-// A model whose triangles the indirect light is traced against, placed in the
-// world by `matrix` (the same row-vector matrix a prop copy is placed by).
-pub const IndirectSource = struct {
-    model: *const gltf.importer.Model,
-    matrix: zm.Mat,
-};
-
-pub const IndirectSettings = struct {
-    // What the probes cover, in world space.
-    bounds: res.Aabb,
-    // Between neighbouring probes, in metres.
-    spacing: f32 = 0.5,
-    // Updates at build time. Each carries the light one bounce further, and
-    // with hysteresis each also averages another set of ray directions in.
-    iterations: u32 = 256,
-    // Updates of a key warm-started from the one before. At a hysteresis of
-    // 0.98, 64 updates keep 0.98^64, about 0.27, of the key they started from.
-    warm_iterations: u32 = 64,
-    // The most probe updates a frame records for a preparation. Provisional:
-    // measured in Reclaim on a Radeon 780M (6438 probes), a frame's slices
-    // cost about 0.85 us a probe on average and a capped frame up to 2 ms,
-    // against 0.58 us a probe in a settle's back-to-back updates.
-    max_probes_per_frame: u32 = 1024,
-    // The most of a probe that survives an update: the first updates average
-    // every ray so far, and past this share each keeps it (see
-    // `Probes.settleHysteresis`).
-    hysteresis: f32 = 0.98,
-    // How far a ray looks before it counts as leaving the scene, in metres.
-    max_distance: f32 = 60,
-    // Maximum Rec. 709 luminance returned by one probe ray.
-    max_ray_radiance: f32 = std.math.inf(f32),
-};
-
-// The directional light the sun's shadow cascades are fitted to, and the
-// cascades.
-//
-// One value rather than two, because the index carried to the device and the
-// direction the fits were built from have to name the same entry. Two fields
-// set separately agree by order, which is a thing that stops being true.
-pub const Sun = struct {
-    index: u32,
-    cascades: scene.SunCascades,
-};
-
-// What the frame knows when it decides whether to re-record the shadow map.
-//
-// Split from the engine because it is the whole of the policy and every input
-// is a bool, so the rule can be stated against a table instead of against a
-// device.
-pub const ShadowBakeRequest = struct {
-    // Shadows are switched on and a light was fitted. Either being false makes
-    // the map unread this frame.
-    shadows_on: bool,
-    // What the previous frame decided, which is what makes the off-to-on edge
-    // visible.
-    were_on: bool,
-    // The fit changed, or nothing has been baked since a level was installed.
-    map_stale: bool,
-    casters_move: bool,
-
-    // Off is `reuse` and not a third state, because the renderer has none: it
-    // bakes once on its own account so a lookup never reads an image nothing
-    // wrote, and `reuse` never opens the pass again after that. The shader
-    // returns before it samples when the strength is zero, so an unread map
-    // costs a frame nothing, and the leftover is one bake at load.
-    //
-    // Switching shadows back on always re-bakes. While they were off nothing
-    // kept the map current: casters moved and the sun may have, so it holds
-    // whichever moment last wrote it.
-    pub fn decide(self: ShadowBakeRequest) gpu.ShadowBake {
-        if (!self.shadows_on) return .reuse;
-        if (!self.were_on) return .rebake;
-        if (self.map_stale) return .rebake;
-        return if (self.casters_move) .rebake else .reuse;
-    }
-};
-
 // The face interface text is drawn with, asked of the host by role.
 pub const InterfaceFont = struct {
     // Logical points, turned into pixels once at the scale the window reports
@@ -615,7 +257,7 @@ pub const Options = struct {
     // file names itself here with that file's basename.
     app_id: [:0]const u8 = "lenore",
     extent: platform.Extent2D = .{ .width = 1280, .height = 720 },
-    present: gpu.PresentModePreference = .fifo,
+    present: gpu.swapchain.PresentModePreference = .fifo,
 
     // The fraction of each side of the surface the scene is rasterized at. One
     // is the surface itself. Below it the HDR and depth targets are smaller
@@ -643,11 +285,11 @@ pub const Options = struct {
 
     // What one frame's rings hold. The joint bound is what a level's joint plan
     // packs into, so the two are the same number and not two copies of it.
-    frame_capacity: gpu.FrameCapacity = .{ .instances = 64, .joints = 256 },
+    frame_capacity: gpu.frame_set.Capacity = .{ .instances = 64, .joints = 256 },
     // What the morph prepass holds. The Khronos morph samples reach two
     // registrations of eight targets, and a face rig is the shape that would
     // move these.
-    morph_capacity: gpu.MorphCapacity = .{ .meshes = 16, .weights = 256 },
+    morph_capacity: gpu.morph.Capacity = .{ .meshes = 16, .weights = 256 },
     // The largest material count a level may carry. A capacity and not a count:
     // the descriptor table is allocated once here, so one device serves models
     // of different sizes without rebuilding a pipeline.
@@ -677,13 +319,13 @@ pub const Options = struct {
     // megabytes each.
     //
     // DECIDE: the size is provisional, half the sun's, because a lamp lights a
-    // room and the sun a scene. Closed by Reclaim's base under its own lamps.
+    // room and the sun a scene. Closed by a lamp-lit interior on the device.
     local_shadow_map_size: u32 = 1024,
     local_shadow_layers: u32 = 0,
 
     // What one frame's overlay may hold. The defaults are the pass's own, and
     // an application that draws more than a few panels sets its own.
-    ui_capacity: gpu.UiCapacity = .{},
+    ui_capacity: gpu.ui.Capacity = .{},
     // What one frame's widget tree may hold. Separate from `ui_capacity`
     // because these are the UI module's arrays: a renderer has no word for a
     // region, and a capacity it cannot use does not belong in its struct.
@@ -730,7 +372,7 @@ pub const Options = struct {
     temporal: bool = false,
 
     // What fills the temporal pass's picture when `temporal` is on.
-    upscaler: Upscaler = .resolve,
+    upscaler: upscaling.Upscaler = .resolve,
     // FSR's 16-bit variants where the device enables 16-bit arithmetic.
     fsr_fp16: bool = true,
 
@@ -738,11 +380,11 @@ pub const Options = struct {
     // transforms, MASK depth prepass and descriptor layouts; only the two
     // shaded fragment entry points are exchanged. Null is the engine's glTF PBR
     // implementation.
-    scene_shading: ?gpu.SceneShading = null,
+    scene_shading: ?gpu.renderer.SceneShading = null,
 
     // The shader that fills every pixel no opaque surface covered. Null is the
     // engine's own, which samples the environment cube along the view ray.
-    background_shader: ?gpu.SkyShader = null,
+    background_shader: ?gpu.sky.Shader = null,
 
     // The shader that presents: what turns the HDR target into the image the
     // swapchain hands over. Null is the engine's own, which exposes the target,
@@ -756,7 +398,7 @@ pub const Options = struct {
     // application's: an upscaler, a different operator, fog, or a look that
     // belongs to one game rather than to every application built on this
     // engine.
-    post_shader: ?gpu.PostShader = null,
+    post_shader: ?gpu.post.Shader = null,
 };
 
 pub const Engine = struct {
@@ -802,37 +444,25 @@ pub const Engine = struct {
 
     memory: gpu.MemoryAllocator,
     staging: gpu.StagingPool,
-    setup_pool: gpu.OneShotPool,
+    setup_pool: gpu.commands.OneShotPool,
     // Declared before the subsystems that borrow it and torn down after them,
     // which is the ordering the borrow requires. Lifetimes are the engine's to
     // own, not a subsystem's: the ring this is keyed to is the one the frame
     // loop below drives, and the texture cache and the morph prepass both hand
     // their device resources to it.
-    retirement: gpu.ResourceRetirement,
+    retirement: gpu.retirement.ResourceRetirement,
     textures: gpu.TextureCache,
-    samplers: gpu.SamplerCache,
-    morph_pass: gpu.MorphPass,
-    ui_pass: gpu.UiPass,
+    samplers: gpu.sampler.SamplerCache,
+    morph_pass: gpu.morph.MorphPass,
+    ui_pass: gpu.ui.UiPass,
     // The neutral image a solid fill samples. Registered once, from the texture
     // cache's own white texel, so the overlay creates no image of its own to
     // draw a rectangle.
     ui_white: res.ImageHandle,
 
     // The fonts, and the one image every face's coverage is packed into.
-    //
-    // One image for all of them, because a draw command names an image: a
-    // second one is a second command, and a label in two weights would cost two
-    // draws instead of one. It holds four channels of coverage per texel, which
-    // is what lets one pipeline draw a solid fill, a grayscale glyph and a
-    // glyph measured per colour stripe with no branch between them.
     fonts: font_module.Fonts,
-    glyph_image: gpu.Image,
-    // One copy of the atlas per frame slot. Sized to the whole of it so that a
-    // dirty region always fits and there is no second upload path for the case
-    // where it does not: loading a face dirties most of the atlas at once, and
-    // splitting that across frames would be a mechanism serving one event.
-    glyph_staging: gpu.PerFrame(u32),
-    glyph_atlas: res.ImageHandle,
+    glyph_atlas: GlyphAtlas,
     // What `Options.interface_font` opened. Null when it asked for none, when
     // the host had no font to give, and when the one it named did not open.
     interface_font: ?font_module.FontId,
@@ -847,65 +477,24 @@ pub const Engine = struct {
     ui: ui_module.Host,
     // Exactly one frame owner is initialized; frame zero owns no reference resources.
     renderer: ?gpu.Renderer,
-    frame3d: ?*gpu.Frame3D.Frame,
-    frame_zero_shadow: FrameZeroShadow,
-    frame_zero_overhead: FrameZeroOverhead,
-    materials: gpu.MaterialStorage,
+    frame3d: ?*gpu.frame3d.Frame,
+    materials: gpu.materials.MaterialStorage,
     // FSR, when built and asked for (`Options.upscaler`).
-    fsr_state: FsrState,
+    fsr_state: upscaling.State,
 
     camera: scene.Camera,
     previous_view_projection: ?zm.Mat,
     // Where the cloud layer stood over the ground on the last frame drawn
-    // (`gpu.Clouds.offset`), for how far the cloud pass moves its history.
+    // (`gpu.uniforms.Clouds.offset`), for how far the cloud pass moves its history.
     previous_cloud_offset: [2]f32,
     // This frame's sub-pixel offset in the framebuffer's device coordinates,
     // which the camera block and the occlusion pass both carry.
     frame_jitter: [2]f32,
     look: Look,
-    sun: ?Sun,
+    // Every shadow map's fit and the state its bake is decided from.
+    shadows: shadow.Shadows,
 
-    // Set when the maps no longer describe what the scene casts: a level was
-    // installed, or a setting the bake reads changed. Every cascade is baked
-    // again, one per frame, and nothing is faded across it.
-    shadow_dirty: bool,
-    sun_cascade_widths: [scene.max_sun_cascades - 1]f32,
-    sun_cascade_count: u32,
-    // Bakes of each sun cascade since init, nearest first, and of every
-    // cascade by what made it wait. Diagnostic: a window's difference says
-    // which cascade cost its bakes and why.
-    sun_cascade_bakes: [gpu.max_sun_cascades]u64,
-    sun_bake_reasons: std.EnumArray(scene.SunCascadeBakeReason, u64),
-    // What the previous frame decided, so the off-to-on edge is detectable. A
-    // level or a look can change between any two frames.
-    shadows_were_on: bool,
-
-    // The local layers `refitLocalShadows` gave out, in layer order, and how
-    // many. The light block carries the same prefix and the bake draws through
-    // it, so the two cannot be filled from different fits.
-    local_matrices: [gpu.max_shadow_layers]gpu.Mat4,
-    local_layer_count: usize,
-    // Set when the layers changed since the last local bake, as `shadow_dirty`
-    // is for the sun's.
-    local_shadow_dirty: bool,
-
-    // The indirect-light probe field, once `buildIndirect` made one, and the
-    // grid the light block carries to the main pass while it exists.
-    probe_field: ?gpu.ProbeField,
-    probe_grid: gpu.ProbeGridUniform,
-    // Meaningful while `probe_field` is not null.
-    indirect_settings: IndirectSettings,
-    // The slot that recorded the final slice; only its completed fence makes
-    // promotion and reuse of the preparation light buffer safe.
-    indirect_completion: ?usize,
-    // How long the last `buildIndirect` took on the host, waiting for the
-    // device included: the acceleration structures and every settle update.
-    indirect_build_ns: u64,
-    // One sentinel after the last source also bounds primitive lookups.
-    indirect_source_offsets: []usize,
-    indirect_lights: [gpu.max_lights]gpu.LightUniform,
-    indirect_light_count: usize,
-    indirect_lighting: gpu.Probes.Lighting,
+    indirect: indirect.Indirect,
 
     frame_clock: FrameClock,
     // Where the host time of a frame went and how fast the frames came. A
@@ -919,39 +508,29 @@ pub const Engine = struct {
     // Apart from `metrics`, which reads no clock and touches no device. Where
     // the marks below go is which passes a frame is made of, and that is this
     // file's answer rather than a measurement's.
-    gpu_timer: ?gpu.GpuTimer,
+    gpu_timer: ?gpu.timing.GpuTimer,
     // The last frame slot's decomposition, read where its fence signalled.
     // Null until a frame has been submitted and come back.
-    last_gpu: ?gpu.GpuTimings,
+    last_gpu: ?gpu.timing.Frame,
     // What that same slot's frame carried, as the meter measured it. Read at the
     // same point and for the same reason: both are values the device produced,
     // and the fence is where a slot's results are known to exist. Null until a
     // metered frame has come back, and null for good in a run that does not
     // meter.
-    last_meter: ?gpu.MeterCells,
-    last_probe_inspection: ?gpu.ProbeInspection = null,
+    last_meter: ?gpu.meter.Cells,
+    last_probe_inspection: ?gpu.probe_light.ProbeInspection = null,
     probe_inspection_generation: u64 = 0,
     probe_inspection_requested: bool = false,
 
-    // Which bank of `sky_table_keys` the installed sky's tables are held
-    // under, and the split-sum table, built once; null until `setAtmosphere`.
-    sky_keys: ?u1,
-    sky_brdf: ?gpu.BoundTexture,
-    // Which of `cloud_keys` holds the installed cloud textures; null while
-    // the scene set holds the black fallbacks.
-    cloud_bank: ?u1,
-    high_cloud_bank: ?u1,
-    star_bank: ?u1,
-    moon_bank: ?u1,
-    // Which of `style_texture_keys` holds the style's texture; null while the
+    // The sky's installed textures, in either frame.
+    sky: sky.Sky,
+    // The texture a game's own composition reads; nothing installed while the
     // output reads the black fallback.
-    style_texture_bank: ?u1,
+    style_texture: Banked(1),
     // Frame zero's fog volumes as the light block carries them, and how many
     // the fog pass marches through.
     fog_rows: FogRows,
     fog_count: u32,
-    moon_glow_bank: ?u1,
-    star_field: ?gpu.StarField,
     // Frames that reached `record`. Not the presented count: a present that
     // fails leaves the frame recorded, and everything the recording counted
     // happened either way.
@@ -960,7 +539,7 @@ pub const Engine = struct {
 
     pub fn requestProbeInspection(self: *Engine) !void {
         _ = try self.referenceRenderer();
-        if (self.probe_grid.enabled != 0) self.probe_inspection_requested = true;
+        if (self.indirect.grid.enabled != 0) self.probe_inspection_requested = true;
     }
 
     // Initialization is in place because native callbacks retain &self.input.
@@ -976,7 +555,7 @@ pub const Engine = struct {
     // shader slices and entry names in `options` remain borrowed until
     // `initRenderer` returns.
     pub fn initDevice(self: *Engine, allocator: Allocator, options: Options) !void {
-        const morph_capacity: gpu.MorphCapacity = .{
+        const morph_capacity: gpu.morph.Capacity = .{
             .meshes = @max(options.morph_capacity.meshes, 1),
             .weights = @max(options.morph_capacity.weights, 1),
         };
@@ -1105,10 +684,7 @@ pub const Engine = struct {
                 return error.InvalidPixelArt;
         }
 
-        self.sun_cascade_widths = options.sun_cascade_widths;
-        self.sun_cascade_count = options.sun_cascade_count;
-        self.sun_cascade_bakes = @splat(0);
-        self.sun_bake_reasons = .initFill(0);
+        self.shadows = .init(options.sun_cascade_widths, options.sun_cascade_count);
         self.renderer_options = .{
             .frame_renderer = options.frame_renderer,
             .render_scale = options.render_scale,
@@ -1196,7 +772,7 @@ pub const Engine = struct {
 
         self.frame3d = null;
         if (options.frame_renderer == .frame_zero) {
-            const frame3d = try allocator.create(gpu.Frame3D.Frame);
+            const frame3d = try allocator.create(gpu.frame3d.Frame);
             errdefer allocator.destroy(frame3d);
             try frame3d.init(&self.context, &self.memory, allocator, .{
                 .frames = frames_in_flight,
@@ -1214,21 +790,16 @@ pub const Engine = struct {
             allocator.destroy(frame3d);
             self.frame3d = null;
         };
-        self.frame_zero_shadow = .{};
-        self.frame_zero_overhead = .{};
-
         self.fsr_state = .{};
         if (options.frame_renderer == .reference and options.temporal and options.upscaler == .fsr) {
-            if (comptime fsr_available) {
-                self.fsr_state.upscaler = try self.createUpscaler();
+            if (comptime upscaling.fsr_available) {
+                try self.fsr_state.start(self.upscalerDevice(), try self.referenceRenderer(), self.look.fsr.tuning);
             } else {
                 log.err("FSR was asked for, but the engine was built without it (zig build -Dfsr)", .{});
                 return error.FsrNotBuilt;
             }
         }
-        errdefer if (comptime fsr_available) {
-            if (self.fsr_state.upscaler) |upscaler| upscaler.deinit();
-        };
+        errdefer if (comptime upscaling.fsr_available) self.fsr_state.deinit();
 
         self.materials = try .init(&self.context, &self.memory, options.material_capacity);
         errdefer self.materials.deinit();
@@ -1255,26 +826,26 @@ pub const Engine = struct {
             // The cloud slots are written before any frame can record; with no
             // textures the layer's period is zero and no shader reads them.
             renderer.setClouds(.{
-                .map = try self.textures.fallback(.black, gpu.cloudMapSampler),
-                .shape = try self.textures.fallback(.black_volume, gpu.cloudMapSampler),
-                .detail = try self.textures.fallback(.black_volume, gpu.cloudMapSampler),
-                .flow = try self.textures.fallback(.black_volume, gpu.cloudMapSampler),
+                .map = try self.textures.fallback(.black, gpu.cloud_map.sampler_config),
+                .shape = try self.textures.fallback(.black_volume, gpu.cloud_map.sampler_config),
+                .detail = try self.textures.fallback(.black_volume, gpu.cloud_map.sampler_config),
+                .flow = try self.textures.fallback(.black_volume, gpu.cloud_map.sampler_config),
             });
             // Black fibres keep 0.65 of the strands at the default contrast
             // until the application installs both baked textures.
-            const high_fallback = try self.textures.fallback(.black, gpu.highCloudMapSampler);
+            const high_fallback = try self.textures.fallback(.black, gpu.cloud_map.high_sampler_config);
             renderer.setHighClouds(high_fallback, high_fallback);
-            renderer.setMoonMap(try self.textures.fallback(.white, gpu.moonMapSampler));
-            renderer.setStarMap(try self.textures.fallback(.black, gpu.starMapSampler));
+            renderer.setMoonMap(try self.textures.fallback(.white, gpu.star_field.sampler_config));
+            renderer.setStarMap(try self.textures.fallback(.black, gpu.star_field.sampler_config));
             // Black is (0, 0, 0, 1): no cloud's light and the whole sky through.
             if (renderer.clouds == null)
                 renderer.setCloudLayer(try self.textures.fallback(.black, .{})) catch unreachable;
         }
         if (self.frame3d) |frame3d| {
-            frame3d.sky.setMoonMap(try self.textures.fallback(.white, gpu.moonMapSampler));
-            frame3d.sky.setStarSky(try self.textures.fallback(.black_cube, gpu.Frame3D.star_sky_sampler));
-            frame3d.sky.setMoonGlow(try self.textures.fallback(.black_volume, gpu.Frame3D.moon_glow_sampler));
-            frame3d.output.setTexture(try self.textures.fallback(.black, gpu.Frame3D.texture_sampler));
+            frame3d.sky.setMoonMap(try self.textures.fallback(.white, gpu.star_field.sampler_config));
+            frame3d.sky.setStarSky(try self.textures.fallback(.black_cube, gpu.frame3d.star_sky_sampler));
+            frame3d.sky.setMoonGlow(try self.textures.fallback(.black_volume, gpu.frame3d.moon_glow_sampler));
+            frame3d.output.setTexture(try self.textures.fallback(.black, gpu.frame3d.texture_sampler));
         }
         self.ui_white = try self.ui_pass.registry.add(
             &self.context,
@@ -1287,68 +858,16 @@ pub const Engine = struct {
         self.fonts = try .init(allocator, options.font_capacity);
         errdefer self.fonts.deinit(allocator);
 
-        const atlas_size = options.font_capacity.atlas_size;
-        self.glyph_image = try .init(&self.context, &self.memory, .{
-            .width = atlas_size,
-            .height = atlas_size,
-            .format = .r8g8b8a8_unorm,
-            .usage = .{ .sampled_bit = true, .transfer_dst_bit = true },
-            // No swizzle. A glyph measured per colour stripe stores three
-            // different numbers and a fourth for the pixel as a whole, so the
-            // channels are read as they are; the atlas writes one coverage into
-            // all four when there is only one, which is what the view used to
-            // do with a mapping.
-        });
-        errdefer self.glyph_image.deinit();
-
-        // A quarter of the atlas's bytes, because a copy names a byte offset
-        // and `vkCmdCopyBufferToImage` requires a multiple of four: a ring of
-        // `u32` carries that alignment in the type rather than in arithmetic
-        // this file would have to keep true. Four channels to a texel makes the
-        // division exact.
-        self.glyph_staging = try .init(
-            &self.context,
-            &self.memory,
-            frames_in_flight,
-            @as(usize, atlas_size) * atlas_size * font_module.atlas_channels / 4,
-            .{ .transfer_src_bit = true },
-        );
-        errdefer self.glyph_staging.deinit();
-
-        const glyph_sampler = try self.samplers.get(allocator, .{
-            // A glyph quad is snapped to whole pixels and sized in whole
-            // texels, so the filter reads texel centres and linear returns what
-            // nearest would. Clamping matters more: the atlas has one texel of
-            // unwritten padding around every glyph, and a repeat mode would
-            // wrap the far edge into it.
-            .address_mode_u = .clamp_to_edge,
-            .address_mode_v = .clamp_to_edge,
-            .mipmap_mode = .nearest,
-            .anisotropic = false,
-        });
-        self.glyph_atlas = try self.ui_pass.registry.add(
-            &self.context,
-            allocator,
-            self.glyph_image.view,
-            glyph_sampler,
-            .coverage,
-        );
-
-        // Into the layout the frame path expects to find it in. Nothing has
-        // been copied, so what the image holds is undefined; that is sound
-        // because a texel is only ever sampled through a placement, and a
-        // placement exists only for a glyph whose rows have been uploaded.
-        var atlas_setup: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
-        self.glyph_image.recordLayoutTransition(
-            atlas_setup.commandBuffer(),
-            .to_transfer_destination,
-        );
-        self.glyph_image.recordLayoutTransition(
-            atlas_setup.commandBuffer(),
-            .toShaderRead(.{ .fragment_shader_bit = true }),
-        );
-        try atlas_setup.finish();
-        atlas_setup.deinit();
+        self.glyph_atlas = try .init(.{
+            .allocator = allocator,
+            .context = &self.context,
+            .memory = &self.memory,
+            .staging = &self.staging,
+            .pool = self.setup_pool.handle,
+            .samplers = &self.samplers,
+            .frames = frames_in_flight,
+        }, &self.ui_pass.registry, options.font_capacity.atlas_size);
+        errdefer self.glyph_atlas.deinit();
 
         self.interface_font = if (options.interface_font) |wanted|
             try self.openInterfaceFont(wanted)
@@ -1375,17 +894,10 @@ pub const Engine = struct {
         self.last_probe_inspection = null;
         self.probe_inspection_generation = 0;
         self.probe_inspection_requested = false;
-        self.sky_keys = null;
-        self.sky_brdf = null;
-        self.cloud_bank = null;
-        self.high_cloud_bank = null;
-        self.star_bank = null;
-        self.moon_bank = null;
-        self.style_texture_bank = null;
+        self.sky = .{};
+        self.style_texture = .init(.{ .{"lenore.style_texture.0"}, .{"lenore.style_texture.1"} });
         self.fog_rows = @splat(@splat(0));
         self.fog_count = 0;
-        self.moon_glow_bank = null;
-        self.star_field = null;
         if (options.gpu_timing) {
             const support = self.context.timestampSupport();
             if (support.available()) {
@@ -1413,20 +925,9 @@ pub const Engine = struct {
             .pitch = -0.35,
         };
         self.look = .{};
-        self.sun = null;
-        self.shadow_dirty = true;
-        self.shadows_were_on = false;
-        self.local_matrices = undefined;
-        self.local_layer_count = 0;
-        self.local_shadow_dirty = true;
-        self.probe_field = null;
-        self.probe_grid = .none;
-        self.indirect_settings = undefined;
-        self.indirect_completion = null;
-        self.indirect_build_ns = 0;
-        self.indirect_source_offsets = &.{};
-        self.indirect_light_count = 0;
-        self.indirect_lighting = .{ .lights = &.{} };
+        self.shadows.reset();
+        self.shadows.were_on = false;
+        self.indirect = .{};
         self.frame_clock = .start(self.clock);
         self.metrics = .init(options.fps_window_ns);
         self.recorded_frames = 0;
@@ -1445,41 +946,24 @@ pub const Engine = struct {
 
         switch (self.init_phase) {
             .renderer => {
-                if (self.probe_field) |*field| field.deinit();
-                self.allocator.free(self.indirect_source_offsets);
+                self.indirect.deinit(self.allocator);
                 if (self.gpu_timer) |*timer| timer.deinit(&self.context);
                 self.materials.deinit();
-                if (comptime fsr_available) {
-                    if (self.fsr_state.upscaler) |upscaler| upscaler.deinit();
-                }
-                if (self.star_field) |*field| field.deinit();
-                if (self.star_bank) |bank| self.textures.release(star_keys[bank]);
-                if (self.moon_bank) |bank| self.textures.release(moon_keys[bank]);
-                if (self.style_texture_bank) |bank| self.textures.release(style_texture_keys[bank]);
-                if (self.moon_glow_bank) |bank| self.textures.release(moon_glow_keys[bank]);
+                if (comptime upscaling.fsr_available) self.fsr_state.deinit();
+                self.style_texture.release(&self.textures);
                 if (self.frame3d) |frame3d| {
                     frame3d.deinit();
                     self.allocator.destroy(frame3d);
                 }
                 if (self.renderer) |*renderer| renderer.deinit();
-                if (self.sky_keys) |bank| {
-                    self.textures.release(sky_table_keys[bank].transmittance);
-                    self.textures.release(sky_table_keys[bank].multiple);
-                }
-                if (self.sky_brdf != null) self.textures.release(sky_brdf_key);
-                if (self.high_cloud_bank) |bank| {
-                    self.textures.release(high_cloud_keys[bank]);
-                    self.textures.release(high_fibre_keys[bank]);
-                }
-                if (self.cloud_bank) |bank| for (cloud_keys[bank]) |key| self.textures.release(key);
+                self.sky.deinit(&self.textures);
                 self.ui_pass.deinit();
                 self.ui.deinit(self.allocator);
-                // After the pass, whose registry held the view and the sampler
-                // these two are, and after the drain at the top of this
+                // After the pass, whose registry named the atlas's view and
+                // sampler, and after the drain at the top of this
                 // function, which is what makes destroying an image the last
                 // frame sampled correct.
-                self.glyph_staging.deinit();
-                self.glyph_image.deinit();
+                self.glyph_atlas.deinit();
                 self.fonts.deinit(self.allocator);
             },
             .device => {},
@@ -1544,10 +1028,7 @@ pub const Engine = struct {
         model: *const @import("lenore-gltf").importer.Model,
     ) !void {
         try level.install(model, if (self.frame3d) |frame| .{ .frame_zero = frame } else .{ .reference = try self.referenceRenderer() }, &self.materials, &self.textures);
-        self.frame_zero_shadow = .{};
-        self.frame_zero_overhead = .{};
-
-        self.sun = null;
+        self.shadows.reset();
         // Until the application refits from its camera, the cascades are
         // centred on the scene.
         if (self.frame3d == null) try self.refitSun(level.world.bounds, level.world.sphere.centre);
@@ -1579,226 +1060,47 @@ pub const Engine = struct {
         self.morph_pass.reset();
         if (self.renderer) |*renderer| renderer.clearMaterials();
         if (self.frame3d) |frame3d| frame3d.clearMaterials();
-        self.frame_zero_shadow = .{};
-        self.frame_zero_overhead = .{};
         level.deinit(&self.textures);
-        self.sun = null;
         // Nothing is installed, so nothing can be recorded until something is.
-        // `Renderer.plan` enforces that on its own account; this is the map's
-        // half of the same statement.
-        self.shadow_dirty = true;
-        // The layers were fitted to lights in that level's block, which the
-        // caller replaces with the next level's.
-        self.local_layer_count = 0;
-        self.local_shadow_dirty = true;
+        // `Renderer.plan` enforces that on its own account; this is the maps'
+        // half of the same statement. The local layers were fitted to lights in
+        // that level's block, which the caller replaces with the next level's.
+        self.shadows.reset();
         // Traced against that level's geometry. The drain above is what makes
         // destroying it here correct.
-        self.dropIndirect();
+        self.indirect.drop(self.allocator, if (self.renderer) |*renderer| renderer else null);
     }
 
-    // Installs the physical sky. The host's transport tables are uploaded as
-    // they are (one source for the light the application computes and the sky
-    // the device draws), the split-sum table is built the first time, and the
-    // scene's environment becomes a black diffuse cube, the cube the
-    // atmosphere is drawn into, and that table. While installed it takes
-    // precedence over any environment a level installs, and the ambient's
-    // reflected share is zeroed each frame, since the cube holds the sky. Where
-    // the sun stands is `relightSky`'s.
+    // Installs the physical sky (`sky.Sky.setAtmosphere`). While installed it
+    // takes precedence over any environment a level installs, and the
+    // ambient's reflected share is zeroed each frame, since the cube holds the
+    // sky. Where the sun stands is `relightSky`'s.
     //
     // A load-time call: it waits for the device. A sky installed again uploads
     // under the other of two banks of keys, so the tables in use stay
-    // acquired until their replacements are in place.
-    //
-    // RGBA32F for the tables, which keeps the host's f32 values whole; the
-    // alpha is unused. The cube is RGBA16F and the split-sum table RG16F.
+    // acquired until their replacements are in place. The same holds for
+    // every texture setter below.
     pub fn setAtmosphere(self: *Engine, atmosphere: scene.Atmosphere, tables: *const scene.Tables) !void {
         const renderer = try self.referenceRenderer();
-        if (renderer.atmosphere_shader == null) return error.AtmosphereDisabled;
-        try atmosphere.validate();
-        try self.context.waitIdle();
-        const bank: u1 = if (self.sky_keys) |old| old ^ 1 else 0;
-        const keys = sky_table_keys[bank];
-
-        // Staging for the larger table; the smaller is written into its front.
-        const pixels = try self.allocator.alloc([4]f32, 256 * 64);
-        defer self.allocator.free(pixels);
-        var transfer: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
-        defer transfer.deinit();
-
-        try rgba(pixels, &tables.transmittance_lut);
-        const transmittance = try self.textures.acquireRaw(keys.transmittance, .{
-            .width = 256,
-            .height = 64,
-            .bytes = std.mem.sliceAsBytes(pixels),
-        }, .r32g32b32a32_sfloat, gpu.environmentSampler, &transfer);
-        errdefer if (!transfer.abandoned()) self.textures.release(keys.transmittance);
-
-        try rgba(pixels[0 .. 32 * 32], &tables.multiple_scattering_lut);
-        const multiple = try self.textures.acquireRaw(keys.multiple, .{
-            .width = 32,
-            .height = 32,
-            .bytes = std.mem.sliceAsBytes(pixels[0 .. 32 * 32]),
-        }, .r32g32b32a32_sfloat, gpu.environmentSampler, &transfer);
-        errdefer if (!transfer.abandoned()) self.textures.release(keys.multiple);
-
-        var brdf = self.sky_brdf;
-        if (brdf == null) {
-            const table = try self.allocator.create(scene.split_sum.Table);
-            defer self.allocator.destroy(table);
-            scene.split_sum.build(table);
-            brdf = try self.textures.acquireRaw(sky_brdf_key, .{
-                .width = scene.split_sum.size,
-                .height = scene.split_sum.size,
-                .bytes = std.mem.asBytes(table),
-            }, .r16g16_sfloat, gpu.environmentSampler, &transfer);
-        }
-        errdefer if (self.sky_brdf == null and !transfer.abandoned()) self.textures.release(sky_brdf_key);
-        try transfer.finish();
-
-        var environment = try gpu.Environment.neutral(&self.textures);
-        environment.lut = brdf.?;
-        try renderer.setAtmosphere(atmosphereParameters(atmosphere), transmittance, multiple, environment);
-
-        if (self.sky_keys) |old| {
-            self.textures.release(sky_table_keys[old].transmittance);
-            self.textures.release(sky_table_keys[old].multiple);
-        }
-        self.sky_keys = bank;
-        self.sky_brdf = brdf;
+        try self.sky.setAtmosphere(self.skyDevice(), renderer, atmosphere, tables);
         self.look.background = .environment;
     }
 
-    // `gpu.AtmosphereParameters`' rows, in the order its comment lists them.
-    // The viewer stands at the reference's offset above the ground, taken as
-    // the f32 difference of the two radii, which is the altitude the host's
-    // march starts from too.
-    fn atmosphereParameters(a: scene.Atmosphere) gpu.AtmosphereParameters {
-        return .{ .rows = .{
-            .{ a.bottom_radius, a.top_radius, a.rayleigh_scale_height, a.mie_scale_height },
-            .{ a.rayleigh_scattering[0], a.rayleigh_scattering[1], a.rayleigh_scattering[2], 0 },
-            .{ a.mie_scattering[0], a.mie_scattering[1], a.mie_scattering[2], 0 },
-            .{ a.mie_extinction[0], a.mie_extinction[1], a.mie_extinction[2], 0 },
-            .{ a.ozone_absorption[0], a.ozone_absorption[1], a.ozone_absorption[2], 0 },
-            .{ a.ozone_layer_width, a.ozone_linear_0, a.ozone_constant_0, a.ozone_linear_1 },
-            .{ a.ozone_constant_1, a.aerosol, a.ozone, a.mie_g },
-            .{ a.sky_samples_min, a.sky_samples_max, (a.bottom_radius + scene.planet_radius_offset) - a.bottom_radius, 0 },
-            .{ a.ground_albedo[0], a.ground_albedo[1], a.ground_albedo[2], 0 },
-            .{ a.bottom_radius + a.airglow_bottom, a.bottom_radius + a.airglow_top, a.airglow_field, 0 },
-        } };
-    }
-
-    // A host table's RGB texels as RGBA, row by row, refusing anything a
-    // transport table cannot hold.
-    fn rgba(out: [][4]f32, table: anytype) error{InvalidAtmosphereTables}!void {
-        var index: usize = 0;
-        for (table) |row| for (row) |texel| {
-            for (texel) |c| if (!std.math.isFinite(c) or c < 0) return error.InvalidAtmosphereTables;
-            out[index] = .{ texel[0], texel[1], texel[2], 1 };
-            index += 1;
-        };
-    }
-
-    // Installs the low cloud layer's textures, which `Look.clouds` then
-    // places: the weather map `map_side` texels square, the shape, detail and
-    // flow volumes their sides cubed, all RGBA8 with x fastest (`lenore-scene`'s
-    // `clouds` bakes them). A load-time call that waits for the device; the
-    // textures in use stay acquired until their replacements are in.
-    pub fn setClouds(self: *Engine, textures: CloudTextures) !void {
+    // The low cloud layer's textures, which `Look.clouds` then places.
+    pub fn setClouds(self: *Engine, textures: sky.CloudTextures) !void {
         const renderer = try self.referenceRenderer();
-        const sides = [4]u32{ textures.map_side, textures.shape_side, textures.detail_side, textures.flow_side };
-        const depths = [4]u32{ 1, textures.shape_side, textures.detail_side, textures.flow_side };
-        const bytes = [4][]const [4]u8{ textures.map, textures.shape, textures.detail, textures.flow };
-        for (sides, depths, bytes) |side, depth, texels| {
-            if (side == 0 or texels.len != @as(usize, side) * side * depth) return error.InvalidCloudTextures;
-        }
-        try self.context.waitIdle();
-        const bank: u1 = if (self.cloud_bank) |old| old ^ 1 else 0;
-        var transfer: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
-        defer transfer.deinit();
-        var bound: [4]gpu.BoundTexture = undefined;
-        var acquired: usize = 0;
-        errdefer if (!transfer.abandoned()) for (cloud_keys[bank][0..acquired]) |key| self.textures.release(key);
-        for (&bound, cloud_keys[bank], sides, depths, bytes) |*b, key, side, depth, texels| {
-            b.* = try self.textures.acquireRaw(key, .{
-                .width = side,
-                .height = side,
-                .depth = depth,
-                .bytes = std.mem.sliceAsBytes(texels),
-            }, .r8g8b8a8_unorm, gpu.cloudMapSampler, &transfer);
-            acquired += 1;
-        }
-        try transfer.finish();
-
-        renderer.setClouds(.{ .map = bound[0], .shape = bound[1], .detail = bound[2], .flow = bound[3] });
-        if (self.cloud_bank) |old| for (cloud_keys[old]) |key| self.textures.release(key);
-        self.cloud_bank = bank;
+        try self.sky.setClouds(self.skyDevice(), renderer, textures);
     }
 
-    // Catalogue and map share a frame; only the background reads them.
-    // Scene descriptors change after all earlier submissions have finished.
-    pub fn setStars(self: *Engine, stars: []const scene.Star, map: StarMap) !void {
+    pub fn setStars(self: *Engine, stars: []const scene.Star, map: sky.StarMap) !void {
         const renderer = try self.referenceRenderer();
-        const source: gpu.Raw = .{ .width = map.width, .height = map.height, .bytes = std.mem.sliceAsBytes(map.texels) };
-        try gpu.TextureCache.validateRaw(source, .r16g16b16a16_sfloat);
-        for (map.texels) |texel| for (texel) |c| {
-            if (!std.math.isFinite(c) or c < 0) return error.InvalidStarMap;
-        };
-        var field = try scene.stars.build(self.allocator, stars, 128, std.math.degreesToRadians(0.5));
-        defer field.deinit(self.allocator);
-        var densest: u32 = 0;
-        for (field.offsets[0 .. field.offsets.len - 1], field.offsets[1..]) |first, end| densest = @max(densest, end - first);
-        std.log.info("star field: {d} stars, densest cell {d} records (shader cap 160)", .{ stars.len, densest });
-        try self.context.waitIdle();
-        var uploaded = try gpu.StarField.init(&self.context, &self.memory, std.mem.sliceAsBytes(field.offsets), std.mem.sliceAsBytes(field.stars));
-        errdefer uploaded.deinit();
-        const bank: u1 = if (self.star_bank) |old| old ^ 1 else 0;
-        var transfer: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
-        defer transfer.deinit();
-        const bound = try self.textures.acquireRaw(star_keys[bank], source, .r16g16b16a16_sfloat, gpu.starMapSampler, &transfer);
-        errdefer if (!transfer.abandoned()) self.textures.release(star_keys[bank]);
-        try transfer.finish();
-        renderer.setStars(&uploaded, bound);
-        if (self.star_field) |*old| old.deinit();
-        if (self.star_bank) |old| self.textures.release(star_keys[old]);
-        self.star_field = uploaded;
-        self.star_bank = bank;
-        self.look.stars.cells_per_face = field.cells_per_face;
+        self.look.stars.cells_per_face = try self.sky.setStars(self.skyDevice(), renderer, stars, map);
         self.look.stars.count = @intCast(stars.len);
     }
 
-    // Installs producer-filtered high strands and fibres at load time. Both banks stay
-    // alive until the upload finishes and the idle scene set can be written.
-    pub fn setHighClouds(self: *Engine, texture: HighCloudTexture) !void {
+    pub fn setHighClouds(self: *Engine, texture: sky.HighCloudTexture) !void {
         const renderer = try self.referenceRenderer();
-        const source: gpu.Raw = .{
-            .width = texture.side,
-            .height = texture.side,
-            .levels = texture.levels,
-            .bytes = std.mem.sliceAsBytes(texture.texels),
-        };
-        const fibre_source: gpu.Raw = .{
-            .width = texture.fibre_side,
-            .height = texture.fibre_side,
-            .levels = texture.fibre_levels,
-            .bytes = std.mem.sliceAsBytes(texture.fibres),
-        };
-        try gpu.TextureCache.validateRaw(source, .r8g8b8a8_unorm);
-        try gpu.TextureCache.validateRaw(fibre_source, .r8g8b8a8_unorm);
-        try self.context.waitIdle();
-        const bank: u1 = if (self.high_cloud_bank) |old| old ^ 1 else 0;
-        var transfer: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
-        defer transfer.deinit();
-        const bound = try self.textures.acquireRaw(high_cloud_keys[bank], source, .r8g8b8a8_unorm, gpu.highCloudMapSampler, &transfer);
-        errdefer if (!transfer.abandoned()) self.textures.release(high_cloud_keys[bank]);
-        const fibres = try self.textures.acquireRaw(high_fibre_keys[bank], fibre_source, .r8g8b8a8_unorm, gpu.highCloudMapSampler, &transfer);
-        errdefer if (!transfer.abandoned()) self.textures.release(high_fibre_keys[bank]);
-        try transfer.finish();
-        renderer.setHighClouds(bound, fibres);
-        if (self.high_cloud_bank) |old| {
-            self.textures.release(high_cloud_keys[old]);
-            self.textures.release(high_fibre_keys[old]);
-        }
-        self.high_cloud_bank = bank;
+        try self.sky.setHighClouds(self.skyDevice(), renderer, texture);
     }
 
     // The night sky's airglow in the installed sky: `zenith` is the radiance
@@ -1811,32 +1113,16 @@ pub const Engine = struct {
         try renderer.setAirglow(zenith);
     }
 
-    // Moves the sun in the installed sky: the next frame draws the cube again,
-    // before its main pass samples it. `toward_sun` need not be of unit
-    // length and `top` is the sun's irradiance above the atmosphere; a
-    // direction that is zero or not finite, or a negative irradiance, is
-    // refused and the sky keeps its sun.
+    // Moves the moon in the installed sky, as `relightSky` moves the sun.
     pub fn relightMoon(self: *Engine, toward_moon: [3]f32, top: f32) !void {
         const renderer = try self.referenceRenderer();
         try renderer.relightMoon(.{ .toward_sun = toward_moon, .top = top });
     }
 
-    // RGBA8 sRGB albedo, longitude zero at the centre column and north up.
-    // Descriptor replacement and release happen only after all readers finish.
+    // Either frame.
     pub fn setMoonMap(self: *Engine, width: u32, height: u32, texels: []const u8) !void {
-        if (self.frame3d == null) _ = try self.referenceRenderer();
-        const source: gpu.Raw = .{ .width = width, .height = height, .bytes = texels };
-        try gpu.TextureCache.validateRaw(source, .r8g8b8a8_srgb);
-        try self.context.waitIdle();
-        const bank: u1 = if (self.moon_bank) |old| old ^ 1 else 0;
-        var transfer: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
-        defer transfer.deinit();
-        const bound = try self.textures.acquireRaw(moon_keys[bank], source, .r8g8b8a8_srgb, gpu.moonMapSampler, &transfer);
-        errdefer if (!transfer.abandoned()) self.textures.release(moon_keys[bank]);
-        try transfer.finish();
-        if (self.frame3d) |frame3d| frame3d.sky.setMoonMap(bound) else self.renderer.?.setMoonMap(bound);
-        if (self.moon_bank) |old| self.textures.release(moon_keys[old]);
-        self.moon_bank = bank;
+        const target: sky.MoonTarget = if (self.frame3d) |frame3d| .{ .frame_zero = &frame3d.sky } else .{ .reference = try self.referenceRenderer() };
+        try self.sky.setMoonMap(self.skyDevice(), target, width, height, texels);
     }
 
     // The texture a game's own composition reads (`compose.slang`): a palette,
@@ -1845,15 +1131,15 @@ pub const Engine = struct {
     pub fn setStyleTexture(self: *Engine, source: gpu.Raw, format: gpu.vk.Format) !void {
         const frame3d = self.frame3d orelse return error.FrameZeroOnly;
         try self.context.waitIdle();
-        const bank: u1 = if (self.style_texture_bank) |old| old ^ 1 else 0;
+        const bank = self.style_texture.next();
+        const key = self.style_texture.keys[bank][0];
         var transfer: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
         defer transfer.deinit();
-        const bound = try self.textures.acquireRaw(style_texture_keys[bank], source, format, gpu.Frame3D.texture_sampler, &transfer);
-        errdefer if (!transfer.abandoned()) self.textures.release(style_texture_keys[bank]);
+        const bound = try self.textures.acquireRaw(key, source, format, gpu.frame3d.texture_sampler, &transfer);
+        errdefer if (!transfer.abandoned()) self.textures.release(key);
         try transfer.finish();
         frame3d.output.setTexture(bound);
-        if (self.style_texture_bank) |old| self.textures.release(style_texture_keys[old]);
-        self.style_texture_bank = bank;
+        self.style_texture.commit(&self.textures, bank);
     }
 
     // The level's fog volumes for frame zero's fog pass as the engine's fog
@@ -1883,83 +1169,40 @@ pub const Engine = struct {
         self.fog_count = @intCast(count);
     }
 
-    // Frame zero's stars and diffuse map, baked into one cube of `extent`
-    // texels a side in the catalogue's frame; the look's `star_rotation`
-    // turns it with the clock. 2048 puts a texel at about a pixel at 1600
-    // rows and 70 degrees, 96 MiB as E5B9G9R9.
-    pub fn setStarSky(self: *Engine, stars: []const scene.Star, map: StarMap, extent: u32, gains: scene.star_sky.Gains) !void {
+    pub fn setStarSky(self: *Engine, stars: []const scene.Star, map: sky.StarMap, extent: u32, gains: scene.star_sky.Gains) !void {
         const frame3d = self.frame3d orelse return error.FrameZeroOnly;
-        const faces = try self.allocator.alloc(u32, 6 * @as(usize, extent) * extent);
-        defer self.allocator.free(faces);
-        try scene.star_sky.bake(self.allocator, faces, extent, stars, .{ .texels = map.texels, .width = map.width, .height = map.height }, gains);
-        try self.context.waitIdle();
-        const bank: u1 = if (self.star_bank) |old| old ^ 1 else 0;
-        var transfer: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
-        defer transfer.deinit();
-        const bound = try self.textures.acquireCube(star_keys[bank], std.mem.sliceAsBytes(faces), extent, 4, .e5b9g9r9_ufloat_pack32, gpu.Frame3D.star_sky_sampler, &transfer);
-        errdefer if (!transfer.abandoned()) self.textures.release(star_keys[bank]);
-        try transfer.finish();
-        frame3d.sky.setStarSky(bound);
-        if (self.star_bank) |old| self.textures.release(star_keys[old]);
-        self.star_bank = bank;
+        try self.sky.setStarSky(self.skyDevice(), &frame3d.sky, stars, map, extent, gains);
     }
 
-    // Bakes the moon's glow for a disc drawn at this sine of its angular
-    // radius, the value the frame's look draws it at. Frame zero only.
     pub fn setMoonGlow(self: *Engine, sin_radius: f32) !void {
         const frame3d = self.frame3d orelse return error.FrameZeroOnly;
-        const G = scene.moon_glow;
-        const texels = try self.allocator.alloc([4]f16, G.angles * G.azimuths * G.phases);
-        defer self.allocator.free(texels);
-        try G.bake(texels, sin_radius);
-        const source: gpu.Raw = .{ .width = G.angles, .height = G.azimuths, .depth = G.phases, .bytes = std.mem.sliceAsBytes(texels) };
-        try self.context.waitIdle();
-        const bank: u1 = if (self.moon_glow_bank) |old| old ^ 1 else 0;
-        var transfer: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
-        defer transfer.deinit();
-        const bound = try self.textures.acquireRaw(moon_glow_keys[bank], source, .r16g16b16a16_sfloat, gpu.Frame3D.moon_glow_sampler, &transfer);
-        errdefer if (!transfer.abandoned()) self.textures.release(moon_glow_keys[bank]);
-        try transfer.finish();
-        frame3d.sky.setMoonGlow(bound);
-        if (self.moon_glow_bank) |old| self.textures.release(moon_glow_keys[old]);
-        self.moon_glow_bank = bank;
+        try self.sky.setMoonGlow(self.skyDevice(), &frame3d.sky, sin_radius);
     }
 
+    // Moves the sun in the installed sky: the next frame draws the cube again,
+    // before its main pass samples it. `toward_sun` need not be of unit
+    // length and `top` is the sun's irradiance above the atmosphere; a
+    // direction that is zero or not finite, or a negative irradiance, is
+    // refused and the sky keeps its sun.
     pub fn relightSky(self: *Engine, toward_sun: [3]f32, top: f32) !void {
         const renderer = try self.referenceRenderer();
         try renderer.relightSky(.{ .toward_sun = toward_sun, .top = top });
     }
 
-    // The sky cube's level zero, read back for comparing against the host's
-    // model. A cold diagnostic that waits for the device. `output` holds the
-    // six faces one after another, each 128 texels square, row major.
     pub fn readSkyCube(self: *Engine, output: [][4]f16) !void {
         const renderer = try self.referenceRenderer();
-        if (output.len != 6 * 128 * 128) return error.InvalidSkyReadback;
-        try self.context.waitIdle();
-        var buffer = try gpu.Buffer.init(&self.context, &self.memory, output.len * 8, .{ .transfer_dst_bit = true }, .readback);
-        var release_buffer = true;
-        defer if (release_buffer) buffer.deinit();
-        var transfer: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
-        defer transfer.deinit();
-        try renderer.recordSkyReadback(transfer.commandBuffer(), &buffer);
-        transfer.finish() catch |err| {
-            // A failed wait cannot prove that the copy has stopped using this
-            // buffer. Device loss is dealt with by the engine's teardown.
-            if (transfer.abandoned()) {
-                release_buffer = false;
-                log.err("sky readback buffer leaked because the copy may still be pending", .{});
-            }
-            return err;
-        };
-        const bytes = buffer.mapped() orelse return error.SkyReadbackNotMapped;
-        @memcpy(std.mem.sliceAsBytes(output), bytes[0 .. output.len * 8]);
+        try sky.readCube(self.skyDevice(), renderer, output);
     }
 
-    fn withoutReflected(ambient: gpu.AmbientUniform) gpu.AmbientUniform {
-        var kept = ambient;
-        kept.reflected = 0;
-        return kept;
+    fn skyDevice(self: *Engine) sky.Device {
+        return .{
+            .allocator = self.allocator,
+            .context = &self.context,
+            .memory = &self.memory,
+            .staging = &self.staging,
+            .pool = self.setup_pool.handle,
+            .textures = &self.textures,
+        };
     }
 
     // Builds the indirect-light probe field over `settings.bounds` from the
@@ -1970,201 +1213,60 @@ pub const Engine = struct {
     // and the field updated `settings.iterations` times before this returns.
     // Call it after `install`. The light slice is consumed before returning.
     //
-    // Non-fixture meshes of every source are taken as static, at the model's
-    // placement composed with the source's matrix, and lit by its material's
-    // base colour factor: textures are not sampled by the update.
-    pub fn buildIndirect(self: *Engine, sources: []const IndirectSource, settings: IndirectSettings, lighting: gpu.Probes.Lighting) !void {
+    // Non-fixture meshes of every source are taken as static.
+    pub fn buildIndirect(self: *Engine, sources: []const indirect.Source, settings: indirect.Settings, lighting: gpu.probes.Lighting) !void {
         const renderer = try self.referenceRenderer();
-        if (settings.iterations == 0 or settings.warm_iterations == 0 or settings.max_probes_per_frame == 0 or
-            !std.math.isFinite(settings.hysteresis) or settings.hysteresis < 0 or settings.hysteresis >= 1 or
-            !std.math.isFinite(settings.max_distance) or settings.max_distance <= 0 or
-            std.math.isNan(settings.max_ray_radiance) or settings.max_ray_radiance < 0) return error.InvalidIndirectSettings;
-        const started = self.clock.now();
-        const grid_fit = try scene.probe_grid.ProbeGrid.fit(settings.bounds, settings.spacing);
-        const grid: gpu.ProbeGridUniform = .{
-            .origin = grid_fit.origin,
-            .spacing = grid_fit.spacing,
-            .counts = grid_fit.counts,
-            .enabled = 1,
-        };
-
-        var triangle_count: usize = 0;
-        for (sources) |source| {
-            // A fixture sits centimetres from its light; a probe ray landing
-            // on it carries that light at 1/d^2.
-            for (source.model.meshes) |mesh| {
-                if (mesh.fixture) continue;
-                triangle_count += if (mesh.indices.len > 0) mesh.indices.len / 3 else mesh.vertices.len / 3;
-            }
-        }
-        const triangles = try self.allocator.alloc(gpu.Probes.Triangle, triangle_count);
-        defer self.allocator.free(triangles);
-        const offsets = try self.allocator.alloc(usize, sources.len + 1);
-        errdefer self.allocator.free(offsets);
-        var written: usize = 0;
-        for (sources, 0..) |source, source_index| {
-            offsets[source_index] = written;
-            for (source.model.meshes) |mesh| {
-                if (mesh.fixture) continue;
-                const colour = source.model.materials[mesh.material].factors.base_colour;
-                const corners = if (mesh.indices.len > 0) mesh.indices.len else mesh.vertices.len;
-                var corner: usize = 0;
-                while (corner + 2 < corners) : (corner += 3) {
-                    var points: [3][4]f32 = undefined;
-                    for (&points, 0..) |*point, k| {
-                        const index = if (mesh.indices.len > 0) mesh.indices[corner + k] else @as(u32, @intCast(corner + k));
-                        const p = mesh.vertices[index].position;
-                        const world = zm.mul(zm.f32x4(p[0], p[1], p[2], 1), source.matrix);
-                        point.* = .{ world[0], world[1], world[2], colour[k] };
-                    }
-                    triangles[written] = .{ .a = points[0], .b = points[1], .c = points[2] };
-                    written += 1;
-                }
-            }
-        }
-
-        offsets[sources.len] = written;
-
-        var field = try gpu.ProbeField.init(
-            &self.context,
-            &self.memory,
-            self.allocator,
-            self.setup_pool.handle,
-            grid,
-            triangles[0..written],
-            shaders.probes,
-        );
-        errdefer field.deinit();
-        var key = lighting;
-        key.max_distance = settings.max_distance;
-        key.max_ray_radiance = settings.max_ray_radiance;
-        try field.settle(self.setup_pool.handle, key, settings.iterations, settings.hysteresis, .cold);
-        field.shown_alone = true;
-
-        // The previous field may still be read by a frame in flight.
-        try self.context.waitIdle();
-        self.dropIndirect();
-        self.probe_field = field;
-        self.indirect_source_offsets = offsets;
-        self.rememberIndirectLighting(key);
-        renderer.setProbeField(&self.probe_field.?);
-        self.probe_grid = grid;
-        self.indirect_settings = settings;
-        self.indirect_build_ns = self.clock.now() - started;
-        log.info("indirect: {d} probes over {d} triangles, {d} updates, {d:.2} s", .{
-            grid.probeCount(),
-            written,
-            settings.iterations,
-            @as(f64, @floatFromInt(self.indirect_build_ns)) / std.time.ns_per_s,
-        });
+        try self.indirect.build(self.indirectDevice(), renderer, sources, settings, lighting);
     }
 
-    // Settles a new newer key under `lighting` and waits: cold from nothing
-    // with `iterations` updates, warm from the newer key with
-    // `warm_iterations`. The newer key becomes the older. Cancels a
-    // preparation in progress. A stall the length of the settle, for a load or
-    // a jump in time.
-    //
-    // Drains the device first: a frame in flight may still read the light
-    // buffer and the working buffers this writes.
-    pub fn settleIndirect(self: *Engine, lighting: gpu.Probes.Lighting, mode: gpu.Probes.SettleMode) !void {
+    pub fn settleIndirect(self: *Engine, lighting: gpu.probes.Lighting, mode: gpu.probes.SettleMode) !void {
         _ = try self.referenceRenderer();
-        const field = if (self.probe_field) |*field| field else return error.NoIndirectField;
-        try self.context.waitIdle();
-        const settings = self.indirect_settings;
-        var key = lighting;
-        key.max_distance = settings.max_distance;
-        key.max_ray_radiance = settings.max_ray_radiance;
-        const updates = if (mode == .cold) settings.iterations else settings.warm_iterations;
-        const started = self.clock.now();
-        try field.settle(self.setup_pool.handle, key, updates, settings.hysteresis, mode);
-        self.indirect_completion = null;
-        self.rememberIndirectLighting(key);
-        log.info("indirect settled ({t}): {d} updates, {d:.2} s", .{
-            mode,
-            updates,
-            @as(f64, @floatFromInt(self.clock.now() - started)) / std.time.ns_per_s,
-        });
+        try self.indirect.settle(self.indirectDevice(), lighting, mode);
     }
 
-    // Begins a warm key under `lighting`, recorded over the frames that follow
-    // as `look.indirect_progress` says is due. Refused while one is in progress
-    // or not yet promoted.
-    pub fn prepareIndirect(self: *Engine, lighting: gpu.Probes.Lighting) !void {
+    pub fn prepareIndirect(self: *Engine, lighting: gpu.probes.Lighting) !void {
         _ = try self.referenceRenderer();
-        const field = if (self.probe_field) |*field| field else return error.NoIndirectField;
-        var key = lighting;
-        key.max_distance = self.indirect_settings.max_distance;
-        key.max_ray_radiance = self.indirect_settings.max_ray_radiance;
-        try field.prepare(key, self.indirect_settings.warm_iterations, self.indirect_settings.hysteresis);
-        self.rememberIndirectLighting(key);
+        try self.indirect.prepare(lighting);
     }
 
-    // No frame in flight may still read the preparation's lights. The caller
-    // must drain those readers before abandoning and preparing another key.
     pub fn abandonIndirect(self: *Engine) !void {
         _ = try self.referenceRenderer();
-        if (self.probe_field) |*field| field.abandon();
-        self.indirect_completion = null;
+        self.indirect.abandon();
     }
 
-    fn rememberIndirectLighting(self: *Engine, lighting: gpu.Probes.Lighting) void {
-        @memcpy(self.indirect_lights[0..lighting.lights.len], lighting.lights);
-        self.indirect_light_count = lighting.lights.len;
-        self.indirect_lighting = lighting;
-        self.indirect_lighting.lights = &.{};
-    }
-
-    pub fn inspectProbeRays(self: *Engine, probe: u32, out: []gpu.ProbeRay) !usize {
+    pub fn inspectProbeRays(self: *Engine, probe: u32, out: []gpu.probes.ProbeRay) !usize {
         _ = try self.referenceRenderer();
-        const field = if (self.probe_field) |*field| field else return error.NoIndirectField;
-        var lighting = self.indirect_lighting;
-        lighting.lights = self.indirect_lights[0..self.indirect_light_count];
-        return field.inspectRays(self.setup_pool.handle, probe, lighting, out);
+        return self.indirect.inspectRays(self.setup_pool.handle, probe, out);
     }
 
-    pub fn inspectProbeCoefficients(self: *Engine, probe: u32) !gpu.Probes.ProbeCoefficients {
+    pub fn inspectProbeCoefficients(self: *Engine, probe: u32) !gpu.probes.ProbeCoefficients {
         _ = try self.referenceRenderer();
-        const field = if (self.probe_field) |*field| field else return error.NoIndirectField;
-        return field.inspectCoefficients(self.setup_pool.handle, probe);
+        return self.indirect.inspectCoefficients(self.setup_pool.handle, probe);
     }
 
     // Reference field metadata; no installed field yields null in either frame.
     pub fn indirectSourceOf(self: *const Engine, primitive: u32) ?usize {
-        const offsets = self.indirect_source_offsets;
-        if (offsets.len < 2 or primitive >= offsets[offsets.len - 1]) return null;
-        for (offsets[1..], 0..) |end, i| {
-            if (primitive < end) return i;
-        }
-        return null;
+        return self.indirect.sourceOf(primitive);
     }
 
-    // The prepared key is finished on the device and may be promoted.
     // No installed reference field yields false in either frame.
     pub fn indirectPrepared(self: *const Engine) bool {
-        return if (self.probe_field) |*field| field.prepared() else false;
+        return self.indirect.prepared();
     }
 
-    // The prepared key becomes the newer, the newer the older. The
-    // application starts `indirect_blend` again from where the new pair is.
     pub fn promoteIndirect(self: *Engine) !void {
         _ = try self.referenceRenderer();
-        const field = if (self.probe_field) |*field| field else return error.NoIndirectField;
-        try field.promote();
+        try self.indirect.promote();
     }
 
-    // No field: the main pass lights from the ambient again. Only when no
-    // frame can be reading it.
-    fn dropIndirect(self: *Engine) void {
-        if (self.probe_field) |*field| {
-            if (self.renderer) |*renderer| renderer.setProbeField(null);
-            field.deinit();
-            self.probe_field = null;
-        }
-        self.allocator.free(self.indirect_source_offsets);
-        self.indirect_source_offsets = &.{};
-        self.probe_grid = .none;
-        self.indirect_completion = null;
+    fn indirectDevice(self: *Engine) indirect.Device {
+        return .{
+            .allocator = self.allocator,
+            .context = &self.context,
+            .memory = &self.memory,
+            .pool = self.setup_pool.handle,
+            .clock = self.clock,
+        };
     }
 
     // Gives a device resource back, to be destroyed once no frame can be reading
@@ -2179,9 +1281,9 @@ pub const Engine = struct {
     //
     // Infallible for the reason `TextureCache.release` is: teardown paths have
     // nowhere to report, and what happens when the queue will not take the
-    // resource is stated once, at `gpu.retireOrDestroy`.
-    pub fn retire(self: *Engine, resource: gpu.RetiredResource) void {
-        gpu.retireOrDestroy(&self.retirement, self.allocator, resource);
+    // resource is stated once, at `gpu.retirement.retireOrDestroy`.
+    pub fn retire(self: *Engine, resource: gpu.retirement.Resource) void {
+        gpu.retirement.retireOrDestroy(&self.retirement, self.allocator, resource);
     }
 
     // Re-fits the shadow map to the first directional light in the block.
@@ -2202,131 +1304,21 @@ pub const Engine = struct {
     // the shading with no fit and no bake at all. Only the maps need this.
     pub fn refitSun(self: *Engine, box: res.Aabb, at: res.Vec3) !void {
         const renderer = try self.referenceRenderer();
-        // The first directional light, so the index carried to the device and
-        // the direction the fits were built from name the same entry rather
-        // than two that agree by order.
-        for (self.look.lights, 0..) |light, index| {
-            if (light.kind != .directional) continue;
-            // Toward the sun, which is what a fit takes; a light's own
-            // direction is the way it travels.
-            const travel = light.direction;
-            const toward: res.Vec3 = .{ -travel[0], -travel[1], -travel[2] };
-
-            var sun: Sun = if (self.sun) |current| current else .{ .index = @intCast(index), .cascades = .{} };
-            // Another light's maps are nothing to fade from.
-            if (sun.index != index) sun = .{ .index = @intCast(index), .cascades = .{} };
-            // The camera's look, for squares centred on what it sees; the
-            // eye alone when the camera has no valid projection.
-            const view: scene.SunCascadeView = if (self.camera.rayBasis(self.aspect())) |basis| .{
-                .eye = at,
-                .forward = basis.front,
-                .spread = @sqrt(@reduce(.Add, basis.right * basis.right) + @reduce(.Add, basis.up * basis.up)),
-            } else |_| .{ .eye = at, .forward = .{ 0, 0, 0 }, .spread = 1 };
-            sun.cascades.refitView(box, toward, view, .{
-                .widths = self.sun_cascade_widths,
-                .count = self.sun_cascade_count,
-                .fine_size = renderer.shadowMapSize(),
-                .coarse_size = renderer.shadowCoarseMapSize(),
-            }) catch |err| {
-                // A scene with no extent, or a light with no direction. One
-                // light less of a shadow is still a frame, and which one it was
-                // is not recoverable from anywhere else.
-                log.warn("sun shadow fit rejected: {t}", .{err});
-                self.sun = null;
-                return;
-            };
-            self.sun = sun;
-            return;
-        }
-        self.sun = null;
+        // The camera's look, for squares centred on what it sees; the eye
+        // alone when the camera has no valid projection.
+        const view: scene.SunCascadeView = if (self.camera.rayBasis(self.aspect())) |basis| .{
+            .eye = at,
+            .forward = basis.front,
+            .spread = @sqrt(@reduce(.Add, basis.right * basis.right) + @reduce(.Add, basis.up * basis.up)),
+        } else |_| .{ .eye = at, .forward = .{ 0, 0, 0 }, .spread = 1 };
+        self.shadows.refitSun(renderer, self.look.lights, box, view);
     }
 
-    // Toward the sun from a directional light's entry: its direction is the way
-    // the light travels.
-    fn towardLight(light: gpu.LightUniform) res.Vec3 {
-        return .{ -light.direction[0], -light.direction[1], -light.direction[2] };
-    }
-
-    // The sun block for this frame: every cascade baked so far, nearest
-    // first, each with its newer and older map and their lookup shifts toward
-    // the sun at `toward`. A cascade not yet baked ends the list.
-    fn sunBlock(sun: *const Sun, settings: scene.SunShadowSettings, toward: res.Vec3) gpu.SunShadowUniform {
-        var block = gpu.SunShadowUniform.off;
-        block.strength = settings.clampedStrength();
-        block.source_tangent = settings.sourceTangent();
-        block.light = sun.index;
-        for (sun.cascades.active(), 0..) |*cascade, index| {
-            const shown = cascade.shown orelse break;
-            const previous = cascade.previous orelse shown;
-            const newer = shown.parallax(toward);
-            const older: [2]f32 = if (cascade.previous) |fit| fit.parallax(toward) else .{ 0, 0 };
-            block.view_projections[index] = gpu.mat4(shown.view_proj);
-            block.previous_view_projections[index] = gpu.mat4(previous.view_proj);
-            block.parallax[index] = .{ newer[0], newer[1], older[0], older[1] };
-            block.shares[index] = cascade.share();
-            block.layers[index] = cascade.shownLayer();
-            block.previous_layers[index] = cascade.previousLayer();
-            block.images[index] = @intFromBool(cascade.image == .coarse);
-            block.texels[index] = shown.texel_world_size / shown.lateral_span;
-            block.normal_offsets[index] = settings.normalOffsetWorld(&shown);
-            block.depth_ratios[index] = shown.depth_span / shown.lateral_span;
-            block.count = @intCast(index + 1);
-        }
-        return block;
-    }
-
-    // Gives local shadow layers to the lights at `casting`, which index
-    // `lights`, in priority order, and takes them from every other light.
-    //
-    // `lights` is the array `look.lights` is a view of: the layer each light
-    // reads is written into its own entry, so the block the shader reads and
-    // the fits the bake draws through come from one call. Call it after
-    // changing a casting light, as `refitSun` after moving the sun; a light
-    // whose shadow did not change keeps its layer and costs no bake.
-    //
-    // A light that cannot cast (a kind with no local map, or one the fit
-    // refuses) is logged and passed over, and so is one past the layers the
-    // engine was built with: one lamp less of a shadow is still a frame.
-    pub fn refitLocalShadows(self: *Engine, lights: []gpu.LightUniform, casting: []const usize) !void {
+    // `lights` is the array `look.lights` is a view of (`shadow.Shadows.refitLocal`).
+    // Call it after changing a casting light, as `refitSun` after moving the sun.
+    pub fn refitLocalShadows(self: *Engine, lights: []gpu.uniforms.Light, casting: []const usize) !void {
         const renderer = try self.referenceRenderer();
-        for (lights) |*light| {
-            light.shadow_layer = gpu.no_shadow_layer;
-            light.shadow_texel_slope = 0;
-        }
-        const map_size = renderer.localShadowMapSize();
-        const capacity = renderer.localShadowLayers();
-        var matrices: [gpu.max_shadow_layers]gpu.Mat4 = undefined;
-        var used: u32 = 0;
-        for (casting) |index| {
-            if (index >= lights.len) {
-                log.warn("local shadow requested for light {d} of {d}", .{ index, lights.len });
-                continue;
-            }
-            const light = &lights[index];
-            const fit = scene.LocalShadowFit.compute(sceneLightOf(light.*) orelse {
-                log.warn("light {d} has no local shadow: kind {t}", .{ index, light.kind });
-                continue;
-            }, map_size) catch |err| {
-                log.warn("local shadow fit rejected for light {d}: {t}", .{ index, err });
-                continue;
-            };
-            if (fit.layers > capacity - used) {
-                log.warn("light {d} has no local shadow: {d} of {d} layers given out", .{ index, used, capacity });
-                continue;
-            }
-            for (fit.view_proj[0..fit.layers], matrices[used..][0..fit.layers]) |from, *to| to.* = gpu.mat4(from);
-            light.shadow_layer = used;
-            light.shadow_texel_slope = fit.texel_slope;
-            light.shadow_near = fit.near;
-            used += fit.layers;
-        }
-        if (used != self.local_layer_count or
-            !std.mem.eql(u8, std.mem.sliceAsBytes(matrices[0..used]), std.mem.sliceAsBytes(self.local_matrices[0..used])))
-        {
-            self.local_shadow_dirty = true;
-        }
-        @memcpy(self.local_matrices[0..used], matrices[0..used]);
-        self.local_layer_count = used;
+        self.shadows.refitLocal(renderer, lights, casting);
     }
 
     // Fits the camera around a sphere and returns the distance it stood off at.
@@ -2382,7 +1374,7 @@ pub const Engine = struct {
         return .{ .width = colour.width, .height = colour.height };
     }
 
-    pub fn mainPassFormats(self: *const Engine) gpu.PipelineFormats {
+    pub fn mainPassFormats(self: *const Engine) gpu.pipeline.Formats {
         return .{ .colour = self.colourTarget().format, .depth = self.depthTarget().format };
     }
 
@@ -2405,6 +1397,51 @@ pub const Engine = struct {
 
     pub fn pixelArt(self: *const Engine) ?PixelArt {
         return self.renderer_options.pixel_art;
+    }
+
+    // What the loop has measured and decided, as of the last frame, in one
+    // value. A readout takes it once instead of reaching into the fields the
+    // loop writes, so those stay free to change shape.
+    pub const Stats = struct {
+        // The last closed FPS window, and the host phases' mean and longest
+        // frame over it. Null and zero until a window has closed.
+        fps: ?time_module.FpsCounter.Report,
+        phases: time_module.FramePhases,
+        longest: time_module.FramePhases,
+        // Counts every closed window, so a reader can tell a new report from
+        // one it has seen.
+        closed_windows: u64,
+        // The last frame slot back from the device, by pass. Null without a
+        // timer or before the first slot returns.
+        gpu: ?gpu.timing.Frame,
+        output: platform.Extent2D,
+        target: platform.Extent2D,
+        // Output pixels per target texel: the pixel grid's, 1 without one.
+        pixel_scale: u32,
+        fog_volumes: u32,
+        // Frame zero's sun map fit. Null under the reference renderer, whose
+        // cascades each have their own.
+        shadow_fit: ?scene.SunShadowFit,
+        recorded_frames: u64,
+        presented_frames: u64,
+    };
+
+    pub fn stats(self: *const Engine) Stats {
+        const output = self.swapchain.currentExtent();
+        return .{
+            .fps = self.metrics.last_fps,
+            .phases = self.metrics.last_phases,
+            .longest = self.metrics.last_longest,
+            .closed_windows = self.metrics.closed_windows,
+            .gpu = self.last_gpu,
+            .output = output,
+            .target = self.renderExtent(),
+            .pixel_scale = if (self.renderer_options.pixel_art) |art| pixelGrid(output, art).scale else 1,
+            .fog_volumes = self.fog_count,
+            .shadow_fit = if (self.renderer_options.frame_renderer == .frame_zero) self.shadows.frame_zero.fit else null,
+            .recorded_frames = self.recorded_frames,
+            .presented_frames = self.presented_frames,
+        };
     }
 
     // Another grid for an engine made with one: the target is rebuilt at the
@@ -2433,7 +1470,7 @@ pub const Engine = struct {
     pub fn resetTemporalHistory(self: *Engine) !void {
         const renderer = try self.referenceRenderer();
         renderer.resetTemporalHistory();
-        if (comptime fsr_available) self.fsr_state.reset = true;
+        if (comptime upscaling.fsr_available) self.fsr_state.reset = true;
         self.previous_view_projection = null;
     }
 
@@ -2460,6 +1497,12 @@ pub const Engine = struct {
     // way it returned. On an error a failed drain is logged rather than
     // returned, because the error that ended the loop is the one the caller
     // has to see.
+    //
+    // This is the one drain an application's teardown needs. Frames are
+    // submitted from the loop only, and every other submission the engine
+    // makes waits for itself (`gpu.Transfer.finish`). So outside `run` no
+    // engine work is in flight, and resources made before it, released in
+    // `defer`s after it or on an error before it, need no wait of their own.
     pub fn run(self: *Engine, level: *Level, components: anytype) !void {
         comptime checkComponents(@TypeOf(components));
         self.exit_requested = false;
@@ -2553,9 +1596,9 @@ pub const Engine = struct {
 
             const frame = self.frames[self.frame_index];
             try frame.waitForGpu(&self.context);
-            if (self.indirect_completion == self.frame_index) {
-                if (self.probe_field) |*field| field.complete();
-                self.indirect_completion = null;
+            if (self.indirect.completion == self.frame_index) {
+                if (self.indirect.field) |*field| field.complete();
+                self.indirect.completion = null;
             }
             // The fence is what makes this safe: everything this slot submitted
             // has completed, so anything retired while it was recording can go.
@@ -2618,10 +1661,10 @@ pub const Engine = struct {
             // fade, so the frame of the bake shows the older map whole.
             if (self.frame3d != null) {
                 if (level.world.takeStreamedChange() != null) {
-                    self.frame_zero_shadow.dirty = true;
-                    self.frame_zero_overhead.dirty = true;
+                    self.shadows.frame_zero.dirty = true;
+                    self.shadows.overhead.dirty = true;
                 }
-            } else if (self.sun) |*sun| {
+            } else if (self.shadows.sun) |*sun| {
                 if (level.world.takeStreamedChange()) |changed| sun.cascades.recast(changed);
                 sun.cascades.advance(time.delta);
             }
@@ -2649,8 +1692,8 @@ pub const Engine = struct {
             // The cascade this frame may bake, chosen before the plan so its
             // casters are ordered into runs the bake can read. Whether it is
             // baked is decided after, once the plan knows whether casters moved.
-            const bake_candidate: ?u32 = if (self.sun) |*sun| sun.cascades.candidate() else null;
-            const caster_box: ?zm.Mat = if (self.sun) |*sun| box: {
+            const bake_candidate: ?u32 = if (self.shadows.sun) |*sun| sun.cascades.candidate() else null;
+            const caster_box: ?zm.Mat = if (self.shadows.sun) |*sun| box: {
                 const cascade = &sun.cascades.cascades[bake_candidate.?];
                 const fit = cascade.target orelse cascade.shown orelse break :box null;
                 break :box fit.view_proj;
@@ -2700,13 +1743,14 @@ pub const Engine = struct {
             // something a picture shows.
             const look = self.look;
             const render_extent = self.renderExtent();
-            // FSR states the cycle its accumulation is tuned for, longer as
-            // the ratio grows; the resolve takes the look's.
+            // FSR states its own cycle; the resolve takes the look's.
             const jitter_phases = phases: {
                 if (self.frame3d != null) break :phases @as(u32, 0);
-                if (comptime fsr_available) {
-                    if (self.fsr_state.upscaler != null and look.jitter_phases > 0)
-                        break :phases fsr.jitterPhaseCount(render_extent.width, outputExtent(self.swapchain.currentExtent()).width);
+                if (comptime upscaling.fsr_available) {
+                    if (look.jitter_phases > 0) {
+                        if (self.fsr_state.jitterPhases(render_extent.width, outputExtent(self.swapchain.currentExtent()).width)) |phases|
+                            break :phases phases;
+                    }
                 }
                 break :phases look.jitter_phases;
             };
@@ -2719,7 +1763,7 @@ pub const Engine = struct {
             // out. The conversion is named here rather than performed
             // inside the renderer, so the value a frame is filled with says
             // which of the two it is.
-            const frame_camera = jitterCamera(gpu.vulkanClipCamera(.{
+            const frame_camera = jitterCamera(gpu.uniforms.vulkanClipCamera(.{
                 .view_projection = gpu.mat4(view_projection),
                 .previous_view_projection = gpu.mat4(self.previous_view_projection orelse view_projection),
                 .motion = .{ @intCast(state.joints.len), 0, 0, 0 },
@@ -2737,12 +1781,12 @@ pub const Engine = struct {
 
             // Before the sun block is filled, because a bake that is not the
             // sun's move drops the older map, and the block names it.
-            var sun_bake: ?gpu.SunBake = null;
+            var sun_bake: ?gpu.renderer.SunBake = null;
             var zero_fit: ?scene.SunShadowFit = null;
             var overhead_fit: ?scene.SunShadowFit = null;
             var shadow_moving = false;
             var overhead_moving = false;
-            const zero_output = if (self.frame3d != null) try gpu.Frame3D.Output.pushConstants(
+            const zero_output = if (self.frame3d != null) try gpu.frame3d.Output.pushConstants(
                 look.frame_zero.exposure,
                 if (self.renderer_options.pixel_art) |art| .{
                     .scale = pixelGrid(self.swapchain.currentExtent(), art).scale,
@@ -2755,26 +1799,26 @@ pub const Engine = struct {
             ) else null;
             if (self.frame3d) |frame3d| {
                 if (level.world.castersMove()) {
-                    self.frame_zero_shadow.moved = true;
-                    self.frame_zero_overhead.moved = true;
+                    self.shadows.frame_zero.moved = true;
+                    self.shadows.overhead.moved = true;
                 }
-                if (self.frame_zero_overhead.needsBake(look.frame_zero.overhead)) {
-                    overhead_fit = try scene.SunShadowFit.compute(scene.sphereAroundAabb(level.world.bounds), .{ 0, 1, 0 }, gpu.Frame3D.overhead_map_size);
+                if (self.shadows.overhead.needsBake(look.frame_zero.overhead)) {
+                    overhead_fit = try scene.SunShadowFit.compute(scene.sphereAroundAabb(level.world.bounds), .{ 0, 1, 0 }, gpu.frame3d.overhead_map_size);
                 } else {
-                    overhead_moving = self.frame_zero_overhead.needsMovingBake(look.frame_zero.overhead);
+                    overhead_moving = self.shadows.overhead.needsMovingBake(look.frame_zero.overhead);
                 }
-                if (self.frame_zero_shadow.needsBake(look.frame_zero.day)) {
+                if (self.shadows.frame_zero.needsBake(look.frame_zero.day)) {
                     // compute takes a vector toward the light and fits forward
                     // depth around every scene bound, independent of the eye.
-                    zero_fit = try scene.SunShadowFit.compute(scene.sphereAroundAabb(level.world.bounds), look.frame_zero.day.toward, gpu.Frame3D.shadow_map_size);
+                    zero_fit = try scene.SunShadowFit.compute(scene.sphereAroundAabb(level.world.bounds), look.frame_zero.day.toward, gpu.frame3d.shadow_map_size);
                 } else {
-                    shadow_moving = self.frame_zero_shadow.needsMovingBake(look.frame_zero.day);
+                    shadow_moving = self.shadows.frame_zero.needsMovingBake(look.frame_zero.day);
                 }
-                const fit = zero_fit orelse self.frame_zero_shadow.fit;
-                const matrix = if (fit) |view| gpu.Uniforms.vulkanClip(gpu.mat4(view.view_proj)) else gpu.mat4(zm.identity());
-                const ready = zero_fit != null or (frame3d.shadowReady() and self.frame_zero_shadow.source == look.frame_zero.day.source);
+                const fit = zero_fit orelse self.shadows.frame_zero.fit;
+                const matrix = if (fit) |view| gpu.uniforms.vulkanClip(gpu.mat4(view.view_proj)) else gpu.mat4(zm.identity());
+                const ready = zero_fit != null or (frame3d.shadowReady() and self.shadows.frame_zero.source == look.frame_zero.day.source);
                 try frame3d.update(self.frame_index, .{
-                    .camera = (gpu.Frame3D.Camera{
+                    .camera = (gpu.frame3d.Camera{
                         .view_projection = gpu.mat4(view_projection),
                         .position = .{ eye[0], eye[1], eye[2], time.shaderSeconds() },
                         .ray_right = lane(ray_basis.right),
@@ -2787,15 +1831,15 @@ pub const Engine = struct {
                         var block = look.frame_zero.pack(matrix, fit, ready);
                         block.pattern = .{ dither_offset[0], dither_offset[1], 0, 0 };
                         block.fog_volumes = self.fog_rows;
-                        const overhead = overhead_fit orelse self.frame_zero_overhead.fit;
-                        block.overhead_view_projection = if (overhead) |view| gpu.Uniforms.vulkanClip(gpu.mat4(view.view_proj)) else gpu.mat4(zm.identity());
+                        const overhead = overhead_fit orelse self.shadows.overhead.fit;
+                        block.overhead_view_projection = if (overhead) |view| gpu.uniforms.vulkanClip(gpu.mat4(view.view_proj)) else gpu.mat4(zm.identity());
                         const overhead_ready = look.frame_zero.overhead and (overhead_fit != null or (frame3d.overheadReady() and overhead != null));
                         block.overhead = .{ 0, 0, 0, if (overhead_ready) 1 else 0 };
                         break :light block;
                     },
                 });
             } else {
-                sun_bake = self.shadowBake(look, level, bake_candidate);
+                sun_bake = self.shadows.sunBake(look.sun_shadow, level.world.castersMove(), bake_candidate);
                 try self.renderer.?.update(self.frame_index, .{
                     .camera = frame_camera,
                     .models = state.instances,
@@ -2806,19 +1850,19 @@ pub const Engine = struct {
                     // Off unless a directional light was found and fitted. The
                     // block's strength is what the shader tests, so an absent sun is
                     // one value rather than a branch on both sides.
-                    .sun_shadow = if (self.sun) |*sun| sunBlock(sun, look.sun_shadow, towardLight(look.lights[sun.index])) else .off,
+                    .sun_shadow = self.shadows.sunBlock(look.sun_shadow, look.lights),
                     .local_shadow = look.local_shadow,
-                    .shadow_view_projections = self.local_matrices[0..self.local_layer_count],
+                    .shadow_view_projections = self.shadows.localMatrices(),
                     // With the sky installed the environment cube holds it, so the
                     // reflections and the background take none of the ambient on
                     // top. Set here rather than once in `setAtmosphere`: an
                     // application writing its ambient each step would otherwise
                     // put the default share back and count the sky twice.
-                    .ambient = if (self.renderer.?.atmosphere != null) withoutReflected(look.ambient) else look.ambient,
-                    .probe_grid = self.probe_grid,
+                    .ambient = look.frameAmbient(self.renderer.?.atmosphere != null),
+                    .probe_grid = self.indirect.grid,
                     .debug = .{ .view = look.debug_view, .probe_test = look.probe_test },
                     .halo = look.halo,
-                    .clouds = withFrame(look.clouds, time.index),
+                    .clouds = look.frameClouds(time.index),
                     .high_clouds = look.high_clouds,
                     .stars = look.stars,
                     .moon = look.moon,
@@ -2840,7 +1884,7 @@ pub const Engine = struct {
             // than through the install path every other upload takes: that path
             // submits and waits, which is right for a level and not for
             // something a frame can produce.
-            try self.uploadGlyphs(commands);
+            try self.glyph_atlas.upload(commands, &self.fonts, self.frame_index);
             // Before any rendering is opened: a dispatch cannot be recorded
             // inside one, and each compute owner ends with the barrier that
             // hands its writes to the stages below. The morph pass is the
@@ -2865,21 +1909,21 @@ pub const Engine = struct {
                 if (overhead_cleared) frame3d.recordOverhead(commands, self.frame_index, &.{}, .{ .view_projection = gpu.mat4(zm.identity()) });
                 if (zero_fit) |fit| {
                     frame3d.recordShadow(commands, self.frame_index, state.records, .{
-                        .view_projection = gpu.Uniforms.vulkanClip(gpu.mat4(fit.view_proj)),
+                        .view_projection = gpu.uniforms.vulkanClip(gpu.mat4(fit.view_proj)),
                     });
-                    self.frame_zero_shadow = .{ .fit = fit, .source = look.frame_zero.day.source, .dirty = false };
+                    self.shadows.frame_zero = .{ .fit = fit, .source = look.frame_zero.day.source, .dirty = false };
                 } else if (shadow_moving) {
                     frame3d.recordShadowMoving(commands, self.frame_index, state.records);
-                    self.frame_zero_shadow.moved = false;
+                    self.shadows.frame_zero.moved = false;
                 }
                 if (overhead_fit) |fit| {
                     frame3d.recordOverhead(commands, self.frame_index, state.records, .{
-                        .view_projection = gpu.Uniforms.vulkanClip(gpu.mat4(fit.view_proj)),
+                        .view_projection = gpu.uniforms.vulkanClip(gpu.mat4(fit.view_proj)),
                     });
-                    self.frame_zero_overhead = .{ .fit = fit, .dirty = false };
+                    self.shadows.overhead = .{ .fit = fit, .dirty = false };
                 } else if (overhead_moving) {
                     frame3d.recordOverheadMoving(commands, self.frame_index, state.records);
-                    self.frame_zero_overhead.moved = false;
+                    self.shadows.overhead.moved = false;
                 }
                 if (baking) self.mark(commands, .shadow, .end);
                 self.mark(commands, .main, .begin);
@@ -2894,7 +1938,7 @@ pub const Engine = struct {
                 self.mark(commands, .fog, .begin);
                 const medium = look.frame_zero;
                 frame3d.recordFog(commands, self.frame_index, .{
-                    .inverse_view_projection = gpu.mat4(zm.inverse(gpu.Uniforms.vulkanClip(view_projection))),
+                    .inverse_view_projection = gpu.mat4(zm.inverse(gpu.uniforms.vulkanClip(view_projection))),
                     .scatter = .{
                         @max(medium.fog_albedo[0], 0),
                         @max(medium.fog_albedo[1], 0),
@@ -2925,7 +1969,7 @@ pub const Engine = struct {
                 self.mark(commands, .after_main, .end);
 
                 self.mark(commands, .post, .begin);
-                const target: gpu.Frame3D.Output.Target = .{
+                const target: gpu.frame3d.Output.Target = .{
                     .image = self.swapchain.images[acquired.image_index].image,
                     .view = self.swapchain.images[acquired.image_index].view,
                     .extent = .{ .width = extent.width, .height = extent.height },
@@ -2936,8 +1980,8 @@ pub const Engine = struct {
                 self.mark(commands, .post, .end);
             } else {
                 self.mark(commands, .indirect, .begin);
-                if (self.probe_field) |*field| {
-                    indirect_finished = try field.recordPreparation(commands, look.indirect_progress, self.indirect_settings.max_probes_per_frame);
+                if (self.indirect.field) |*field| {
+                    indirect_finished = try field.recordPreparation(commands, look.indirect_progress, self.indirect.settings.max_probes_per_frame);
                     try field.recordShown(commands, look.indirect_blend);
                 }
                 self.mark(commands, .indirect, .end);
@@ -2972,11 +2016,11 @@ pub const Engine = struct {
                 // Every frame, for the renderer's first-frame transition; off, or
                 // with nothing given a layer, it passes no layers and records
                 // nothing after that, and the lookup reads nothing either.
-                const local_on = look.local_shadow.strength > 0 and self.local_layer_count > 0;
+                const local_on = look.local_shadow.strength > 0 and self.shadows.local_layer_count > 0;
                 self.renderer.?.recordLocalShadowBake(
                     commands,
-                    if (local_on) self.localShadowBake(level) else .reuse,
-                    if (local_on) self.local_matrices[0..self.local_layer_count] else &.{},
+                    if (local_on) self.shadows.localBake(level.world.castersMove()) else .reuse,
+                    if (local_on) self.shadows.localMatrices() else &.{},
                     frame_plan,
                 );
                 self.mark(commands, .shadow, .end);
@@ -2990,9 +2034,16 @@ pub const Engine = struct {
                 // Between the prepass and the shaded pass: the stored depth is
                 // complete there and not yet loaded again.
                 self.mark(commands, .screen_shadow, .begin);
-                self.renderer.?.recordScreenShadow(commands, self.screenShadowFrame(look, frame_camera));
+                self.renderer.?.recordScreenShadow(commands, look.screenShadowFrame(
+                    self.shadows.sunToward(look.lights),
+                    zmatOf(frame_camera.block.view_projection),
+                    .{ @intCast(self.renderer.?.depth.width), @intCast(self.renderer.?.depth.height) },
+                ));
                 self.mark(commands, .screen_shadow, .end);
-                const occlusion = self.occlusionFrame(look, ratio);
+                const occlusion = if (self.camera.projectionMatrix(ratio)) |projection|
+                    look.occlusionFrame(projection, self.renderExtent().height, self.frame_jitter)
+                else |_|
+                    null;
                 self.mark(commands, .occlusion, .begin);
                 self.renderer.?.recordOcclusionEstimate(commands, occlusion);
                 self.mark(commands, .occlusion, .end);
@@ -3004,7 +2055,7 @@ pub const Engine = struct {
                 // upsamples. Through the camera block's own matrix, jitter and
                 // flip included, so a stored depth goes back to its point.
                 self.mark(commands, .probe_light, .begin);
-                self.renderer.?.recordProbeLight(commands, self.frame_index, if (self.probe_grid.enabled != 0) .{
+                self.renderer.?.recordProbeLight(commands, self.frame_index, if (self.indirect.grid.enabled != 0) .{
                     .inverse_view_projection = gpu.mat4(zm.inverse(zmatOf(frame_camera.block.view_projection))),
                     .eye = eye,
                 } else null, self.probe_inspection_requested);
@@ -3014,9 +2065,9 @@ pub const Engine = struct {
                 // The cloud layer, for the background to read. With no last
                 // frame to move from (the first, after a resize or a reset) the
                 // pass drops its history, as the temporal resolve does.
-                const clouds = self.cloudFrame(look.clouds, time.index);
+                const clouds = look.cloudFrame(time.index, self.previous_cloud_offset, self.previous_view_projection == null);
                 self.mark(commands, .cloud_shadow, .begin);
-                self.renderer.?.recordCloudShadow(commands, self.frame_index, if (clouds != null) (if (self.sun) |sun| sun.index else null) else null);
+                self.renderer.?.recordCloudShadow(commands, self.frame_index, if (clouds != null) (if (self.shadows.sun) |sun| sun.index else null) else null);
                 self.mark(commands, .cloud_shadow, .end);
                 self.mark(commands, .clouds, .begin);
                 self.renderer.?.recordCloudMarch(commands, self.frame_index, clouds);
@@ -3052,25 +2103,20 @@ pub const Engine = struct {
                 // After the application's depth readers and before the meter and
                 // the chain, which read what it writes when it exists.
                 self.mark(commands, .temporal, .begin);
-                const upscaled = upscaled: {
-                    if (comptime fsr_available) {
-                        if (self.fsr_state.upscaler) |upscaler| switch (self.camera.projection) {
-                            .perspective => |perspective| {
-                                try self.recordUpscaler(upscaler, commands, look.fsr, time, perspective);
-                                break :upscaled true;
-                            },
-                            // ffx_upscale.h: the dispatch takes a vertical field
-                            // of view, and none of its creation or dispatch flags
-                            // describes a parallel projection. The engine's own
-                            // resolve takes the frame instead.
-                            .orthographic => {},
-                        };
-                    }
-                    break :upscaled false;
-                };
+                // The engine's own resolve takes any frame FSR does not.
+                const upscaled = if (comptime upscaling.fsr_available)
+                    try self.fsr_state.record(commands, &self.renderer.?, .{
+                        .slot = @intCast(self.frame_index),
+                        .jitter = self.frame_jitter,
+                        .delta_seconds = time.delta,
+                        .projection = self.camera.projection,
+                        .look = look.fsr,
+                    })
+                else
+                    false;
                 if (!upscaled) self.renderer.?.recordTemporal(commands, .{
                     .jitter = self.frame_jitter,
-                    .sky = gpu.Temporal.skyFor(frame_camera),
+                    .sky = gpu.temporal.skyFor(frame_camera),
                 });
                 self.mark(commands, .temporal, .end);
 
@@ -3089,7 +2135,7 @@ pub const Engine = struct {
                 self.mark(commands, .bloom, .end);
 
                 self.mark(commands, .post, .begin);
-                const present_target: gpu.PostTarget = .{
+                const present_target: gpu.post.Target = .{
                     .image = self.swapchain.images[acquired.image_index].image,
                     .view = self.swapchain.images[acquired.image_index].view,
                     .extent = .{ .width = extent.width, .height = extent.height },
@@ -3122,7 +2168,7 @@ pub const Engine = struct {
                 // layout. A tighter stage would signal before it completed.
                 .signal_stage = .{ .all_commands_bit = true },
             });
-            if (indirect_finished) self.indirect_completion = self.frame_index;
+            if (indirect_finished) self.indirect.completion = self.frame_index;
             self.previous_view_projection = view_projection;
             self.metrics.record(.submit, phase.split());
 
@@ -3273,7 +2319,7 @@ pub const Engine = struct {
     // The image a run of glyphs is drawn from. `ui_white` is its counterpart
     // for a solid fill, and a draw naming either is one command.
     pub fn glyphAtlas(self: *const Engine) res.ImageHandle {
-        return self.glyph_atlas;
+        return self.glyph_atlas.handle;
     }
 
     // Shapes and places a run against the atlas, rasterising anything new.
@@ -3303,8 +2349,8 @@ pub const Engine = struct {
     // line that was measured is the line that is drawn.
     //
     // Shaping once is the point. The four parts of a label come from four
-    // places — the run from the shaper, the metrics from the face, the width
-    // from the run and the atlas from the engine — and a caller assembling them
+    // places: the run from the shaper, the metrics from the face, the width
+    // from the run and the atlas from the engine. A caller assembling them
     // by hand either shapes twice, once to measure and once to draw, or carries
     // the pieces between the two passes itself. It is also where the parts can
     // silently disagree: metrics of one face over a run shaped with another
@@ -3331,117 +2377,17 @@ pub const Engine = struct {
         };
     }
 
-    // Carries whatever the atlas has gained to the image, as whole rows.
-    //
-    // Rows and not the dirty rectangle's columns: the coverage is stored row by
-    // row at the atlas's full width, so a run of rows is one contiguous copy
-    // while a rectangle is one copy per row of it. What that costs is the
-    // texels either side of a new glyph, on the frames a new glyph appears.
-    //
-    // Two barriers around it, and the first is what the image being sampled
-    // every frame makes necessary: the copy has to wait for the fragment reads
-    // of frames still in flight, and the sampling below has to wait for the
-    // copy. Nothing is recorded at all on a frame that rasterised nothing,
-    // which after a face is loaded is every frame a Latin interface draws.
-    fn uploadGlyphs(self: *Engine, commands: gpu.vk.CommandBuffer) !void {
-        const box = self.fonts.takeDirty() orelse return;
-
-        // In bytes, which is four to a texel. The row is the unit of the copy
-        // and the atlas is the unit of the ring, so both are that many times
-        // what the texel count says.
-        const row_bytes = @as(usize, self.fonts.atlasSize()) * font_module.atlas_channels;
-        const first = @as(usize, box.y) * row_bytes;
-        const length = @as(usize, box.height) * row_bytes;
-        const slot = std.mem.sliceAsBytes(self.glyph_staging.slice(self.frame_index));
-        @memcpy(slot[0..length], self.fonts.coverage()[first..][0..length]);
-
-        self.glyph_image.recordLayoutTransition(
-            commands,
-            .fromShaderRead(.{ .fragment_shader_bit = true }),
-        );
-        try self.glyph_image.recordCopyFrom(
-            self.glyph_staging.storageBuffer(),
-            commands,
-            .{
-                .buffer_offset = self.glyph_staging.dynamicOffset(self.frame_index),
-                .mip_level = 0,
-                .first_row = box.y,
-                .row_count = box.height,
-            },
-        );
-        self.glyph_image.recordLayoutTransition(
-            commands,
-            .toShaderRead(.{ .fragment_shader_bit = true }),
-        );
-    }
-
     // One pass boundary, or nothing when no timer exists. Written from here
     // rather than from inside the renderer because which passes a frame is made
     // of is composition, and this loop is where that sequence is stated.
-    fn mark(self: *const Engine, commands: gpu.vk.CommandBuffer, pass: gpu.GpuPass, edge: gpu.GpuTimestampEdge) void {
+    fn mark(self: *const Engine, commands: gpu.vk.CommandBuffer, pass: gpu.timing.Pass, edge: gpu.timing.Edge) void {
         const timer = if (self.gpu_timer) |*value| value else return;
         timer.write(commands, &self.context, self.frame_index, pass, edge);
-    }
-
-    // Takes the frame's look rather than reading the field, so the decision and
-    // the block the shader tests come from the same reading. `candidate` is
-    // the cascade the plan ordered its casters for; it is baked if it waits
-    // for a bake, and no other cascade is this frame.
-    fn shadowBake(self: *Engine, look: Look, level: *const Level, candidate: ?u32) ?gpu.SunBake {
-        const request: ShadowBakeRequest = .{
-            .shadows_on = look.sun_shadow.enabled and self.sun != null,
-            .were_on = self.shadows_were_on,
-            .map_stale = self.shadow_dirty,
-            .casters_move = level.world.castersMove(),
-        };
-        self.shadows_were_on = request.shadows_on;
-        if (!request.shadows_on) return null;
-        const sun = &self.sun.?;
-        // Anything but the sun's turn or the camera's walk changed what the
-        // maps hold, so every cascade is baked again and none fades.
-        if (request.decide() == .rebake) sun.cascades.invalidate();
-        self.shadow_dirty = false;
-
-        const index = candidate orelse return null;
-        const cascade = &sun.cascades.cascades[index];
-        const fit = cascade.target orelse return null;
-        const bake: gpu.SunBake = .{
-            .image = switch (cascade.image) {
-                .fine => .fine,
-                .coarse => .coarse,
-            },
-            .layer = cascade.bakeLayer(),
-            .view_projection = gpu.mat4(fit.view_proj),
-            .bias_clamp = look.sun_shadow.biasClampDepth(&fit),
-        };
-        const reason = cascade.reason;
-        _ = sun.cascades.serve(index);
-        self.sun_cascade_bakes[index] += 1;
-        self.sun_bake_reasons.getPtr(reason).* += 1;
-        return bake;
     }
 
     // A device matrix back into zmath's rows.
     fn zmatOf(m: gpu.Mat4) zm.Mat {
         return .{ zm.loadArr4(m[0]), zm.loadArr4(m[1]), zm.loadArr4(m[2]), zm.loadArr4(m[3]) };
-    }
-
-    // A block light as the fit takes it: position, axis, range and cone, which
-    // is all a fit reads. Null for a kind with no local map.
-    fn sceneLightOf(light: gpu.LightUniform) ?scene.Light {
-        const position: res.Vec3 = light.position;
-        const kind: scene.Light.Kind = switch (light.kind) {
-            .point => .{ .point = .{ .position = position, .range = light.range } },
-            .spot => .{ .spot = .{
-                .position = position,
-                .direction = light.direction,
-                .range = light.range,
-                .cos_inner = light.cos_inner,
-                .cos_outer = light.cos_outer,
-            } },
-            .directional, .rect => return null,
-        };
-        return .{ .colour = light.colour, .intensity = light.intensity, .kind = kind, .shadow_near = light.shadow_near };
     }
 
     // The framebuffer camera with this frame's sub-pixel offset applied to the
@@ -3453,195 +2399,22 @@ pub const Engine = struct {
         return .{ .width = surface.width, .height = surface.height };
     }
 
-    fn createUpscaler(self: *Engine) !*fsr.Upscaler {
-        const renderer = try self.referenceRenderer();
-        const images = renderer.temporalImages() orelse return error.NoTemporalPass;
-        if (!fsr.supportsStorageWithoutFormat(&self.context, images.resolved.format)) {
-            log.err("FSR: {t} cannot be written as a storage image without a format here", .{images.resolved.format});
-            return error.UpscalerOutputUnsupported;
-        }
-        const upscaler = try fsr.Upscaler.init(self.allocator, &self.context, &self.memory, .{
-            .max_render = images.colour.extent,
-            .depth_inverted = true,
-            .max_output = images.resolved.extent,
+    fn upscalerDevice(self: *Engine) upscaling.Device {
+        return .{
+            .allocator = self.allocator,
+            .context = &self.context,
+            .memory = &self.memory,
             .frames = frames_in_flight,
-            .tuning = self.look.fsr.tuning,
-            // Its passes, beside the frame's: the same request.
             .profile = self.renderer_options.gpu_timing,
             .fp16 = self.renderer_options.fsr_fp16,
-        });
-        self.fsr_state.tuning = self.look.fsr.tuning;
-        self.fsr_state.reset = true;
-        return upscaler;
-    }
-
-    // FSR in place of the resolve: the same inputs, written into the image the
-    // passes after it read. The states are what the passes around it leave and
-    // expect, stated here beside the call rather than inferred: the main pass
-    // and the prepass hand colour and motion to the fragment stage and depth
-    // to fragment and compute (`gpu.MainPass.endBarriers`,
-    // `gpu.Motion.endBarrier`); bloom, the meter and the post pass read the
-    // picture from fragment and compute.
-    fn recordUpscaler(
-        self: *Engine,
-        upscaler: *fsr.Upscaler,
-        commands: gpu.vk.CommandBuffer,
-        settings: FsrLook,
-        time: FrameTime,
-        perspective: scene.Projection.Perspective,
-    ) !void {
-        const renderer = try self.referenceRenderer();
-        // Exists whenever an upscaler does: both come from the same option.
-        const images = renderer.temporalImages().?;
-        if (!std.meta.eql(settings.tuning, self.fsr_state.tuning)) {
-            upscaler.setTuning(settings.tuning);
-            self.fsr_state.tuning = settings.tuning;
-        }
-
-        const fragment_read: fsr.Access = .{
-            .layout = .shader_read_only_optimal,
-            .stage = .{ .fragment_shader_bit = true },
-            .access = .{ .shader_sampled_read_bit = true },
-        };
-        const any_read: fsr.Access = .{
-            .layout = .shader_read_only_optimal,
-            .stage = .{ .fragment_shader_bit = true, .compute_shader_bit = true },
-            .access = .{ .shader_sampled_read_bit = true },
-        };
-        const colour = upscalerInput(images.colour, .{ .color_bit = true }, fragment_read);
-        const depth = upscalerInput(images.depth, .{ .depth_bit = true }, any_read);
-        const motion = upscalerInput(images.motion, .{ .color_bit = true }, fragment_read);
-        const output: fsr.External = .{
-            .image = images.resolved.image,
-            .sampled_view = images.resolved.view,
-            .storage_view = images.resolved.view,
-            .format = images.resolved.format,
-            .width = images.resolved.extent.width,
-            .height = images.resolved.extent.height,
-            // Last frame's readers; what they read is replaced whole.
-            .before = .{ .layout = .undefined, .stage = any_read.stage, .access = .{} },
-            .after = any_read,
-        };
-
-        const render = images.colour.extent;
-        try upscaler.dispatch(commands, @intCast(self.frame_index), .{
-            .colour = &colour,
-            .depth = &depth,
-            .motion = &motion,
-            .output = &output,
-        }, .{
-            .render = render,
-            .output = images.resolved.extent,
-            // The resolve's convention too: render pixels, x right and y down,
-            // the sample sitting at the texel centre minus this.
-            .jitter = gpu.Temporal.jitterPixels(self.frame_jitter, render),
-            // Motion is current minus previous in UV units; FidelityFX reads
-            // `uv + motion * scale / render` as last frame's position.
-            .motion_scale = .{ -@as(f32, @floatFromInt(render.width)), -@as(f32, @floatFromInt(render.height)) },
-            .delta_ms = time.delta * 1000,
-            .reset = self.fsr_state.reset,
-            .camera_near = perspective.near,
-            .camera_far = perspective.far,
-            .camera_fov_y = perspective.fov_y,
-            .sharpness = settings.sharpness,
-            .debug_view = settings.debug_view,
-        });
-        self.fsr_state.reset = false;
-    }
-
-    fn upscalerInput(image: gpu.TemporalImage, aspect_mask: gpu.vk.ImageAspectFlags, state: fsr.Access) fsr.External {
-        return .{
-            .image = image.image,
-            .sampled_view = image.view,
-            .format = image.format,
-            .aspect = aspect_mask,
-            .width = image.extent.width,
-            .height = image.extent.height,
-            .before = state,
-            .after = state,
         };
     }
 
-    fn jitterCamera(camera: gpu.FramebufferCamera, offset: [2]f32) gpu.FramebufferCamera {
+    fn jitterCamera(camera: gpu.uniforms.FramebufferCamera, offset: [2]f32) gpu.uniforms.FramebufferCamera {
         var moved = camera;
-        moved.block.view_projection = gpu.jitterClip(camera.block.view_projection, offset);
+        moved.block.view_projection = gpu.uniforms.jitterClip(camera.block.view_projection, offset);
         moved.block.jitter = .{ offset[0], offset[1], 0, 0 };
         return moved;
-    }
-
-    // The cloud pass's values for this frame, or null with no layer.
-    fn cloudFrame(self: *const Engine, clouds: gpu.Clouds, index: u64) ?gpu.CloudFrame {
-        if (clouds.period <= 0) return null;
-        return .{
-            .frame = index,
-            .shift = .{
-                clouds.offset[0] - self.previous_cloud_offset[0],
-                clouds.offset[1] - self.previous_cloud_offset[1],
-            },
-            .reset = self.previous_view_projection == null,
-        };
-    }
-
-    // Screen-space sun visibility from the prepass camera, or null when no
-    // shadowed sun or usable settings are present.
-    fn screenShadowFrame(self: *const Engine, look: Look, camera: gpu.FramebufferCamera) ?gpu.ScreenShadow.Frame {
-        const settings = look.screen_shadows;
-        if (!settings.enabled or !(settings.surface_thickness > 0) or
-            !std.math.isFinite(settings.surface_thickness) or
-            !(settings.bilinear_threshold >= 0) or !std.math.isFinite(settings.bilinear_threshold) or
-            !(settings.contrast >= 1) or !std.math.isFinite(settings.contrast)) return null;
-        const sun_index = if (self.sun) |*sun| sun.index else return null;
-        const toward = towardLight(look.lights[sun_index]);
-        const projected = zm.mul(zm.f32x4(toward[0], toward[1], toward[2], 0), zmatOf(camera.block.view_projection));
-        // This is the prepass's device matrix, including jitter. Bend takes
-        // clip Y up, so undo only the Vulkan Y flip, after the projection.
-        const light = [4]f32{ projected[0], -projected[1], projected[2], projected[3] };
-        const size = [2]i32{ @intCast(self.renderer.?.depth.width), @intCast(self.renderer.?.depth.height) };
-        const list = scene.screen_shadow.buildDispatchList(light, size, .{ 0, 0 }, size);
-        var frame: gpu.ScreenShadow.Frame = .{
-            .light_coordinate = list.light_coordinate,
-            .dispatches = undefined,
-            .count = list.count,
-            .surface_thickness = settings.surface_thickness,
-            .bilinear_threshold = settings.bilinear_threshold,
-            .contrast = settings.contrast,
-            .ignore_edges = settings.ignore_edges,
-        };
-        for (list.dispatches[0..list.count], frame.dispatches[0..list.count]) |from, *to| to.* = .{ .wave_count = from.wave_count, .wave_offset = from.wave_offset };
-        return frame;
-    }
-
-    // The occlusion pass's values for this frame, or null when it is off or
-    // its settings cannot describe one. The projection is the frame's own, so
-    // the reconstruction inverts the matrix the depth was written through.
-    fn occlusionFrame(self: *const Engine, look: Look, ratio: f32) ?gpu.Ao.Frame {
-        const settings = look.ambient_occlusion;
-        const intensity = settings.clampedIntensity();
-        if (intensity == 0) return null;
-        const radius = settings.usableRadius() orelse return null;
-        const projection = self.camera.projectionMatrix(ratio) catch return null;
-        const reconstruction = scene.AmbientOcclusionReconstruction.compute(projection) catch return null;
-        return .{
-            .half_width = reconstruction.half_width,
-            .half_height = reconstruction.half_height,
-            .depth_scale = reconstruction.depth_scale,
-            .depth_offset = reconstruction.depth_offset,
-            .pixels_per_unit = reconstruction.pixelsPerUnit(self.renderExtent().height),
-            .radius = radius,
-            .intensity = intensity,
-            .jitter = self.frame_jitter,
-        };
-    }
-
-    // The local layers' decision. Simpler than the sun's: the renderer bakes on
-    // its own account when the layers to be read were never written, which
-    // covers the first frame and the switch back on.
-    fn localShadowBake(self: *Engine, level: *const Level) gpu.ShadowBake {
-        if (self.local_shadow_dirty or level.world.castersMove()) {
-            self.local_shadow_dirty = false;
-            return .rebake;
-        }
-        return .reuse;
     }
 
     // The frame's events, to the UI first and to the components with what the UI
@@ -3685,15 +2458,9 @@ pub const Engine = struct {
         const target = self.renderExtent();
         if (self.renderer) |*renderer| try renderer.resize(.{ .width = target.width, .height = target.height }, outputExtent(self.swapchain.currentExtent()));
         if (self.frame3d) |frame3d| try frame3d.resize(&self.memory, .{ .width = target.width, .height = target.height });
-        // Created for the extents it serves, and the drain above covers its
-        // images. A failure leaves no upscaler and the picture unwritten; the
-        // error is the caller's.
-        if (comptime fsr_available) {
-            if (self.fsr_state.upscaler) |upscaler| {
-                upscaler.deinit();
-                self.fsr_state.upscaler = null;
-                self.fsr_state.upscaler = try self.createUpscaler();
-            }
+        // The drain above covers the upscaler's images.
+        if (comptime upscaling.fsr_available) {
+            if (self.renderer) |*renderer| try self.fsr_state.rebuild(self.upscalerDevice(), renderer, self.look.fsr.tuning);
         }
         self.previous_view_projection = null;
         self.swapchain_stale = false;
@@ -3725,41 +2492,3 @@ fn scaledSide(side: u32, scale: f32) u32 {
     const scaled = @round(@as(f32, @floatFromInt(side)) * scale);
     return @max(@as(u32, @intFromFloat(scaled)), 1);
 }
-
-// A direction in the four lanes a uniform block's vector field has. The last one
-// is the alignment's padding and is read by nothing.
-fn lane(direction: res.Vec3) [4]f32 {
-    return .{ direction[0], direction[1], direction[2], 0 };
-}
-
-// The texture cache's keys for the sky's tables, in two banks so a sky
-// installed again does not release what is in use before it is replaced.
-const SkyTableKeys = struct { transmittance: []const u8, multiple: []const u8 };
-const sky_table_keys = [2]SkyTableKeys{
-    .{ .transmittance = "lenore.sky.transmittance.0", .multiple = "lenore.sky.multiple.0" },
-    .{ .transmittance = "lenore.sky.transmittance.1", .multiple = "lenore.sky.multiple.1" },
-};
-const sky_brdf_key = "lenore.sky.split_sum";
-
-// Two banks retain active cloud views until their replacements finish upload.
-const high_cloud_keys = [2][]const u8{ "lenore.clouds.high.0", "lenore.clouds.high.1" };
-
-const high_fibre_keys = [2][]const u8{ "lenore.clouds.high.fibres.0", "lenore.clouds.high.fibres.1" };
-
-const cloud_keys = [2][4][]const u8{
-    .{ "lenore.clouds.map.0", "lenore.clouds.shape.0", "lenore.clouds.detail.0", "lenore.clouds.flow.0" },
-    .{ "lenore.clouds.map.1", "lenore.clouds.shape.1", "lenore.clouds.detail.1", "lenore.clouds.flow.1" },
-};
-
-fn withFrame(clouds: gpu.Clouds, index: u64) gpu.Clouds {
-    var stamped = clouds;
-    stamped.frame = @truncate(index);
-    return stamped;
-}
-
-const star_keys = [2][]const u8{ "lenore.stars.0", "lenore.stars.1" };
-
-const moon_keys = [2][]const u8{ "lenore.moon.0", "lenore.moon.1" };
-const style_texture_keys = [2][]const u8{ "lenore.style_texture.0", "lenore.style_texture.1" };
-
-const moon_glow_keys = [2][]const u8{ "lenore.moon_glow.0", "lenore.moon_glow.1" };

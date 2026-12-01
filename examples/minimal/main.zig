@@ -15,13 +15,13 @@ const log = std.log.scoped(.minimal);
 //   left drag    orbit
 //   escape       quit
 
-const checking = std.debug.runtime_safety;
+const checking = @import("builtin").mode.runtimeSafety();
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 
 // What one frame may draw. One constant for the engine and the level, because
 // the level plans its instances and joints against the bounds the engine sizes
 // the frame's rings by.
-const capacity: gpu.FrameCapacity = .{ .instances = 64, .joints = 256 };
+const capacity: gpu.frame_set.Capacity = .{ .instances = 64, .joints = 256 };
 
 // A component is a value whose hooks the loop calls. It names only the hooks it
 // wants, and a misspelt or mistyped one is a compile error here.
@@ -81,7 +81,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
 
     // Set before `install`, which fits the sun's shadow to the light it finds
     // in this block.
-    const lights = [_]gpu.LightUniform{
+    const lights = [_]gpu.uniforms.Light{
         lenore.packLight(try .directional(.{ 1, 1, 1 }, std.math.pi, .{ 0.6, -0.75, 0.28 })),
     };
     engine.look = .{

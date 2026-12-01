@@ -274,10 +274,11 @@ const Driver = struct {
         _: *lenore.Level,
         _: lenore.FrameTime,
     ) !void {
-        if (engine.metrics.closed_windows == self.reported_windows) return;
-        self.reported_windows = engine.metrics.closed_windows;
+        const stats = engine.stats();
+        if (stats.closed_windows == self.reported_windows) return;
+        self.reported_windows = stats.closed_windows;
 
-        const report = engine.metrics.last_fps orelse return;
+        const report = stats.fps orelse return;
         log.info("{d:.1} fps, overlay {s}", .{
             report.fps,
             if (self.hidden) "hidden" else "drawn",
@@ -285,7 +286,7 @@ const Driver = struct {
     }
 };
 
-const checking = std.debug.runtime_safety;
+const checking = @import("builtin").mode.runtimeSafety();
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 
 pub fn main() !void {

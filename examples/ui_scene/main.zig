@@ -21,10 +21,10 @@ const log = std.log.scoped(.ui_scene);
 // to make one of them visible, which is also why each one changes the picture:
 // a widget whose effect cannot be seen cannot be checked by looking.
 //
-// The captions are the fifth thing, added when text became a widget. All three
-// horizontal alignments are used at once — the row's name at the start, the
-// exposure reading at the end, the button's caption centred in it — so a pair
-// of them exchanged is visible rather than plausible. The font is the host's
+// The captions are the fifth thing. All three horizontal alignments are used at
+// once: the row's name at the start, the exposure reading at the end, the
+// button's caption centred in it. A pair of them exchanged is visible rather
+// than plausible. The font is the host's
 // preferred one, asked for by role, and a host that offers none draws the panel
 // without captions.
 //
@@ -37,7 +37,7 @@ const log = std.log.scoped(.ui_scene);
 //   bloom checkbox             the glow around what is brighter than white
 //   frame button               puts the camera back where it started
 
-const checking = std.debug.runtime_safety;
+const checking = @import("builtin").mode.runtimeSafety();
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 
 // The one light, so that a model with no lights of its own is still lit and the
@@ -467,7 +467,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
     defer engine.deinit();
     log.info("device: {s}", .{engine.context.deviceName()});
 
-    var light_block: [gpu.max_lights]gpu.LightUniform = undefined;
+    var light_block: [gpu.uniforms.max_lights]gpu.uniforms.Light = undefined;
     light_block[0] = lenore.packLight(try .directional(
         .{ 1, 1, 1 },
         key_light_intensity,

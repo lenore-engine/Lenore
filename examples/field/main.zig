@@ -36,7 +36,7 @@ const log = std.log.scoped(.field);
 //   bloom, shadows             on and off, with their cost beside them
 //   escape                     quit
 
-const checking = std.debug.runtime_safety;
+const checking = @import("builtin").mode.runtimeSafety();
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 
 // Metres. A person's eye over the ground under them, and the speeds a person
@@ -404,7 +404,7 @@ const Driver = struct {
     // in `main` because the elevation slider rewrites it every frame, and a
     // slice into a caller's stack that a driver writes through is an arrangement
     // that holds only while nobody moves either.
-    lights: [gpu.max_lights]gpu.LightUniform = undefined,
+    lights: [gpu.uniforms.max_lights]gpu.uniforms.Light = undefined,
 
     font: ?lenore.FontId,
 
@@ -726,7 +726,8 @@ const Driver = struct {
     ) !void {
         const frame_row = self.rects[Row.frame.index()];
         try self.caption(engine, ui, frame_row, "frame", .start);
-        if (engine.metrics.last_fps) |report| {
+        const stats = engine.stats();
+        if (stats.fps) |report| {
             try self.reading(engine, ui, frame_row, try std.fmt.bufPrint(text, "{d:.2} / {d:.2} ms", .{
                 report.mean_ms,
                 report.worst_ms,
@@ -735,7 +736,7 @@ const Driver = struct {
             try self.reading(engine, ui, frame_row, "measuring");
         }
 
-        const passes = [_]struct { row: Row, pass: gpu.GpuPass, name: []const u8 }{
+        const passes = [_]struct { row: Row, pass: gpu.timing.Pass, name: []const u8 }{
             .{ .row = .shadow_ms, .pass = .shadow, .name = "shadow" },
             .{ .row = .depth_ms, .pass = .depth, .name = "depth" },
             .{ .row = .main_ms, .pass = .main, .name = "main" },
@@ -745,7 +746,7 @@ const Driver = struct {
         for (passes) |entry| {
             const row = self.rects[entry.row.index()];
             try self.caption(engine, ui, row, entry.name, .start);
-            if (engine.last_gpu) |timings| {
+            if (stats.gpu) |timings| {
                 try self.reading(engine, ui, row, try std.fmt.bufPrint(text, "{d:.3} ms", .{
                     @as(f64, @floatFromInt(timings.get(entry.pass))) * 1e-6,
                 }));
@@ -824,7 +825,7 @@ const Driver = struct {
 };
 
 // The example's own background, in place of the engine's environment cube.
-fn skyShader() gpu.SkyShader {
+fn skyShader() gpu.sky.Shader {
     return .{
         .spirv = gpu.spirvWords(@embedFile("sky")),
         .vertex_entry = "vertexMain",

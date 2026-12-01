@@ -3,15 +3,11 @@ const gpu = @import("lenore-gpu");
 const imui = @import("lenore-imui");
 const platform = @import("lenore-platform");
 const res = @import("lenore-resources");
-const font = @import("font.zig");
-const shaders = @import("shaders.zig");
+const font = @import("../text/fonts.zig");
+const shaders = @import("../shaders.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.surface2d);
-
-// DECIDE: the name. `surface2d` with `Device2D` and `Surface2D` exported says
-// what it is to someone who knows `Engine` is the three-dimensional path;
-// `flat` was the other candidate. Closed by Kira's choice, not by a measurement.
 
 // Drawing a two-dimensional application: the device its surfaces share, and one
 // surface's half of drawing.
@@ -57,7 +53,7 @@ pub const DeviceOptions = struct {
     application: [:0]const u8,
     // A handful of images and panels. Each is one block, so these are also the
     // least the process holds.
-    memory: gpu.MemoryConfig = .{
+    memory: gpu.memory.Config = .{
         .device_buffer_block_size = 4 << 20,
         .device_image_block_size = 8 << 20,
         .upload_buffer_block_size = 4 << 20,
@@ -66,26 +62,29 @@ pub const DeviceOptions = struct {
     // What every `addImage` and every row a dynamic image gains travels
     // through, a run of whole rows at a time. Past it the transfer waits for
     // the queue and reuses it, so the size trades waits for memory.
-    staging: gpu.StagingConfig = .{
+    staging: gpu.staging.Config = .{
         .block_capacity = 64 << 10,
         .max_blocks = 4,
     },
     fonts: font.Capacity = .{ .atlas_size = 512 },
+    // The application's dynamic images, added after the glyph atlas in this
+    // order. Declared through `DynamicImages`, which names each one's id.
+    dynamics: []const DynamicSpec = &.{},
 };
 
 pub const SurfaceOptions = struct {
     // `premultiplied` shows what is behind the surface wherever the picture
     // leaves it uncovered. `ignored` is an ordinary opaque window.
-    alpha: gpu.SwapchainAlpha = .premultiplied,
+    alpha: gpu.swapchain.Alpha = .premultiplied,
     // Mailbox, because a frame here is an answer to a change and not a beat:
     // nothing is gained by holding the picture for the next refresh, and a
     // present that waits on the compositor would wait for as long as the
     // surface is not shown.
-    present: gpu.PresentModePreference = .mailbox,
+    present: gpu.swapchain.PresentModePreference = .mailbox,
     // What a pixel the draw list leaves uncovered shows, premultiplied.
     // Nothing by default, so a transparent surface shows the desktop there.
     clear: [4]f32 = .{ 0, 0, 0, 0 },
-    capacity: gpu.UiCapacity = .{},
+    capacity: gpu.ui.Capacity = .{},
     // Light spilled around whatever is bright in the picture, by the bloom
     // chain. Null draws the overlay straight into the presentable image, as
     // without it nothing else is needed. With it the overlay goes through an
@@ -93,10 +92,10 @@ pub const SurfaceOptions = struct {
     // two thirds of the surface's pixels at eight bytes each.
     //
     // The picture is display colour, so the threshold is in display colour
-    // where one is white (`gpu.OverlayGlow`). On a premultiplied surface the
+    // where one is white (`gpu.overlay_glow.OverlayGlow`). On a premultiplied surface the
     // glow outside what was drawn reaches the desktop as added light. The
     // same pass draws scanlines, if they are asked for, over the result.
-    glow: ?gpu.OverlayGlowSettings = null,
+    glow: ?gpu.overlay_glow.Settings = null,
 };
 
 // Rows of a dynamic image, top first.
@@ -128,8 +127,8 @@ pub const Rows = struct {
 // both the texels and the image.
 pub const DynamicSource = struct {
     // A glyph atlas or a mask is coverage, a sheet of thumbnails is colour
-    // (`gpu.UiImageKind`).
-    kind: gpu.UiImageKind,
+    // (`gpu.ui.ImageKind`).
+    kind: gpu.ui.ImageKind,
     context: *anyopaque,
     // The rows changed since the last call, which clears them, or null.
     take_dirty: *const fn (context: *anyopaque) ?Rows,
@@ -137,11 +136,41 @@ pub const DynamicSource = struct {
     pixels: *const fn (context: *const anyopaque) []const u8,
 };
 
-// A dynamic image of a `Device`, in the order they were added.
+// A dynamic image of a `Device`: the glyph atlas, then the application's in
+// the order `DeviceOptions.dynamics` lists them.
 pub const DynamicImage = enum(u8) {
     glyph_atlas = 0,
     _,
 };
+
+pub const DynamicSpec = struct {
+    width: u32,
+    height: u32,
+    source: DynamicSource,
+};
+
+// An application's dynamic images by name. `Specs` holds one per name, and its
+// `values` are `DeviceOptions.dynamics`: the array is laid out in the order
+// `id` counts, so a name and its image cannot come apart.
+//
+//   const Images = lenore.DynamicImages(enum { pictures });
+//   const specs: Images.Specs = .init(.{ .pictures = ... });
+//   ... .dynamics = &specs.values ...
+//   surface.dynamicHandle(Images.id(.pictures))
+pub fn DynamicImages(comptime Names: type) type {
+    const Array = std.enums.EnumArray(Names, DynamicSpec);
+    if (Array.len + 1 > max_dynamic_images) @compileError(std.fmt.comptimePrint(
+        "{d} dynamic images and the glyph atlas, and a device holds {d}",
+        .{ Array.len, max_dynamic_images },
+    ));
+    return struct {
+        pub const Specs = Array;
+
+        pub fn id(comptime name: Names) DynamicImage {
+            return comptime @fromBackingInt(1 + Array.Indexer.indexOf(name));
+        }
+    };
+}
 
 // An uploaded image of a `Device`. The low half is the slot and the high half
 // the slot's generation, so an id kept past `removeImage` names nothing rather
@@ -176,7 +205,7 @@ const Dynamic = struct {
 const Uploaded = struct {
     key_buffer: [key_capacity]u8,
     key_len: u8,
-    bound: gpu.BoundTexture,
+    bound: gpu.texture_cache.Bound,
     generation: u32,
     live: bool,
     // Surfaces that have it registered. A surface's pass names the view, so
@@ -186,13 +215,6 @@ const Uploaded = struct {
     fn key(self: *const Uploaded) []const u8 {
         return self.key_buffer[0..self.key_len];
     }
-};
-
-pub const AddDynamicError = error{
-    // Every surface registers every dynamic image when it opens, so one is
-    // added only while no surface is open.
-    SurfacesOpen,
-    TooManyDynamicImages,
 };
 
 pub const FrameError = error{
@@ -207,16 +229,16 @@ pub const Device = struct {
     context: gpu.Context,
     memory: gpu.MemoryAllocator,
     staging: gpu.StagingPool,
-    setup_pool: gpu.OneShotPool,
+    setup_pool: gpu.commands.OneShotPool,
     // No surface's frame opens a slot of this. Each surface counts its own
     // frames, and a slot opened by one would destroy what another's frame may
     // still read. A release therefore drains the device and collects every
     // slot at once (`removeImage`), which is a cold path.
-    retirement: gpu.ResourceRetirement,
+    retirement: gpu.retirement.ResourceRetirement,
     textures: gpu.TextureCache,
 
     // What a solid fill samples, as each surface registers it.
-    white: gpu.BoundTexture,
+    white: gpu.texture_cache.Bound,
 
     fonts: font.Fonts,
     // Every dynamic image is sampled through this. A glyph quad is placed on
@@ -282,13 +304,15 @@ pub const Device = struct {
         self.fonts = try .init(allocator, options.fonts);
         errdefer self.fonts.deinit(allocator);
 
+        errdefer for (self.dynamics[0..self.dynamic_count]) |*dynamic| dynamic.image.deinit();
         const atlas_size = options.fonts.atlas_size;
-        _ = try self.addDynamic(atlas_size, atlas_size, .{
+        try self.addDynamic(.{ .width = atlas_size, .height = atlas_size, .source = .{
             .kind = .coverage,
             .context = &self.fonts,
             .take_dirty = takeGlyphRows,
             .pixels = glyphPixels,
-        });
+        } });
+        for (options.dynamics) |spec| try self.addDynamic(spec);
 
         log.info("device: {s}", .{self.context.deviceName()});
     }
@@ -313,15 +337,15 @@ pub const Device = struct {
         self.* = undefined;
     }
 
-    // Adds an image whose texels `source` keeps, `width` by `height`. Its
-    // handle on each surface is `Surface.dynamicHandle`.
-    pub fn addDynamic(self: *Device, width: u32, height: u32, source: DynamicSource) !DynamicImage {
-        if (self.surfaces != 0) return error.SurfacesOpen;
+    // An image whose texels `spec.source` keeps, from `init`: every surface
+    // registers every dynamic image as it opens, so the set is fixed before
+    // the first one does.
+    fn addDynamic(self: *Device, spec: DynamicSpec) !void {
         if (self.dynamic_count == max_dynamic_images) return error.TooManyDynamicImages;
 
         var image: gpu.Image = try .init(&self.context, &self.memory, .{
-            .width = width,
-            .height = height,
+            .width = spec.width,
+            .height = spec.height,
             .format = texel_format,
             .usage = .{ .sampled_bit = true, .transfer_dst_bit = true },
         });
@@ -337,10 +361,8 @@ pub const Device = struct {
         image.recordLayoutTransition(setup.commandBuffer(), .toShaderRead(.{ .fragment_shader_bit = true }));
         try setup.finish();
 
-        const index = self.dynamic_count;
-        self.dynamics[index] = .{ .image = image, .width = width, .height = height, .source = source };
+        self.dynamics[self.dynamic_count] = .{ .image = image, .width = spec.width, .height = spec.height, .source = spec.source };
         self.dynamic_count += 1;
-        return @fromBackingInt(index);
     }
 
     // Uploads `source` as an image surfaces can register with `bindImage`.
@@ -569,14 +591,14 @@ pub const Surface = struct {
     clear: [4]f32,
 
     // Null when the options asked for no glow.
-    glow: ?gpu.OverlayGlow,
+    glow: ?gpu.overlay_glow.OverlayGlow,
     // This frame's rectangles that give no glow, in framebuffer pixels, as
     // `quiet` added them; emptied as each frame starts.
     quiet_rects: [max_quiet]gpu.vk.Rect2D,
     quiet_count: usize,
     // How the glow's composite plays the frames (`play`); none at first.
-    tape: gpu.OverlayGlowTape = .{},
-    ui_pass: gpu.UiPass,
+    tape: gpu.overlay_glow.Tape = .{},
+    ui_pass: gpu.ui.UiPass,
     // The device's white image and glyph atlas as this surface's pass names
     // them.
     white: res.ImageHandle,
@@ -651,7 +673,7 @@ pub const Surface = struct {
             frames_in_flight,
             options.capacity,
             shaders.ui,
-            if (self.glow != null) gpu.overlay_glow_format else self.swapchain.surface_format.format,
+            if (self.glow != null) gpu.overlay_glow.target_format else self.swapchain.surface_format.format,
         );
         errdefer self.ui_pass.deinit();
 
@@ -751,7 +773,7 @@ pub const Surface = struct {
     // what is round them. In framebuffer pixels, as the canvas is; it lights
     // nothing on a surface without glow. Light drawn over the picture inside
     // it does not glow either, and its outermost couple of pixels still
-    // spill a little (`gpu.Bloom.BloomPass.record`). Past `max_quiet` in one
+    // spill a little (`gpu.bloom.BloomPass.record`). Past `max_quiet` in one
     // frame a rectangle glows as the rest.
     pub fn quiet(self: *Surface, rect: res.Rect) void {
         if (self.glow == null or self.quiet_count == max_quiet) return;
@@ -769,10 +791,10 @@ pub const Surface = struct {
         self.quiet_count += 1;
     }
 
-    // Plays the frames from the next on as `tape` (`gpu.OverlayGlowTape`),
+    // Plays the frames from the next on as `tape` (`gpu.overlay_glow.Tape`),
     // until it is played otherwise; all zero plays them as drawn. It shows
     // nothing on a surface without glow, whose frames skip the composite.
-    pub fn play(self: *Surface, tape: gpu.OverlayGlowTape) void {
+    pub fn play(self: *Surface, tape: gpu.overlay_glow.Tape) void {
         self.tape = tape;
     }
 
@@ -824,7 +846,7 @@ pub const Surface = struct {
         const commands = try slot.beginCommands(device);
 
         const image = self.swapchain.images[acquired.image_index];
-        const target: gpu.PostTarget = .{
+        const target: gpu.post.Target = .{
             .image = image.image,
             .view = image.view,
             .extent = .{ .width = target_extent.width, .height = target_extent.height },
@@ -834,9 +856,9 @@ pub const Surface = struct {
             self.ui_pass.record(commands, self.frame_index, canvas.commands(), target.extent);
             glow.end(commands, target, self.quiet_rects[0..self.quiet_count], self.tape);
         } else {
-            gpu.PostPass.beginCleared(device, commands, target, self.clear);
+            gpu.post.beginCleared(device, commands, target, self.clear);
             self.ui_pass.record(commands, self.frame_index, canvas.commands(), target.extent);
-            gpu.PostPass.end(device, commands, target);
+            gpu.post.end(device, commands, target);
         }
 
         try slot.submit(device, .{

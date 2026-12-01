@@ -5,8 +5,8 @@ const res = @import("lenore-resources");
 const scene = @import("lenore-scene");
 const zm = @import("zmath");
 
-const time_module = @import("time.zig");
-const translate = @import("translate.zig");
+const time_module = @import("../time.zig");
+const translate = @import("../translate.zig");
 
 const Allocator = std.mem.Allocator;
 const FrameTime = time_module.FrameTime;
@@ -59,7 +59,7 @@ pub const WorldError = error{
 };
 
 // What `setStreamed` refuses. Nothing of the set it was given is written.
-pub const StreamedError = gpu.DrawRangeError || error{
+pub const StreamedError = gpu.renderer.DrawRangeError || error{
     // The world was built without a streamed region.
     NoStreamedRegion,
     StreamedCapacityExceeded,
@@ -74,7 +74,7 @@ pub const StreamedError = gpu.DrawRangeError || error{
 // One streamed draw: a range of the region's mesh, and the box in world space
 // its vertices lie in, which is all a draw placed at identity is culled on.
 pub const StreamedDraw = struct {
-    range: gpu.DrawRange,
+    range: gpu.renderer.DrawRange,
     bounds: res.Aabb,
 };
 
@@ -99,22 +99,22 @@ pub const StreamedRegion = struct {
     // What every streamed batch is copied from: the mesh, the material and its
     // face culling, the front face identity placement gives, one instance.
     // `first_instance` and `ranges` are filled in each frame.
-    batch: gpu.RecordBatch,
+    batch: gpu.renderer.RecordBatch,
     // The draws `setStreamed` last gave, `live` of them. Every slice here is
     // as long as the region's capacity.
-    ranges: []gpu.DrawRange,
+    ranges: []gpu.renderer.DrawRange,
     bounds: []res.Aabb,
     live: usize = 0,
     // This frame's draws: the ones the camera can see in `visible` and the
     // rest in `culled`. Casters are written from the front of each and the
     // others from the back, so one pass over the live draws leaves each half
     // as two runs.
-    visible: []gpu.DrawRange,
-    culled: []gpu.DrawRange,
+    visible: []gpu.renderer.DrawRange,
+    culled: []gpu.renderer.DrawRange,
     runs: Runs = .{},
     // The ranges of the set before, to tell which draws a new set adds: a
     // draw kept from one set to the next keeps its range. Sized at build.
-    known: std.AutoHashMapUnmanaged(gpu.DrawRange, void) = .empty,
+    known: std.AutoHashMapUnmanaged(gpu.renderer.DrawRange, void) = .empty,
     // The box of every draw added since the sun last asked, or null.
     changed: ?res.Aabb = null,
 
@@ -127,7 +127,7 @@ pub const StreamedRegion = struct {
 
     // The four runs the last `sort` left, in the order the plan records them:
     // casters then others, the camera's half then the culled one.
-    pub fn sorted(self: *const StreamedRegion) [4][]const gpu.DrawRange {
+    pub fn sorted(self: *const StreamedRegion) [4][]const gpu.renderer.DrawRange {
         const end = self.ranges.len;
         return .{
             self.visible[0..self.runs.visible_casters],
@@ -376,12 +376,12 @@ pub const DrawPlan = struct {
     // `order`, so the instance ring is packed in that order too and never by
     // mesh index.
     order: []u32,
-    instances: []gpu.Instance,
+    instances: []gpu.frame_set.Instance,
     batch_storage: []RecordPlan.Batch,
-    record_storage: []gpu.RecordBatch,
+    record_storage: []gpu.renderer.RecordBatch,
 
     // By mesh index, rewritten whenever the frame slot changes.
-    vertex_sources: []?gpu.MeshVertexSource,
+    vertex_sources: []?gpu.mesh.VertexSource,
 
     // Null for a world built without one. Its batches are in `records` and
     // not in `batches`, and its one instance record follows the ordered
@@ -401,14 +401,14 @@ pub const DrawPlan = struct {
     // `batches` translated, with the streamed region's batches, up to four,
     // spliced in after each half's casters. The two correspond index for index
     // only in a world without a region.
-    records: []const gpu.RecordBatch = &.{},
+    records: []const gpu.renderer.RecordBatch = &.{},
     // How many of `records` the camera can see. They are a prefix, so a camera
     // pass records that much and a local bake records all of them: a caster
     // outside the view still casts into it.
     visible_records: usize = 0,
     // The sun cascade's casters among `records`: how many open the visible
     // prefix and how many open the rest after it.
-    caster_runs: gpu.CasterRuns = .{ .visible = 0, .culled = 0 },
+    caster_runs: gpu.renderer.CasterRuns = .{ .visible = 0, .culled = 0 },
 
     // Levels of detail of the level model's draws. Each draw's run of
     // `lod_meshes` and `lod_errors`, its levels finest first; empty for a model
@@ -595,7 +595,7 @@ pub const DrawPlan = struct {
         }
         self.instance_count = self.ordered.len;
 
-        var streamed: [4][]const gpu.DrawRange = @splat(&.{});
+        var streamed: [4][]const gpu.renderer.DrawRange = @splat(&.{});
         if (self.streamed) |*region| {
             region.sort(frustum, caster_frustum);
             streamed = region.sorted();
@@ -610,7 +610,7 @@ pub const DrawPlan = struct {
             };
             self.instance_count += 1;
         }
-        const template: ?gpu.RecordBatch = if (self.streamed) |region| region.batch else null;
+        const template: ?gpu.renderer.RecordBatch = if (self.streamed) |region| region.batch else null;
 
         // The culled casters' run counts only what was kept: a hidden copy is
         // never a caster, since `present` is false for it and the culled
@@ -689,7 +689,7 @@ pub const DrawPlan = struct {
     // Writes one streamed batch over `ranges` at `at`, reading the instance
     // record after the ordered draws' and drawing every range with it, and
     // returns how many it wrote: none for an empty run.
-    fn streamedBatch(self: *DrawPlan, template: ?gpu.RecordBatch, ranges: []const gpu.DrawRange, at: usize) usize {
+    fn streamedBatch(self: *DrawPlan, template: ?gpu.renderer.RecordBatch, ranges: []const gpu.renderer.DrawRange, at: usize) usize {
         var batch = template orelse return 0;
         if (ranges.len == 0) return 0;
         batch.first_instance = @intCast(self.ordered.len);
@@ -708,16 +708,16 @@ pub const DrawPlan = struct {
 pub const FrameState = struct {
     // One per ordered draw, and with a streamed region one more after them,
     // which every streamed batch reads.
-    instances: []const gpu.Instance,
-    joints: []const gpu.Joint,
-    previous_joints: []const gpu.Joint,
+    instances: []const gpu.frame_set.Instance,
+    joints: []const gpu.frame_set.Joint,
+    previous_joints: []const gpu.frame_set.Joint,
     // Every batch, visible ones first. A camera pass takes `visibleRecords`
     // and a shadow bake takes the whole slice.
-    records: []const gpu.RecordBatch,
+    records: []const gpu.renderer.RecordBatch,
     visible_records: usize,
-    caster_runs: gpu.CasterRuns,
+    caster_runs: gpu.renderer.CasterRuns,
 
-    pub fn visibleRecords(self: FrameState) []const gpu.RecordBatch {
+    pub fn visibleRecords(self: FrameState) []const gpu.renderer.RecordBatch {
         return self.records[0..self.visible_records];
     }
 };
@@ -767,8 +767,8 @@ pub const World = struct {
     morph_registrations: []?u32,
 
     plan: DrawPlan,
-    joint_storage: []gpu.Joint,
-    previous_joint_storage: []gpu.Joint = &.{},
+    joint_storage: []gpu.frame_set.Joint,
+    previous_joint_storage: []gpu.frame_set.Joint = &.{},
     joints_ready: bool = false,
     joint_total: u32,
 
@@ -804,7 +804,7 @@ pub const World = struct {
     sphere: res.Sphere,
 
     pub const Options = struct {
-        capacity: gpu.FrameCapacity,
+        capacity: gpu.frame_set.Capacity,
         placement: zm.Mat = zm.identity(),
         // Which document animation everything starts on, or null to open at the
         // bind pose with nothing playing.
@@ -853,7 +853,7 @@ pub const World = struct {
     //
     // Every field is the empty value of its own type and none is `undefined`,
     // so `deinit` runs over this unchanged. Freeing a zero-length slice returns
-    // immediately (std 0.16, `mem/Allocator.zig`, `Allocator.free`), which is
+    // immediately (std 0.17.1, `mem/Allocator.zig`, `Allocator.free`), which is
     // what makes that true without a branch anywhere in teardown.
     //
     // The bounds are a degenerate box at the origin, which is the convention
@@ -1106,7 +1106,7 @@ pub const World = struct {
     // green while it happens.
     pub fn update(
         self: *World,
-        morph_pass: *gpu.MorphPass,
+        morph_pass: *gpu.morph.MorphPass,
         frame_index: usize,
         frame_time: FrameTime,
         eye: res.Vec3,
@@ -1403,16 +1403,16 @@ pub const World = struct {
     // every local layer on every frame a streamer delivers, in flight every
     // frame. It records the box of the draws it adds instead
     // (`takeStreamedChange`), and the sun rebakes the cascades that box
-    // touches, at a bounded rate. Not doing even that showed a cascade baked
-    // before a pillar's chunk refined casting no shadow for it until the
-    // camera walked the cascade on (Reclaim, 2026-10-30). A local layer still
+    // touches, at a bounded rate. Without it, a cascade baked before a chunk
+    // refined casts no shadow for what the chunk added until the camera moves
+    // the cascade on. A local layer still
     // keeps the set of its last bake until a caster moves.
     pub fn setStreamed(self: *World, draws: []const StreamedDraw) StreamedError!void {
         const region = if (self.plan.streamed) |*region| region else return error.NoStreamedRegion;
         if (draws.len > region.ranges.len) return error.StreamedCapacityExceeded;
         const mesh = region.batch.mesh;
         for (draws) |draw| {
-            try gpu.validateDrawRanges(mesh.index_count, mesh.vertex_count, &.{draw.range});
+            try gpu.renderer.validateDrawRanges(mesh.index_count, mesh.vertex_count, &.{draw.range});
             if (!validBox(draw.bounds)) return error.StreamedBoundsInvalid;
         }
         region.known.clearRetainingCapacity();
@@ -1604,7 +1604,7 @@ pub const World = struct {
         // Whether a streamed region is drawn beside the slots, which costs one
         // more instance record and up to four more record batches.
         streamed: bool,
-        capacity: gpu.FrameCapacity,
+        capacity: gpu.frame_set.Capacity,
     ) !void {
         const allocator = self.allocator;
         const level_count = model.meshes.len;
@@ -1634,10 +1634,10 @@ pub const World = struct {
         @memset(self.plan.present, true);
         self.plan.keys = try allocator.alloc(scene.DrawKey, count);
         self.plan.order = try allocator.alloc(u32, count);
-        self.plan.instances = try allocator.alloc(gpu.Instance, count + @intFromBool(streamed));
-        self.plan.vertex_sources = try allocator.alloc(?gpu.MeshVertexSource, count);
+        self.plan.instances = try allocator.alloc(gpu.frame_set.Instance, count + @intFromBool(streamed));
+        self.plan.vertex_sources = try allocator.alloc(?gpu.mesh.VertexSource, count);
         self.plan.batch_storage = try allocator.alloc(RecordPlan.Batch, count);
-        self.plan.record_storage = try allocator.alloc(gpu.RecordBatch, count + @as(usize, if (streamed) 4 else 0));
+        self.plan.record_storage = try allocator.alloc(gpu.renderer.RecordBatch, count + @as(usize, if (streamed) 4 else 0));
         self.plan.ordered = &.{};
         self.plan.batches = &.{};
         self.plan.records = &.{};
@@ -1785,8 +1785,8 @@ pub const World = struct {
             // against.
             base.* = self.skeleton_joint_bases[skin.skeleton] + skin.joint_offset;
         }
-        self.joint_storage = try allocator.alloc(gpu.Joint, capacity.joints);
-        self.previous_joint_storage = try allocator.alloc(gpu.Joint, self.joint_total);
+        self.joint_storage = try allocator.alloc(gpu.frame_set.Joint, capacity.joints);
+        self.previous_joint_storage = try allocator.alloc(gpu.frame_set.Joint, self.joint_total);
     }
 
     fn buildStreamed(self: *World, source: Streamed, material: *const res.MaterialInfo) !void {
@@ -1811,10 +1811,10 @@ pub const World = struct {
             .culled = &.{},
         };
         const region = &self.plan.streamed.?;
-        region.ranges = try allocator.alloc(gpu.DrawRange, source.capacity);
+        region.ranges = try allocator.alloc(gpu.renderer.DrawRange, source.capacity);
         region.bounds = try allocator.alloc(res.Aabb, source.capacity);
-        region.visible = try allocator.alloc(gpu.DrawRange, source.capacity);
-        region.culled = try allocator.alloc(gpu.DrawRange, source.capacity);
+        region.visible = try allocator.alloc(gpu.renderer.DrawRange, source.capacity);
+        region.culled = try allocator.alloc(gpu.renderer.DrawRange, source.capacity);
         try region.known.ensureTotalCapacity(allocator, source.capacity);
     }
 };

@@ -104,3 +104,72 @@ pub fn scaled(colour: u8, alpha: u8) u8 {
     const product = @as(u32, colour) * alpha + 128;
     return @intCast((product + (product >> 8)) >> 8);
 }
+
+pub const Size = struct { width: u32, height: u32 };
+
+// Premultiplied RGBA8 pictures to another size: a separable triangle filter
+// whose support widens with the ratio, so it averages the pixels a target
+// pixel covers when shrinking and interpolates between neighbours when
+// enlarging. Weights that fall outside the source are dropped and the rest
+// renormalised, which keeps an edge from darkening.
+//
+// It allocates nothing and runs on the calling thread: the caller holds the
+// one pass's scratch, so a reader with no allocator (a bus property, a fixed
+// buffer) can resize too. Larger pictures that want a sharper kernel and
+// threads have zignal's `Image.resize`.
+//
+// `source` is `from.width * from.height * 4` bytes, `target`
+// `to.width * to.height * 4`, `scratch` at least `resizeScratchLen(from, to)`.
+// No side is zero.
+pub fn resize(source: []const u8, from: Size, target: []u8, to: Size, scratch: []u8) void {
+    std.debug.assert(from.width > 0 and from.height > 0 and to.width > 0 and to.height > 0);
+    std.debug.assert(source.len == @as(usize, from.width) * from.height * 4);
+    std.debug.assert(target.len == @as(usize, to.width) * to.height * 4);
+    const middle = scratch[0..resizeScratchLen(from, to)];
+    // Rows first, into `to.width` by `from.height`, then columns.
+    for (0..from.height) |row| {
+        resizeLine(source[row * from.width * 4 ..][0 .. from.width * 4], 4, from.width, middle[row * to.width * 4 ..][0 .. to.width * 4], 4, to.width);
+    }
+    for (0..to.width) |column| {
+        resizeLine(middle[column * 4 ..], to.width * 4, from.height, target[column * 4 ..], to.width * 4, to.height);
+    }
+}
+
+// The scratch `resize` needs from `from` to `to`: the row pass's result.
+pub fn resizeScratchLen(from: Size, to: Size) usize {
+    return @as(usize, to.width) * from.height * 4;
+}
+
+// The largest size with `from`'s proportions that fits in `side` by `side`,
+// rounded to nearest, no side below one pixel.
+pub fn contained(from: Size, side: u32) Size {
+    if (from.width >= from.height) {
+        const height = @max(1, (@as(u64, from.height) * side + from.width / 2) / from.width);
+        return .{ .width = side, .height = @intCast(height) };
+    }
+    const width = @max(1, (@as(u64, from.width) * side + from.height / 2) / from.height);
+    return .{ .width = @intCast(width), .height = side };
+}
+
+// One line of `count` pixels `stride` bytes apart to `out_count` pixels.
+fn resizeLine(line: []const u8, stride: usize, count: u32, out: []u8, out_stride: usize, out_count: u32) void {
+    const ratio = @as(f32, @floatFromInt(count)) / @as(f32, @floatFromInt(out_count));
+    const support = @max(ratio, 1);
+    for (0..out_count) |each| {
+        const centre = (@as(f32, @floatFromInt(each)) + 0.5) * ratio - 0.5;
+        const first: i64 = @intFromFloat(@floor(centre - support));
+        const last: i64 = @intFromFloat(@ceil(centre + support));
+        var sum: [4]f32 = @splat(0);
+        var total: f32 = 0;
+        var at = @max(first, 0);
+        while (at <= @min(last, count - 1)) : (at += 1) {
+            const weight = 1 - @abs(@as(f32, @floatFromInt(at)) - centre) / support;
+            if (weight <= 0) continue;
+            const pixel = line[@as(usize, @intCast(at)) * stride ..][0..4];
+            for (0..4) |c| sum[c] += weight * @as(f32, @floatFromInt(pixel[c]));
+            total += weight;
+        }
+        const pixel = out[each * out_stride ..][0..4];
+        for (0..4) |c| pixel[c] = if (total > 0) @intFromFloat(@round(std.math.clamp(sum[c] / total, 0, 255))) else 0;
+    }
+}

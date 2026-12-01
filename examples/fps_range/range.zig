@@ -242,8 +242,8 @@ fn writeBox(prop: Prop, vertices: []res.Vertex3D, indices: []u32, base: u32) voi
 // What a body bumps into: the solid props, as their footprints on the floor,
 // and the floor's own edge.
 //
-// Circle against rectangle, one axis at a time, the way Backrooms' collider
-// works, so walking into a box at an angle slides along it.
+// Circle against rectangle, one axis at a time, the way a first-person collider
+// usually works, so walking into a box at an angle slides along it.
 pub const radius: f32 = 0.30;
 
 pub fn slide(from: [2]f32, delta: [2]f32) [2]f32 {

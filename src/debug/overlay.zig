@@ -9,9 +9,9 @@ const std = @import("std");
 const imui = @import("lenore-imui");
 const res = @import("lenore-resources");
 
-const engine_module = @import("engine.zig");
-const font_module = @import("font.zig");
-const time = @import("time.zig");
+const engine_module = @import("../engine.zig");
+const font_module = @import("../text/fonts.zig");
+const time = @import("../time.zig");
 
 const Engine = engine_module.Engine;
 

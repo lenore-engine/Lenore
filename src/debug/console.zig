@@ -18,8 +18,8 @@ const imui = @import("lenore-imui");
 const platform = @import("lenore-platform");
 const res = @import("lenore-resources");
 
-const engine_module = @import("engine.zig");
-const font_module = @import("font.zig");
+const engine_module = @import("../engine.zig");
+const font_module = @import("../text/fonts.zig");
 
 const Engine = engine_module.Engine;
 
