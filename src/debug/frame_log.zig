@@ -8,11 +8,11 @@
 
 const std = @import("std");
 
-const engine_module = @import("engine.zig");
+const engine_module = @import("../engine.zig");
 const Engine = engine_module.Engine;
 const Hooks = engine_module.Hooks;
-const Level = @import("level.zig").Level;
-const FrameTime = @import("time.zig").FrameTime;
+const Level = @import("../world/level.zig").Level;
+const FrameTime = @import("../time.zig").FrameTime;
 
 const log = std.log.scoped(.frame);
 

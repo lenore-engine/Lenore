@@ -31,7 +31,7 @@ const log = std.log.scoped(.validation);
 // which is a supported state and not a degraded one: the black cubemaps the
 // cache falls back to make every image-based term exactly zero.
 
-const checking = std.debug.runtime_safety;
+const checking = @import("builtin").mode.runtimeSafety();
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 
 // Sun shadows are on here, unlike in the corpus viewer this stage closes
@@ -50,7 +50,7 @@ const probe_frames: u64 = 30;
 
 // What one frame's rings hold. Named once, because the level is built against
 // it and the check below is taken against it.
-const frame_capacity: gpu.FrameCapacity = .{ .instances = 64, .joints = 256 };
+const frame_capacity: gpu.frame_set.Capacity = .{ .instances = 64, .joints = 256 };
 
 // The one diagnostic sun every model is lit by. The asset's own lights are used
 // only when asked for, because a viewer that lights each model the way its
@@ -129,7 +129,7 @@ const Arguments = struct {
     // composites it in every run its viewer makes. The switch is what makes the
     // A/B one build rather than two.
     bloom: bool = true,
-    bloom_settings: gpu.BloomSettings = .{},
+    bloom_settings: gpu.bloom.Settings = .{},
 
     // The iterator is the caller's: on Windows it owns the buffer the arguments
     // were decoded into, and the paths returned here point into it.
@@ -277,7 +277,7 @@ const Harness = struct {
     model: *const gltf.importer.Model,
     sphere: res.Sphere,
     bounds: res.Aabb,
-    background: gpu.Background,
+    background: gpu.sky.Background,
     bloom_on: bool,
     // Read once at load rather than per frame: the world cannot gain or lose an
     // animator while the loop runs, and the bake policy has to be judged
@@ -357,7 +357,7 @@ const Harness = struct {
         const ratio = engine.aspect();
         const view_projection = try engine.camera.viewProjection(ratio);
         reportNdcExtent(view_projection, self.bounds, ratio, extent);
-        reportUpAxis(gpu.vulkanClip(view_projection), self.bounds, extent);
+        reportUpAxis(gpu.uniforms.vulkanClip(view_projection), self.bounds, extent);
     }
 
     pub fn onUpdate(
@@ -375,9 +375,9 @@ const Harness = struct {
         // everything it has reported up to here: the previous frame entire, its
         // submission and its presentation included. `recorded_frames` is how
         // many frames had been recorded when that was true.
-        const errors = gpu.validationErrorCount();
+        const errors = gpu.context.validationErrorCount();
         if (errors != self.reported_validation) {
-            log.err("validation errors after frame {d}: {d}", .{ engine.recorded_frames, errors });
+            log.err("validation errors after frame {d}: {d}", .{ engine.stats().recorded_frames, errors });
             self.reported_validation = errors;
         }
         if (!self.first_frame_reported) {
@@ -386,7 +386,7 @@ const Harness = struct {
         }
 
         if (!self.fps_reported) {
-            if (engine.metrics.last_fps) |report| {
+            if (engine.stats().fps) |report| {
                 log.info("frames: {d:.1} per second, {d:.2} ms mean, {d:.2} ms worst", .{
                     report.fps, report.mean_ms, report.worst_ms,
                 });
@@ -438,7 +438,7 @@ const Harness = struct {
         // so before a frame has been recorded they are not a pose. A snapshot
         // taken from them would differ from every later one and the check below
         // could not fail, which is worse than not running it.
-        if (engine.recorded_frames == 0) return;
+        if (engine.stats().recorded_frames == 0) return;
         // A clip with no span holds one pose by definition, so there is nothing
         // to separate and this would only report a still draw as broken.
         if (self.motion_span <= 0) return;
@@ -499,7 +499,7 @@ const Harness = struct {
     // shows up here and nowhere else.
     fn probeCounters(self: *Harness, engine: *lenore.Engine) !void {
         const renderer = try engine.referenceRenderer();
-        const recorded = engine.recorded_frames;
+        const recorded = engine.stats().recorded_frames;
         if (recorded < probe_frames) return;
 
         if (!self.shadow_reported) {
@@ -615,7 +615,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
     // flag asked for them, and otherwise one key light, because an unlit
     // picture and a black one are the same window and the point of this app is
     // to tell them apart.
-    var light_block: [gpu.max_lights]gpu.LightUniform = undefined;
+    var light_block: [gpu.uniforms.max_lights]gpu.uniforms.Light = undefined;
     const lights = try resolveLights(&model, arguments.asset_lights, &light_block);
     engine.look = .{
         .lights = lights,
@@ -680,7 +680,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
     reportDecode(&level);
 
     log.info("checks before the first frame: {d} failed", .{failures});
-    log.info("validation errors before the first frame: {d}", .{gpu.validationErrorCount()});
+    log.info("validation errors before the first frame: {d}", .{gpu.context.validationErrorCount()});
 
     var harness: Harness = .{
         .model = &model,
@@ -696,18 +696,18 @@ pub fn main(process: std.process.Init.Minimal) !void {
     };
     try engine.run(&level, .{&harness});
 
-    log.info("presented {d} frames", .{engine.presented_frames});
+    log.info("presented {d} frames", .{engine.stats().presented_frames});
     log.info("checks failed: {d}", .{failures});
-    log.info("validation errors: {d}", .{gpu.validationErrorCount()});
-    if (failures > 0 or gpu.validationErrorCount() > 0) return error.ValidationRunFailed;
+    log.info("validation errors: {d}", .{gpu.context.validationErrorCount()});
+    if (failures > 0 or gpu.context.validationErrorCount() > 0) return error.ValidationRunFailed;
 }
 
 // The lights a frame is drawn with, and whose they are.
 fn resolveLights(
     model: *const gltf.importer.Model,
     asset_lights: bool,
-    out: *[gpu.max_lights]gpu.LightUniform,
-) ![]const gpu.LightUniform {
+    out: *[gpu.uniforms.max_lights]gpu.uniforms.Light,
+) ![]const gpu.uniforms.Light {
     if (asset_lights and model.lights.len > 0) return lenore.packDocumentLights(model.lights, out);
 
     // Through the same constructor an asset's light takes, so the direction is
@@ -724,13 +724,13 @@ fn resolveLights(
 fn reportLights(
     model: *const gltf.importer.Model,
     asset_lights: bool,
-    lights: []const gpu.LightUniform,
+    lights: []const gpu.uniforms.Light,
 ) void {
     if (asset_lights) {
         check(
-            model.lights.len <= gpu.max_lights,
+            model.lights.len <= gpu.uniforms.max_lights,
             "the model's {d} light(s) fit a block of {d}; drawing with {d}",
-            .{ model.lights.len, gpu.max_lights, lights.len },
+            .{ model.lights.len, gpu.uniforms.max_lights, lights.len },
         );
     } else {
         log.info(
@@ -1076,16 +1076,16 @@ fn reportMaterials(level: *lenore.Level, model: *const gltf.importer.Model) void
     // A factor-only diagnostic through the host mirror of the fragment shader.
     // Unit samples leave every factor unchanged; texture variation is visible
     // in the rendered image rather than reducible to one material value here.
-    const neutral: gpu.Shading.MaterialSamples = .{
+    const neutral: gpu.shading.MaterialSamples = .{
         .base_colour = @splat(1),
         .metallic_roughness = @splat(1),
     };
-    const first = gpu.Shading.Surface.fromMaterial(level.packed_materials[0], neutral);
+    const first = gpu.shading.Surface.fromMaterial(level.packed_materials[0], neutral);
     var differ = false;
 
     for (level.packed_materials, 0..) |record, index| {
-        const surface = gpu.Shading.Surface.fromMaterial(record, neutral);
-        const emitted = gpu.Shading.emissive(record, @splat(1));
+        const surface = gpu.shading.Surface.fromMaterial(record, neutral);
+        const emitted = gpu.shading.emissive(record, @splat(1));
         differ = differ or
             !std.meta.eql(surface, first) or
             !std.meta.eql(alphaCoverageKey(record), alphaCoverageKey(level.packed_materials[0])) or
@@ -1149,7 +1149,7 @@ fn reportEnvironment(level: *lenore.Level) void {
 
 fn reportSun(engine: *lenore.Engine, level: *lenore.Level) !void {
     const renderer = try engine.referenceRenderer();
-    const sun = if (engine.sun) |value| value else {
+    const sun = if (engine.shadows.sun) |value| value else {
         log.info("sun shadow: no directional light, nothing is fitted", .{});
         return;
     };
@@ -1210,24 +1210,24 @@ fn reportBloom(engine: *lenore.Engine, arguments: Arguments) !void {
     // The chain the renderer built, against the same arithmetic stated
     // independently of it. They read one window, so a disagreement is a chain
     // built for an extent the target does not have.
-    const base = gpu.bloomBaseExtent(engine.targetExtent());
+    const base = gpu.bloom.baseExtent(engine.targetExtent());
     const levels = renderer.bloomLevels();
     log.info("bloom: {s}, chain {d}x{d} over {d} level(s), finest {d}x{d}", .{
         if (arguments.bloom) "on" else "off",
         base.width,
         base.height,
         levels,
-        gpu.mipExtent(base.width, levels - 1),
-        gpu.mipExtent(base.height, levels - 1),
+        gpu.image.mipExtent(base.width, levels - 1),
+        gpu.image.mipExtent(base.height, levels - 1),
     });
     check(
-        levels == gpu.bloomChainDepth(base),
+        levels == gpu.bloom.chainDepth(base),
         "the chain is as deep as this target's extent allows",
         .{},
     );
 
     const settings = engine.look.bloom orelse return;
-    const look = gpu.bloomResolve(settings, levels) catch return;
+    const look = gpu.bloom.resolve(settings, levels) catch return;
     log.info(
         "bloom look: threshold {d:.2}, knee {d:.2}, scatter {d:.2}, intensity {d:.2}, composite {d:.4}",
         .{ look.threshold, look.knee, look.scatter, settings.intensity, look.composite },
@@ -1257,7 +1257,7 @@ fn reportTonemap(engine: *lenore.Engine) !void {
     // leaves them above display range; the selected operator maps them to the
     // bounded blue field printed beside the source.
     renderer.clear_colour = .{ 1.25, 2, 3, 1 };
-    const mapped = gpu.toneMap(.{
+    const mapped = gpu.post.toneMap(.{
         renderer.clear_colour[0],
         renderer.clear_colour[1],
         renderer.clear_colour[2],
@@ -1333,7 +1333,7 @@ fn reportCamera(engine: *lenore.Engine, level: *lenore.Level) void {
 
     const extent = engine.swapchain.currentExtent();
     reportNdcExtent(view_projection, level.world.bounds, ratio, extent);
-    reportUpAxis(gpu.vulkanClip(view_projection), level.world.bounds, extent);
+    reportUpAxis(gpu.uniforms.vulkanClip(view_projection), level.world.bounds, extent);
 
     const frustum: scene.Frustum = .fromViewProj(view_projection);
     check(frustum.intersectsAabb(level.world.bounds), "the frustum accepts the model's bounds", .{});
@@ -1630,7 +1630,7 @@ fn skinnedPosition(joints: []const zm.Mat, vertex: res.Vertex3D) [3]f32 {
 // Vertex normals rather than fragments, so this is an estimate. It answers the
 // only question a black window raises here, which is whether the geometry is
 // pointing at the light at all.
-fn reportLitFraction(meshes: []const gltf.importer.Mesh, lights: []const gpu.LightUniform) void {
+fn reportLitFraction(meshes: []const gltf.importer.Mesh, lights: []const gpu.uniforms.Light) void {
     var lit: usize = 0;
     var total: usize = 0;
     for (meshes) |mesh| {
@@ -1674,7 +1674,7 @@ fn reportPackedNormals(meshes: []const gltf.importer.Mesh) void {
         for (mesh.vertices, 0..) |vertex, index| {
             // Through `packVertex`, which is what the upload calls. Packing the
             // components directly would test the arithmetic and not the path.
-            const word = gpu.packVertex(&vertex).normal;
+            const word = gpu.vertex.packVertex(&vertex).normal;
             const unpacked = res.Vec3{
                 unpackSnorm10(word),
                 unpackSnorm10(word >> 10),
@@ -1695,9 +1695,9 @@ fn reportPackedNormals(meshes: []const gltf.importer.Mesh) void {
         first.normal[0],
         first.normal[1],
         first.normal[2],
-        gpu.packVertex(first).normal,
-        @offsetOf(gpu.GpuVertex, "normal"),
-        @sizeOf(gpu.GpuVertex),
+        gpu.vertex.packVertex(first).normal,
+        @offsetOf(gpu.vertex.GpuVertex, "normal"),
+        @sizeOf(gpu.vertex.GpuVertex),
     });
     log.info("normals: worst packing drift {d:.5} at mesh {d} vertex {d}, source [{d:.3} {d:.3} {d:.3}]", .{
         worst,
@@ -1749,7 +1749,7 @@ const AlphaCoverageKey = struct {
     cutoff: f32,
 };
 
-fn alphaCoverageKey(record: gpu.MaterialData) AlphaCoverageKey {
+fn alphaCoverageKey(record: gpu.materials.MaterialData) AlphaCoverageKey {
     const mode = record.alphaMode();
     return .{
         .mode = mode,
@@ -1761,8 +1761,8 @@ fn alphaCoverageKey(record: gpu.MaterialData) AlphaCoverageKey {
 // calls absent is never sampled, so its transform is dead weight and two records
 // differing only there are drawn alike; a mask that differs at all is observable
 // on its own.
-fn transformsDiffer(a: gpu.MaterialData, b: gpu.MaterialData) bool {
-    for (std.enums.values(gpu.MaterialTextureSlot)) |slot| {
+fn transformsDiffer(a: gpu.materials.MaterialData, b: gpu.materials.MaterialData) bool {
+    for (std.enums.values(gpu.materials.TextureSlot)) |slot| {
         const sampled = a.samplesSlot(slot);
         if (sampled != b.samplesSlot(slot)) return true;
         if (!sampled) continue;
@@ -1781,7 +1781,7 @@ fn transformsDiffer(a: gpu.MaterialData, b: gpu.MaterialData) bool {
 // them.
 fn reportTextureTransforms(
     model: *const gltf.importer.Model,
-    packed_materials: []const gpu.MaterialData,
+    packed_materials: []const gpu.materials.MaterialData,
 ) void {
     const slots = @typeInfo(res.MaterialInfo.TextureMaps).@"struct".field_names;
 
@@ -1855,7 +1855,7 @@ fn reportTextureTransforms(
     // which is a stream lost between the parser and here.
     var uv1_meshes: u32 = 0;
     for (model.meshes) |*mesh| {
-        if (gpu.sceneVariantFor(mesh.streams).uv1) uv1_meshes += 1;
+        if (gpu.renderer.sceneVariantFor(mesh.streams).uv1) uv1_meshes += 1;
     }
     log.info(
         "texture transform: {d} of {d} mesh(es) draw through a second-UV pipeline",

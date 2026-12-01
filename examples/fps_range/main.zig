@@ -27,10 +27,10 @@ const log = std.log.scoped(.fps_range);
 //   w a s d        walk, shift to hurry
 //   escape         give the pointer back, then quit
 
-const checking = std.debug.runtime_safety;
+const checking = @import("builtin").mode.runtimeSafety();
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 
-const capacity: gpu.FrameCapacity = .{ .instances = 64, .joints = 0 };
+const capacity: gpu.frame_set.Capacity = .{ .instances = 64, .joints = 0 };
 
 // A full-size polymer pistol in 9x19: seventeen in the magazine, the slide
 // locks on the last round. The rate is how fast a trigger is pulled, not a
@@ -224,7 +224,7 @@ const Range = struct {
         const across = velocity[0] * right[0] + velocity[1] * right[1];
         const along = velocity[0] * forward[0] + velocity[1] * forward[1];
 
-        // What carrying the eye does, as Backrooms composes it.
+        // What carrying the eye does.
         self.walked += delta;
         const sway = self.walk.update(@sqrt(along * along + across * across), delta, self.walked);
         if (sway.footfall) self.shake.add(footfall_kick);
@@ -335,7 +335,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
     });
     defer engine.deinit();
 
-    const lights = [_]gpu.LightUniform{
+    const lights = [_]gpu.uniforms.Light{
         lenore.packLight(try .directional(.{ 1, 1, 1 }, std.math.pi, .{ 0.4, -0.8, -0.3 })),
     };
     engine.look = .{

@@ -76,3 +76,30 @@ test "a side past the limit is refused before the pixels are decoded" {
     const refused = lenore.decodePicture(testing.io, testing.allocator, &reader, .{ .max_side = 2 });
     try testing.expectError(error.ImageTooLarge, refused);
 }
+
+test "a resize keeps a flat colour, averages what it shrinks and copies the nearest edge when it enlarges" {
+    var scratch: [64]u8 = undefined;
+
+    // A flat colour stays flat at the edges: weights past the source are
+    // dropped, not counted as black.
+    const flat: [24]u8 = @bitCast(@as([6][4]u8, @splat(.{ 10, 20, 30, 40 })));
+    var out: [4 * 4]u8 = undefined;
+    lenore.resizePicture(&flat, .{ .width = 3, .height = 2 }, &out, .{ .width = 2, .height = 2 }, &scratch);
+    for (0..4) |at| try testing.expectEqualSlices(u8, &.{ 10, 20, 30, 40 }, out[at * 4 ..][0..4]);
+
+    const pair = [_]u8{ 200, 0, 0, 200, 0, 0, 0, 0 };
+    var one: [4]u8 = undefined;
+    lenore.resizePicture(&pair, .{ .width = 2, .height = 1 }, &one, .{ .width = 1, .height = 1 }, &scratch);
+    try testing.expectEqualSlices(u8, &.{ 100, 0, 0, 100 }, &one);
+
+    var grown: [4 * 4]u8 = undefined;
+    lenore.resizePicture(&pair, .{ .width = 2, .height = 1 }, &grown, .{ .width = 4, .height = 1 }, &scratch);
+    try testing.expectEqualSlices(u8, &.{ 200, 0, 0, 200 }, grown[0..4]);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, grown[12..16]);
+}
+
+test "a contained size keeps the proportions and never drops a side to zero" {
+    try testing.expectEqual(lenore.PictureSize{ .width = 64, .height = 2 }, lenore.containedPictureSize(.{ .width = 70, .height = 2 }, 64));
+    try testing.expectEqual(lenore.PictureSize{ .width = 1, .height = 24 }, lenore.containedPictureSize(.{ .width = 1, .height = 100 }, 24));
+    try testing.expectEqual(lenore.PictureSize{ .width = 48, .height = 27 }, lenore.containedPictureSize(.{ .width = 1920, .height = 1080 }, 48));
+}

@@ -12,38 +12,46 @@
 
 const time = @import("time.zig");
 const engine = @import("engine.zig");
-const environment = @import("environment.zig");
-const font = @import("font.zig");
-const images = @import("images.zig");
-const level = @import("level.zig");
+const indirect = @import("3d/indirect.zig");
+const look_module = @import("3d/look.zig");
+const shadow = @import("3d/shadow.zig");
+const sky = @import("3d/sky.zig");
+const upscaling = @import("3d/upscaler.zig");
+const environment = @import("3d/environment.zig");
+const font = @import("text/fonts.zig");
+const images = @import("3d/images.zig");
+const level = @import("world/level.zig");
 const shaders = @import("shaders.zig");
-const picture = @import("picture.zig");
+const picture = @import("2d/picture.zig");
 const translate = @import("translate.zig");
 const ui = @import("ui.zig");
-const camera_control = @import("camera_control.zig");
-const console = @import("console.zig");
-const debug_overlay = @import("debug_overlay.zig");
+const camera_control = @import("world/camera.zig");
+const console = @import("debug/console.zig");
+const debug_overlay = @import("debug/overlay.zig");
+const debug_machine = @import("debug/machine.zig");
+const debug_page = @import("debug/page.zig");
 const journal = @import("journal.zig");
 const link = @import("link.zig");
-const frame_log = @import("frame_log.zig");
-const world = @import("world.zig");
-const surface2d = @import("surface2d.zig");
+const frame_log = @import("debug/frame_log.zig");
+const world = @import("world/state.zig");
+const surface2d = @import("2d/surface.zig");
 
 pub const Engine = engine.Engine;
 pub const EngineOptions = engine.Options;
-pub const Look = engine.Look;
-pub const BoxOcclusion = @import("lenore-gpu").BoxOcclusion;
-pub const OccluderBox = @import("lenore-gpu").OccluderBox;
-pub const CloudTextures = engine.CloudTextures;
-pub const HighCloudTexture = engine.HighCloudTexture;
-pub const Upscaler = engine.Upscaler;
-pub const FsrLook = engine.FsrLook;
-pub const FsrTuning = engine.FsrTuning;
-pub const fsr_available = engine.fsr_available;
-pub const IndirectSource = engine.IndirectSource;
-pub const ProbeRay = @import("lenore-gpu").ProbeRay;
-pub const ProbeCoefficients = @import("lenore-gpu").ProbeCoefficients;
-pub const IndirectSettings = engine.IndirectSettings;
+pub const Look = look_module.Look;
+pub const ApplicationRows = @import("3d/rows.zig").ApplicationRows;
+pub const BoxOcclusion = @import("lenore-gpu").uniforms.BoxOcclusion;
+pub const OccluderBox = @import("lenore-gpu").uniforms.OccluderBox;
+pub const CloudTextures = sky.CloudTextures;
+pub const HighCloudTexture = sky.HighCloudTexture;
+pub const Upscaler = upscaling.Upscaler;
+pub const FsrLook = upscaling.FsrLook;
+pub const FsrTuning = upscaling.FsrTuning;
+pub const fsr_available = upscaling.fsr_available;
+pub const IndirectSource = indirect.Source;
+pub const ProbeRay = @import("lenore-gpu").probes.ProbeRay;
+pub const ProbeCoefficients = @import("lenore-gpu").probes.ProbeCoefficients;
+pub const IndirectSettings = indirect.Settings;
 pub const Hooks = engine.Hooks;
 
 // The two common cameras as components, and the blocks a custom controller
@@ -53,9 +61,9 @@ pub const OrbitCamera = camera_control.OrbitCamera;
 pub const MouseLook = camera_control.MouseLook;
 pub const MoveKeys = camera_control.MoveKeys;
 pub const FrameLog = frame_log.FrameLog;
-pub const Sun = engine.Sun;
+pub const Sun = shadow.Sun;
 pub const FramePhases = time.FramePhases;
-pub const ShadowBakeRequest = engine.ShadowBakeRequest;
+pub const ShadowBakeRequest = shadow.ShadowBakeRequest;
 pub const scaledExtent = engine.scaledExtent;
 pub const PixelArt = engine.PixelArt;
 pub const PixelGrid = engine.PixelGrid;
@@ -94,15 +102,21 @@ pub const decodePicture = picture.decode;
 pub const decodePictureFile = picture.decodeFile;
 pub const premultiply = picture.premultiply;
 pub const premultiplyChannel = picture.scaled;
+pub const PictureSize = picture.Size;
+pub const resizePicture = picture.resize;
+pub const resizePictureScratchLen = picture.resizeScratchLen;
+pub const containedPictureSize = picture.contained;
 
 pub const Device2D = surface2d.Device;
 pub const Device2DOptions = surface2d.DeviceOptions;
 pub const Surface2D = surface2d.Surface;
 pub const Surface2DOptions = surface2d.SurfaceOptions;
-pub const Surface2DTape = @import("lenore-gpu").OverlayGlowTape;
+pub const Surface2DTape = @import("lenore-gpu").overlay_glow.Tape;
 pub const DynamicSource = surface2d.DynamicSource;
 pub const DynamicRows = surface2d.Rows;
 pub const DynamicImage = surface2d.DynamicImage;
+pub const DynamicSpec = surface2d.DynamicSpec;
+pub const DynamicImages = surface2d.DynamicImages;
 pub const ImageId = surface2d.ImageId;
 pub const max_dynamic_images = surface2d.max_dynamic_images;
 
@@ -116,6 +130,16 @@ pub const DebugLines = debug_overlay.Lines;
 pub const DebugOverlaySide = debug_overlay.Side;
 pub const FrameGraph = debug_overlay.FrameGraph;
 pub const debug_graph_frames = debug_overlay.graph_frames;
+pub const DebugPage = debug_page.Page;
+pub const DebugSection = debug_page.Section;
+pub const DebugLine = debug_page.Line;
+pub const DebugPlace = debug_page.Place;
+pub const debug_colours = debug_page.colours;
+pub const debug_font_points = debug_page.font_points;
+pub const openDebugFont = debug_page.openFont;
+pub const DebugMachine = debug_machine.Machine;
+pub const decodeApiVersion = debug_machine.decodeApi;
+pub const decodeDriverVersion = debug_machine.decodeDriver;
 
 // A host and a client in one process, and the record that replays a run.
 pub const Pipe = link.Pipe;
@@ -189,9 +213,9 @@ pub const LevelTimings = level.Timings;
 pub const decoded_slots = images.decoded_slots;
 pub const imageIndex = images.imageIndex;
 
-pub const ProbeInspection = @import("lenore-gpu").ProbeInspection;
+pub const ProbeInspection = @import("lenore-gpu").probe_light.ProbeInspection;
 
-pub const StarMap = engine.StarMap;
+pub const StarMap = sky.StarMap;
 
 // Device lifetime and clip playback composed by the engine.
 pub const Audio = @import("audio.zig").Audio;

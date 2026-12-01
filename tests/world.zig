@@ -12,7 +12,7 @@ const testing = std.testing;
 // batches and does nothing else with them.
 var mesh_a: gpu.Mesh = undefined;
 
-const capacity: gpu.FrameCapacity = .{ .instances = 8, .joints = 16 };
+const capacity: gpu.frame_set.Capacity = .{ .instances = 8, .joints = 16 };
 
 fn vertexAt(position: res.Vec3) res.Vertex3D {
     return .{
@@ -722,11 +722,11 @@ test "each skin's joints land in the run the offsets gave it" {
         );
     }
 
-    try testing.expectEqualSlices(gpu.Joint, world.joint_storage[0..5], world.previous_joint_storage);
-    const first_pose: [5]gpu.Joint = world.joint_storage[0..5].*;
+    try testing.expectEqualSlices(gpu.frame_set.Joint, world.joint_storage[0..5], world.previous_joint_storage);
+    const first_pose: [5]gpu.frame_set.Joint = world.joint_storage[0..5].*;
     world.skeletons[1].animator.pose.joint_transforms[0] = zm.translation(9, 8, 7);
     world.packJoints();
-    try testing.expectEqualSlices(gpu.Joint, &first_pose, world.previous_joint_storage);
+    try testing.expectEqualSlices(gpu.frame_set.Joint, &first_pose, world.previous_joint_storage);
     try testing.expectEqual(gpu.mat4(zm.translation(9, 8, 7)), world.joint_storage[2]);
 }
 
@@ -1356,7 +1356,7 @@ test "a prop counts as a moving caster only in the frame it moved" {
 
     // Never dereferenced: nothing in this world is morphed, so neither the
     // weights nor the vertex sources ask the prepass anything.
-    var morph_pass: gpu.MorphPass = undefined;
+    var morph_pass: gpu.morph.MorphPass = undefined;
     const time: lenore.FrameTime = .{ .elapsed_ns = 0, .interval_ns = 0, .delta = 0, .index = 0 };
 
     _ = try fixture.world.update(&morph_pass, 0, time, .{ 0, 0, 0 }, seesEverything(), null);
@@ -1517,7 +1517,7 @@ fn copyDraw(world: *const lenore.World, copy: usize) u32 {
 }
 
 // The instance record the plan packed for `draw`, wherever the ordering put it.
-fn instanceOf(world: *const lenore.World, draw: u32) ?gpu.Instance {
+fn instanceOf(world: *const lenore.World, draw: u32) ?gpu.frame_set.Instance {
     for (world.plan.ordered, world.plan.instances[0..world.plan.ordered.len]) |ordered, instance| {
         if (ordered == draw) return instance;
     }
@@ -1641,7 +1641,7 @@ test "a skinned copy is carried to its placement in its joints, under an identit
     // The other copy was never placed: not posed, not recorded.
     const hidden = copyDraw(&world, 1);
     try testing.expectEqual(gpu.mat4(zm.identity()), world.joint_storage[world.plan.joint_bases[hidden]]);
-    try testing.expectEqual(@as(?gpu.Instance, null), instanceOf(&world, hidden));
+    try testing.expectEqual(@as(?gpu.frame_set.Instance, null), instanceOf(&world, hidden));
 }
 
 test "a skinned copy is ordered where it stands, not where it was modelled" {
@@ -1911,7 +1911,7 @@ test "hiding a copy is a move, and hiding a hidden one is not" {
     try fixture.initCopies(testing.allocator, 2);
     defer fixture.world.deinit();
 
-    var morph_pass: gpu.MorphPass = undefined;
+    var morph_pass: gpu.morph.MorphPass = undefined;
     const time: lenore.FrameTime = .{ .elapsed_ns = 0, .interval_ns = 0, .delta = 0, .index = 0 };
 
     try fixture.world.placeProp(0, 1, zm.identity());
@@ -2082,7 +2082,7 @@ fn streamedDraw(first: u32, near: f32, far: f32, aside: bool) lenore.StreamedDra
 }
 
 // The ranges of the first streamed batch the plan records, or none.
-fn streamedRanges(plan: *const lenore.DrawPlan) []const gpu.DrawRange {
+fn streamedRanges(plan: *const lenore.DrawPlan) []const gpu.renderer.DrawRange {
     for (plan.records) |record| {
         if (record.mesh == &streamed_mesh) return record.ranges;
     }
@@ -2188,13 +2188,13 @@ test "streamed draws go to their half, casters first, and the plan they make is 
     // in view, both caster runs inside their halves, every range inside the
     // mesh, and the shared record inside the frame's instances. That the
     // runs hold every caster rests on the order asserted above.
-    const records = [_]?gpu.MaterialRecord{
+    const records = [_]?gpu.renderer.MaterialRecord{
         .{ .alpha = .@"opaque", .mask = .{ .alpha_cutoff = 0.5, .factor_alpha = 1 } },
         .{ .alpha = .blend, .mask = .{ .alpha_cutoff = 0.5, .factor_alpha = 1 } },
         .{ .alpha = .@"opaque", .mask = .{ .alpha_cutoff = 0.5, .factor_alpha = 1 } },
     };
     const counts = [_]usize{plan.instance_count};
-    const planned = try gpu.planRecording(.{
+    const planned = try gpu.renderer.planRecording(.{
         .material_records = &records,
         .frame_instance_counts = &counts,
         .material_buffer_ready = true,
@@ -2264,13 +2264,13 @@ test "a set given after the plan is built leaves that plan's draws as they were"
     try fixture.rebuild(seesEverything(), null);
     const planned = streamedRanges(&fixture.world.plan);
     try testing.expectEqual(@as(usize, 2), planned.len);
-    var before: [2]gpu.DrawRange = undefined;
+    var before: [2]gpu.renderer.DrawRange = undefined;
     @memcpy(&before, planned);
 
     // As from a hook after `World.update`: the frame being recorded was planned
     // with the set before, and still draws it.
     try fixture.world.setStreamed(&.{ streamedDraw(12, 4, 6, false), streamedDraw(18, 4, 6, false) });
-    try testing.expectEqualSlices(gpu.DrawRange, &before, streamedRanges(&fixture.world.plan));
+    try testing.expectEqualSlices(gpu.renderer.DrawRange, &before, streamedRanges(&fixture.world.plan));
 
     try fixture.rebuild(seesEverything(), null);
     const next = streamedRanges(&fixture.world.plan);
@@ -2524,14 +2524,14 @@ test "the culled half splices like the visible one, and the shared record follow
     try testing.expectEqual(@as(u32, 2), plan.ordered[plan.records[4].first_instance]);
     try testing.expectEqual(@as(u32, 3), plan.ordered[plan.records[7].first_instance]);
 
-    const records = [_]?gpu.MaterialRecord{
+    const records = [_]?gpu.renderer.MaterialRecord{
         .{ .alpha = .@"opaque", .mask = .{ .alpha_cutoff = 0.5, .factor_alpha = 1 } },
         .{ .alpha = .blend, .mask = .{ .alpha_cutoff = 0.5, .factor_alpha = 1 } },
         .{ .alpha = .@"opaque", .mask = .{ .alpha_cutoff = 0.5, .factor_alpha = 1 } },
         .{ .alpha = .@"opaque", .mask = .{ .alpha_cutoff = 0.5, .factor_alpha = 1 } },
     };
     const counts = [_]usize{plan.instance_count};
-    const planned = try gpu.planRecording(.{
+    const planned = try gpu.renderer.planRecording(.{
         .material_records = &records,
         .frame_instance_counts = &counts,
         .material_buffer_ready = true,
@@ -2574,7 +2574,7 @@ test "a streamed set moves no caster and leaves the bounds to the level" {
     try fixture.init(testing.allocator, 16);
     defer fixture.world.deinit();
 
-    var morph_pass: gpu.MorphPass = undefined;
+    var morph_pass: gpu.morph.MorphPass = undefined;
     const time: lenore.FrameTime = .{ .elapsed_ns = 0, .interval_ns = 0, .delta = 0, .index = 0 };
     try fixture.world.setStreamed(&.{ streamedDraw(0, 40, 60, false), streamedDraw(6, 4, 6, true) });
     const state = try fixture.world.update(&morph_pass, 0, time, .{ 0, 0, 0 }, seesEverything(), null);

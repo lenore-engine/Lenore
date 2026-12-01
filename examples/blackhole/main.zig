@@ -174,9 +174,9 @@ const vertex_count: u32 = 3;
 // alongside would occlude it.
 // One module, one layout, one fullscreen pass. The table is the whole of what
 // this example builds on the device.
-const Spec = gpu.ShaderEffectSpec;
-const LayoutConfig = gpu.PipelineLayoutConfig;
-const Shaders = gpu.ShaderEffect(.{
+const Spec = gpu.effect.Spec;
+const LayoutConfig = gpu.pipeline.LayoutConfig;
+const Shaders = gpu.effect.ShaderEffect(.{
     .modules = .{"blackhole"},
     .layouts = .{"blackhole"},
     .pipelines = .{
@@ -193,7 +193,7 @@ const Effect = struct {
     context: *const gpu.Context,
     shaders: Shaders,
 
-    fn init(context: *const gpu.Context, formats: gpu.PipelineFormats) !Effect {
+    fn init(context: *const gpu.Context, formats: gpu.pipeline.Formats) !Effect {
         return .{
             .context = context,
             .shaders = try .init(context, .{
@@ -468,7 +468,7 @@ const Driver = struct {
         // shader taking the basis directly draws the world inverted about the
         // horizon, which on this subject looks like the near half of the disk
         // being cut away and the shadow standing in front of it.
-        const framebuffer = gpu.vulkanClipCamera(.{
+        const framebuffer = gpu.uniforms.vulkanClipCamera(.{
             .view_projection = gpu.mat4(zm.identity()),
             .position = .{ eye[0], eye[1], eye[2], 1 },
             .ray_right = lane(basis.right),
@@ -513,10 +513,11 @@ const Driver = struct {
         // Reported per closed window rather than per frame, and only when the
         // window is one this has not seen: the report's own numbers are not an
         // identity, since two windows can measure the same duration.
-        if (engine.metrics.closed_windows == self.reported_windows) return;
-        self.reported_windows = engine.metrics.closed_windows;
+        const stats = engine.stats();
+        if (stats.closed_windows == self.reported_windows) return;
+        self.reported_windows = stats.closed_windows;
 
-        const report = engine.metrics.last_fps orelse return;
+        const report = stats.fps orelse return;
         // The chain's own counter, not the setting: what a look asked for and
         // what was recorded are two different things, and this is the one that
         // can be read from outside a frame. A glow that is not there is either
@@ -545,7 +546,7 @@ fn tierByName(name: []const u8) ?usize {
     return null;
 }
 
-const checking = std.debug.runtime_safety;
+const checking = @import("builtin").mode.runtimeSafety();
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 
 pub fn main(process: std.process.Init.Minimal) !void {

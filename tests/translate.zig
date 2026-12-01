@@ -48,8 +48,8 @@ test "a batch keeps its mesh, material, run and face policy" {
         .{ .mesh = &mesh_a, .material = 5, .face_culling = .front, .front_face = .clockwise, .first_instance = 3, .instance_count = 4 },
     };
     const ordered = [_]u32{ 0, 1, 2, 3, 4, 5, 6 };
-    const sources: [7]?gpu.MeshVertexSource = @splat(null);
-    var destination: [3]gpu.RecordBatch = undefined;
+    const sources: [7]?gpu.mesh.VertexSource = @splat(null);
+    var destination: [3]gpu.renderer.RecordBatch = undefined;
 
     const records = try lenore.recordBatches(&batches, &ordered, &sources, &destination);
     try testing.expectEqual(@as(usize, 3), records.len);
@@ -87,17 +87,17 @@ test "the vertex source is the batch's first draw, through the order" {
         .{ .mesh = &mesh_a, .material = 2, .face_culling = .none, .front_face = .counter_clockwise, .first_instance = 2, .instance_count = 1 },
     };
     const ordered = [_]u32{ 2, 0, 1 };
-    const sources = [_]?gpu.MeshVertexSource{
+    const sources = [_]?gpu.mesh.VertexSource{
         .{ .handle = .null_handle, .offset = 100 },
         null,
         .{ .handle = .null_handle, .offset = 300 },
     };
-    var destination: [3]gpu.RecordBatch = undefined;
+    var destination: [3]gpu.renderer.RecordBatch = undefined;
 
     const records = try lenore.recordBatches(&batches, &ordered, &sources, &destination);
     try testing.expectEqual(@as(u64, 300), records[0].vertex_source.?.offset);
     try testing.expectEqual(@as(u64, 100), records[1].vertex_source.?.offset);
-    try testing.expectEqual(@as(?gpu.MeshVertexSource, null), records[2].vertex_source);
+    try testing.expectEqual(@as(?gpu.mesh.VertexSource, null), records[2].vertex_source);
 }
 
 test "a destination shorter than the batch list is refused" {
@@ -106,8 +106,8 @@ test "a destination shorter than the batch list is refused" {
         .{ .mesh = &mesh_b, .material = 1, .face_culling = .none, .front_face = .counter_clockwise, .first_instance = 1, .instance_count = 1 },
     };
     const ordered = [_]u32{ 0, 1 };
-    const sources = [_]?gpu.MeshVertexSource{ null, null };
-    var destination: [1]gpu.RecordBatch = undefined;
+    const sources = [_]?gpu.mesh.VertexSource{ null, null };
+    var destination: [1]gpu.renderer.RecordBatch = undefined;
 
     try testing.expectError(
         error.BatchDestinationTooSmall,
@@ -116,8 +116,8 @@ test "a destination shorter than the batch list is refused" {
 }
 
 test "a batch reaching past the order or the sources is refused" {
-    const sources = [_]?gpu.MeshVertexSource{ null, null };
-    var destination: [1]gpu.RecordBatch = undefined;
+    const sources = [_]?gpu.mesh.VertexSource{ null, null };
+    var destination: [1]gpu.renderer.RecordBatch = undefined;
 
     const past_order = [_]lenore.RecordPlan.Batch{
         .{ .mesh = &mesh_a, .material = 0, .face_culling = .none, .front_face = .counter_clockwise, .first_instance = 4, .instance_count = 1 },
@@ -158,8 +158,8 @@ test "a batch reaching past the order or the sources is refused" {
 
 test "an empty batch list translates to an empty record list" {
     const ordered = [_]u32{0};
-    const sources = [_]?gpu.MeshVertexSource{null};
-    var destination: [1]gpu.RecordBatch = undefined;
+    const sources = [_]?gpu.mesh.VertexSource{null};
+    var destination: [1]gpu.renderer.RecordBatch = undefined;
 
     const records = try lenore.recordBatches(&.{}, &ordered, &sources, &destination);
     try testing.expectEqual(@as(usize, 0), records.len);
@@ -176,9 +176,9 @@ test "the no-pose marker becomes zero and every other base passes through" {
 test "vertex sources are refused before the pass is read" {
     // The guard returns before `pass` is dereferenced, which is what makes an
     // undefined one safe here and is the whole property under test.
-    var pass: gpu.MorphPass = undefined;
+    var pass: gpu.morph.MorphPass = undefined;
     const registrations = [_]?u32{ null, null };
-    var destination: [3]?gpu.MeshVertexSource = undefined;
+    var destination: [3]?gpu.mesh.VertexSource = undefined;
 
     try testing.expectError(
         error.VertexSourceCountMismatch,
@@ -214,7 +214,7 @@ test "a spot light is placed by its node and keeps its cone ordered" {
 
 test "each light kind packs into its own lanes and zeroes the rest" {
     const directional = lenore.packLight(try .directional(.{ 0.25, 0.5, 0.75 }, 2, .{ 0, 0, -1 }));
-    try testing.expectEqual(gpu.LightUniform.Kind.directional, directional.kind);
+    try testing.expectEqual(gpu.uniforms.Light.Kind.directional, directional.kind);
     try testing.expectEqual(@as(u32, 0), directional.clip_enabled);
     try testing.expectEqual(@as(f32, 0.25), directional.colour[0]);
     try testing.expectEqual(@as(f32, 0.75), directional.colour[2]);
@@ -226,7 +226,7 @@ test "each light kind packs into its own lanes and zeroes the rest" {
     try testing.expectEqual(@as(f32, 0), directional.range);
 
     const point = lenore.packLight(try .point(.{ 1, 1, 1 }, 4, .{ 3, 6, 9 }, 12));
-    try testing.expectEqual(gpu.LightUniform.Kind.point, point.kind);
+    try testing.expectEqual(gpu.uniforms.Light.Kind.point, point.kind);
     try testing.expectEqual(@as(u32, 0), point.clip_enabled);
     try testing.expectEqual([3]f32{ 3, 6, 9 }, point.position);
     try testing.expectEqual(@as(f32, 12), point.range);
@@ -239,7 +239,7 @@ test "each light kind packs into its own lanes and zeroes the rest" {
         .inner_angle = 0.2,
         .outer_angle = 0.5,
     }));
-    try testing.expectEqual(gpu.LightUniform.Kind.spot, spot.kind);
+    try testing.expectEqual(gpu.uniforms.Light.Kind.spot, spot.kind);
     try testing.expectEqual(@as(u32, 0), spot.clip_enabled);
     try testing.expectEqual([3]f32{ -1, -2, -3 }, spot.position);
     try testing.expectEqual(@as(f32, 1), spot.direction[0]);
@@ -263,34 +263,34 @@ test "a rejected light is dropped and the rest of the document still draws" {
         documentLight(.spot, 2, identity),
     };
 
-    var block: [gpu.max_lights]gpu.LightUniform = undefined;
+    var block: [gpu.uniforms.max_lights]gpu.uniforms.Light = undefined;
     const live = lenore.packDocumentLights(&document, &block);
     for (live) |light| try testing.expectEqual(@as(u32, 0), light.clip_enabled);
 
     try testing.expectEqual(@as(usize, 2), live.len);
     // The survivors close the gap rather than leaving a hole where the
     // rejected light was.
-    try testing.expectEqual(gpu.LightUniform.Kind.directional, live[0].kind);
-    try testing.expectEqual(gpu.LightUniform.Kind.spot, live[1].kind);
+    try testing.expectEqual(gpu.uniforms.Light.Kind.directional, live[0].kind);
+    try testing.expectEqual(gpu.uniforms.Light.Kind.spot, live[1].kind);
     try testing.expectEqual(@as(f32, 2), live[1].intensity);
 }
 
 test "a document with more lights than the block holds fills it and stops" {
     const identity = zm.identity();
-    var document: [gpu.max_lights + 3]gltf.importer.Light = undefined;
+    var document: [gpu.uniforms.max_lights + 3]gltf.importer.Light = undefined;
     for (&document, 0..) |*entry, index| {
         // A distinct intensity per light, so the prefix that survives is
         // identifiable as the first ones rather than any sixteen.
         entry.* = documentLight(.directional, @floatFromInt(index + 1), identity);
     }
 
-    var block: [gpu.max_lights]gpu.LightUniform = undefined;
+    var block: [gpu.uniforms.max_lights]gpu.uniforms.Light = undefined;
     const live = lenore.packDocumentLights(&document, &block);
     for (live) |light| try testing.expectEqual(@as(u32, 0), light.clip_enabled);
 
-    try testing.expectEqual(@as(usize, gpu.max_lights), live.len);
+    try testing.expectEqual(@as(usize, gpu.uniforms.max_lights), live.len);
     try testing.expectEqual(@as(f32, 1), live[0].intensity);
-    try testing.expectEqual(@as(f32, gpu.max_lights), live[gpu.max_lights - 1].intensity);
+    try testing.expectEqual(@as(f32, gpu.uniforms.max_lights), live[gpu.uniforms.max_lights - 1].intensity);
 }
 
 fn uiEvent(payload: platform.Payload) platform.Event {
@@ -528,7 +528,7 @@ test "document fixture clearance reaches the scene light and packed shadow near"
     const light = try lenore.sceneLight(entry);
     try testing.expectApproxEqAbs(@as(f32, 0.43), light.shadow_near, 1e-6);
     try testing.expectEqual(light.shadow_near, lenore.packLight(light).shadow_near);
-    var block: [gpu.max_lights]gpu.LightUniform = undefined;
+    var block: [gpu.uniforms.max_lights]gpu.uniforms.Light = undefined;
     const lights = lenore.packDocumentLights(&.{entry}, &block);
     try testing.expectEqual(@as(usize, 1), lights.len);
     try testing.expectEqual(light.shadow_near, lights[0].shadow_near);

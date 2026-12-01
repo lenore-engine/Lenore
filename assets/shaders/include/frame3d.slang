@@ -1,7 +1,8 @@
 // The 3D frame's set 0, as `lenore-gpu/src/3d/uniforms.zig` and
 // `frame_set.zig` lay it out: the camera, the instances, the frame's light and
-// the joints. Every frame3d shader includes this and nothing from the stage-6
-// set, so no feature of the old frame reaches the new one through an include.
+// the joints. Every frame3d shader includes this and nothing from the reference
+// renderer's set, so none of its features reaches frame zero through an
+// include.
 //
 // Each block is whole sixteen-byte rows, so std140 and std430 agree on it.
 
@@ -27,7 +28,7 @@ struct Instance
     uint material_index;
     uint padding_0;
     uint padding_1;
-    // Carried for the stage-6 frame's motion; not read here.
+    // Carried for the reference renderer's motion; not read here.
     float4x4 previous_model;
 };
 

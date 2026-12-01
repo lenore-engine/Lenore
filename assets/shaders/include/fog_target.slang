@@ -11,7 +11,7 @@
 // How far apart, as a share of the nearer depth, two depths may be and still
 // belong to one surface. A floor seen at a slant changes by a few thousandths
 // over the four texels a fog texel covers; a figure standing a metre off it
-// changes by a few hundredths (Rogue, an orthographic camera reaching 80 m).
+// changes by a few hundredths (an orthographic camera reaching 80 m).
 static const float same_surface = 0.01;
 
 // The depth the fog pass marched fog texel `texel` to: the nearest of the four

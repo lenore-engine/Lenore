@@ -15,11 +15,11 @@ const platform = @import("lenore-platform");
 const res = @import("lenore-resources");
 const scene = @import("lenore-scene");
 
-const engine_module = @import("engine.zig");
+const engine_module = @import("../engine.zig");
 const Engine = engine_module.Engine;
 const Hooks = engine_module.Hooks;
 const Level = @import("level.zig").Level;
-const FrameTime = @import("time.zig").FrameTime;
+const FrameTime = @import("../time.zig").FrameTime;
 
 const log = std.log.scoped(.lenore);
 

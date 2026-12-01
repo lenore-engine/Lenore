@@ -34,7 +34,7 @@ const log = std.log.scoped(.walker);
 // variant where it has one and its `glTF` variant otherwise, because those two
 // are the forms this engine reads.
 
-const checking = std.debug.runtime_safety;
+const checking = @import("builtin").mode.runtimeSafety();
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 
 // Shadows are off to begin with, which is what the conformance corpus wants:
@@ -56,7 +56,7 @@ const initial_shadows = false;
 // merges primitives, so both are upper bounds. An instance is 80 bytes and a
 // joint 64, pinned by `lenore-gpu`'s own frame-set tests, so over two frames in
 // flight this is 1.6 MB of instance ring and 0.26 MB of joint ring.
-const walk_capacity: gpu.FrameCapacity = .{ .instances = 10240, .joints = 2048 };
+const walk_capacity: gpu.frame_set.Capacity = .{ .instances = 10240, .joints = 2048 };
 
 // The largest material array a level may carry, measured the same way and over
 // the same corpus. NodePerformanceTest declares ten thousand materials, the two
@@ -237,7 +237,7 @@ const Walker = struct {
     // key or drag detaches it: an orbit derives the eye from its pivot.
     fly: lenore.FlyCamera = .{},
     sun: Sun = .{},
-    lights: [gpu.max_lights]gpu.LightUniform = undefined,
+    lights: [gpu.uniforms.max_lights]gpu.uniforms.Light = undefined,
     sun_moved: bool = false,
 
     shadows: bool = initial_shadows,
@@ -246,7 +246,7 @@ const Walker = struct {
     // rather than left at the default because what it sets is how wide a halo
     // reads, which only a comparison of several values against a reference
     // picture answers.
-    bloom_scatter: f32 = (gpu.BloomSettings{}).scatter,
+    bloom_scatter: f32 = (gpu.bloom.Settings{}).scatter,
     // Whether the environment is drawn behind the model. Separate from whether
     // one is loaded: the two halves of what an environment costs are the
     // full-screen draw and the per-fragment image-based term, and turning the
@@ -363,18 +363,20 @@ const Walker = struct {
             try engine.refitSun(level.world.bounds, engine.camera.placement().position);
         }
 
-        if (engine.metrics.closed_windows != self.reported_windows) {
-            self.reported_windows = engine.metrics.closed_windows;
-            if (engine.metrics.last_fps) |report| self.reportFrame(engine, report);
+        const stats = engine.stats();
+        if (stats.closed_windows != self.reported_windows) {
+            self.reported_windows = stats.closed_windows;
+            if (stats.fps) |report| self.reportFrame(engine, stats, report);
         }
     }
 
     fn reportFrame(
         self: *Walker,
         engine: *lenore.Engine,
+        stats: lenore.Engine.Stats,
         report: lenore.FpsCounter.Report,
     ) void {
-        const phases = engine.metrics.last_phases;
+        const phases = stats.phases;
         // The target extent belongs beside the rate. A compositor decides what a
         // window's framebuffer measures, and on a scaled output that is not
         // what was asked for; a millisecond count read without it says nothing
@@ -418,7 +420,7 @@ const Walker = struct {
         // give: `wait` is how long the host stood still, not what the device was
         // doing. One frame's slots rather than a mean over the window, so this
         // is a sample and the line above is an average.
-        if (engine.last_gpu) |device_time| {
+        if (stats.gpu) |device_time| {
             log.info(
                 "  device {d:.3} ms: shadow {d:.3}, depth {d:.3}, main {d:.3}, bloom {d:.3}, post {d:.3}",
                 .{
@@ -466,13 +468,13 @@ pub fn main(process: std.process.Init.Minimal) !void {
     var root_path: ?[]const u8 = null;
     var environment_path: ?[]const u8 = null;
     var start_name: ?[]const u8 = null;
-    var present: gpu.PresentModePreference = .fifo;
+    var present: gpu.swapchain.PresentModePreference = .fifo;
     // Off unless asked for. The timestamps are device commands, so a walk that
     // is not being measured records none of them.
     var gpu_timing = false;
     var compress = false;
     var cache_path: ?[]const u8 = null;
-    var bloom_scatter = (gpu.BloomSettings{}).scatter;
+    var bloom_scatter = (gpu.bloom.Settings{}).scatter;
     while (arguments.next()) |argument| {
         if (std.mem.startsWith(u8, argument, "--start=")) {
             start_name = argument["--start=".len..];
@@ -507,7 +509,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
         }
         if (std.mem.startsWith(u8, argument, "--present=")) {
             const value = argument["--present=".len..];
-            present = std.meta.stringToEnum(gpu.PresentModePreference, value) orelse {
+            present = std.meta.stringToEnum(gpu.swapchain.PresentModePreference, value) orelse {
                 log.err("--present takes fifo, mailbox or immediate, got '{s}'", .{value});
                 return error.InvalidArgument;
             };
@@ -892,7 +894,7 @@ fn compressImages(
         const bytes = source.bytes orelse continue;
         // Already a device format, which is what a converted asset tree hands
         // over and what a second pass over one would otherwise decode.
-        if (gpu.isKtx2(bytes)) continue;
+        if (gpu.ktx2.isKtx2(bytes)) continue;
         const wants = semantic orelse {
             if (source.bytes != null) ambiguous += 1;
             continue;

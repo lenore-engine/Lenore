@@ -15,6 +15,7 @@ const lenore = @import("lenore");
 test "the device-facing surface is compiled" {
     _ = &lenore.Engine.init;
     _ = &lenore.Engine.setRenderScale;
+    _ = &lenore.Engine.stats;
     _ = &lenore.Engine.deinit;
     _ = &lenore.Engine.install;
     _ = &lenore.Engine.frameCamera;
@@ -31,6 +32,9 @@ test "the device-facing surface is compiled" {
     _ = &lenore.Engine.setMoonMap;
     _ = &lenore.Engine.setAirglow;
     _ = &lenore.Engine.readSkyCube;
+    _ = &lenore.Engine.setStarSky;
+    _ = &lenore.Engine.setMoonGlow;
+    _ = &lenore.Engine.setStyleTexture;
     _ = &lenore.Engine.buildIndirect;
     _ = &lenore.Engine.settleIndirect;
     _ = &lenore.Engine.prepareIndirect;
@@ -78,12 +82,14 @@ test "the device-facing surface is compiled" {
     _ = &lenore.Console.draw;
     _ = &lenore.DebugOverlay.init;
     _ = &lenore.DebugOverlay.draw;
+    _ = &lenore.DebugPage.begin;
+    _ = &lenore.DebugPage.engineSections;
+    _ = &lenore.openDebugFont;
 }
 
 test "the two-dimensional surface is compiled" {
     _ = &lenore.Device2D.init;
     _ = &lenore.Device2D.deinit;
-    _ = &lenore.Device2D.addDynamic;
     _ = &lenore.Device2D.addImage;
     _ = &lenore.Device2D.removeImage;
     _ = &lenore.Device2D.openSystemFont;

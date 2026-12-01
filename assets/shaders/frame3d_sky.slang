@@ -7,9 +7,8 @@
 
 static const float pi = 3.14159265358979;
 
-// The night sky below is the stage-6 background's (`sky.slang`), as Reclaim
-// tuned it with Kira, with the stars and the moon's glow baked
-// (`lenore-scene` `star_sky`, `moon_glow`).
+// The night sky below is `sky.slang`'s, with the stars and the moon's glow
+// baked (`lenore-scene` `star_sky`, `moon_glow`).
 static const float moon_contrast = 0.35;
 // `moon_glow`'s layout: angle from the centre as the square root of its share
 // of this many degrees, then azimuth from the sunward side and phase angle,

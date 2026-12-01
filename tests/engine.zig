@@ -74,7 +74,7 @@ test "the device phase is independently destructible" {
     defer engine.deinit();
 }
 
-fn bake(request: lenore.ShadowBakeRequest) gpu.ShadowBake {
+fn bake(request: lenore.ShadowBakeRequest) gpu.renderer.ShadowBake {
     return request.decide();
 }
 
@@ -82,13 +82,13 @@ test "shadows switched off never re-record the map" {
     // Whatever else is true. The renderer has already baked once on its own
     // account, the shader returns before sampling, and nothing reads what the
     // map holds.
-    try testing.expectEqual(gpu.ShadowBake.reuse, bake(.{
+    try testing.expectEqual(gpu.renderer.ShadowBake.reuse, bake(.{
         .shadows_on = false,
         .were_on = true,
         .map_stale = true,
         .casters_move = true,
     }));
-    try testing.expectEqual(gpu.ShadowBake.reuse, bake(.{
+    try testing.expectEqual(gpu.renderer.ShadowBake.reuse, bake(.{
         .shadows_on = false,
         .were_on = false,
         .map_stale = false,
@@ -99,7 +99,7 @@ test "shadows switched off never re-record the map" {
 test "switching shadows on re-records whatever the map last held" {
     // The one case a still scene must still bake: while shadows were off the
     // casters moved and the sun may have, and nothing updated the map.
-    try testing.expectEqual(gpu.ShadowBake.rebake, bake(.{
+    try testing.expectEqual(gpu.renderer.ShadowBake.rebake, bake(.{
         .shadows_on = true,
         .were_on = false,
         .map_stale = false,
@@ -108,7 +108,7 @@ test "switching shadows on re-records whatever the map last held" {
 }
 
 test "a still scene under a still sun bakes once and reuses it" {
-    try testing.expectEqual(gpu.ShadowBake.reuse, bake(.{
+    try testing.expectEqual(gpu.renderer.ShadowBake.reuse, bake(.{
         .shadows_on = true,
         .were_on = true,
         .map_stale = false,
@@ -117,7 +117,7 @@ test "a still scene under a still sun bakes once and reuses it" {
 }
 
 test "a moved sun re-records even though nothing else changed" {
-    try testing.expectEqual(gpu.ShadowBake.rebake, bake(.{
+    try testing.expectEqual(gpu.renderer.ShadowBake.rebake, bake(.{
         .shadows_on = true,
         .were_on = true,
         .map_stale = true,
@@ -126,7 +126,7 @@ test "a moved sun re-records even though nothing else changed" {
 }
 
 test "animated casters re-record under a sun that has not moved" {
-    try testing.expectEqual(gpu.ShadowBake.rebake, bake(.{
+    try testing.expectEqual(gpu.renderer.ShadowBake.rebake, bake(.{
         .shadows_on = true,
         .were_on = true,
         .map_stale = false,
@@ -178,14 +178,14 @@ test "box occlusion is off by default and the look borrows the configured boxes"
 test "indirect primitives map to sources across empty sources and bounds" {
     var engine: lenore.Engine = undefined;
     var offsets = [_]usize{ 0, 2, 2, 5, 5 };
-    engine.indirect_source_offsets = &offsets;
+    engine.indirect.source_offsets = &offsets;
     try testing.expectEqual(@as(?usize, 0), engine.indirectSourceOf(0));
     try testing.expectEqual(@as(?usize, 0), engine.indirectSourceOf(1));
     try testing.expectEqual(@as(?usize, 2), engine.indirectSourceOf(2));
     try testing.expectEqual(@as(?usize, 2), engine.indirectSourceOf(4));
     try testing.expectEqual(@as(?usize, null), engine.indirectSourceOf(5));
     try testing.expectEqual(@as(?usize, null), engine.indirectSourceOf(std.math.maxInt(u32)));
-    engine.indirect_source_offsets = &.{};
+    engine.indirect.source_offsets = &.{};
     try testing.expectEqual(@as(?usize, null), engine.indirectSourceOf(0));
     _ = &lenore.Engine.inspectProbeRays;
     _ = &lenore.Engine.inspectProbeCoefficients;

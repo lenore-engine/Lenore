@@ -907,7 +907,7 @@ const Driver = struct {
         // Null until the first window of frames has closed, which is the first
         // second of the run. A dash rather than a zero: no measurement and a
         // measurement of nothing are different things.
-        const line = if (engine.metrics.last_fps) |report|
+        const line = if (engine.stats().fps) |report|
             std.fmt.bufPrint(&buffer, "{d:.0} fps   {d:.1} ms   worst {d:.1} ms   {d} materials", .{
                 report.fps,
                 report.mean_ms,
@@ -1222,7 +1222,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
     defer engine.deinit();
     log.info("device: {s}", .{engine.context.deviceName()});
 
-    engine.renderer.clear_colour = viewport_clear;
+    (try engine.referenceRenderer()).clear_colour = viewport_clear;
 
     // One light, because a document that brought none would otherwise be a
     // silhouette and an editor that cannot see what it opened is not an
@@ -1231,7 +1231,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
     // viewer's shoulder rather than from wherever the asset put one.
     //
     // A document with its own lights gets them as well, through the level.
-    var light_block: [gpu.max_lights]gpu.LightUniform = undefined;
+    var light_block: [gpu.uniforms.max_lights]gpu.uniforms.Light = undefined;
     light_block[0] = lenore.packLight(try .directional(
         key_light_colour,
         key_light_intensity,

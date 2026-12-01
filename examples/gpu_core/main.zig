@@ -3,12 +3,12 @@ const platform = @import("lenore-platform");
 const gpu = @import("lenore-gpu");
 const res = @import("lenore-resources");
 
-const checking = std.debug.runtime_safety;
+const checking = @import("builtin").mode.runtimeSafety();
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 
 // The example's own numbers, not engine policy and not measured. A consumer has
 // to choose block sizes, and this is what choosing looks like.
-const memory_config: gpu.MemoryConfig = .{
+const memory_config: gpu.memory.Config = .{
     .device_buffer_block_size = 64 << 20,
     .device_image_block_size = 64 << 20,
     .upload_buffer_block_size = 16 << 20,
@@ -19,7 +19,7 @@ const memory_config: gpu.MemoryConfig = .{
 // Growing the pool, exhausting it, stalling and reclaiming it are the paths that
 // only a load bigger than the ceiling reaches, and a small ceiling is how this
 // example reaches them without a large asset.
-const staging_config: gpu.StagingConfig = .{
+const staging_config: gpu.staging.Config = .{
     .block_capacity = 64 << 10,
     .max_blocks = 4,
 };
@@ -109,7 +109,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
         view_projection: [16]f32 align(16),
         position: [4]f32 align(16),
     };
-    var camera_ring: gpu.PerFrame(CameraUbo) = try .init(
+    var camera_ring: gpu.per_frame.PerFrame(CameraUbo) = try .init(
         &context,
         &allocator,
         ring_frames,
@@ -172,7 +172,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
     // Cold setup: copies recorded into one transfer, which submits and waits as
     // often as reclaiming the pool requires. A frame loop would not idle the
     // queue like this.
-    var setup_pool: gpu.OneShotPool = try .init(&context);
+    var setup_pool: gpu.commands.OneShotPool = try .init(&context);
     defer setup_pool.deinit(&context);
 
     var setup: gpu.Transfer = try .begin(&context, setup_pool.handle, &staging);
@@ -231,9 +231,9 @@ pub fn main(process: std.process.Init.Minimal) !void {
     );
     defer readback.deinit();
 
-    const verify = try gpu.beginOneShot(&context, setup_pool.handle);
+    const verify = try gpu.commands.beginOneShot(&context, setup_pool.handle);
     try readback.recordCopyFrom(&vertices, verify, .{ .size = round_trip_bytes });
-    try gpu.submitOneShotAndWait(&context, setup_pool.handle, verify);
+    try gpu.commands.submitOneShotAndWait(&context, setup_pool.handle, verify);
 
     const returned = readback.mapped().?[0..round_trip_bytes];
     var intact = true;
@@ -248,7 +248,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
 
     // Where a released texture waits out the frames that could still be
     // sampling it. One slot here, because this example drives a single frame.
-    var retirement: gpu.ResourceRetirement = try .init(gpa, 1);
+    var retirement: gpu.retirement.ResourceRetirement = try .init(gpa, 1);
     defer retirement.deinit(gpa);
 
     // The texture cache records one upload per fallback, so it needs a transfer
@@ -259,7 +259,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
     try cache_setup.finish();
     cache_setup.deinit();
 
-    var storage: gpu.ResourceStorage = .empty;
+    var storage: gpu.resources.ResourceStorage = .empty;
     defer storage.deinit(gpa);
 
     // A KTX2 file to load, if one was named. Without it every slot binds its
@@ -289,7 +289,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
 
     // The transaction: every copy through one transfer, and a failure anywhere
     // below rolls the whole thing back, the transfer first.
-    var batch = try gpu.UploadBatch.begin(
+    var batch = try gpu.upload.Batch.begin(
         gpa,
         &context,
         &allocator,
@@ -298,7 +298,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
         &staging,
         setup_pool.handle,
     );
-    var uploaded: gpu.Uploaded = uploaded: {
+    var uploaded: gpu.upload.Uploaded = uploaded: {
         errdefer batch.deinit();
 
         const mesh_handle = try batch.addMesh(u16, .{
@@ -346,7 +346,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
     // for. It retires its transfer before destroying what it registered, because
     // the command buffer holds commands naming those resources.
     {
-        var rolled_back = try gpu.UploadBatch.begin(
+        var rolled_back = try gpu.upload.Batch.begin(
             gpa,
             &context,
             &allocator,
@@ -383,9 +383,9 @@ pub fn main(process: std.process.Init.Minimal) !void {
 
     // Binding is state, valid outside a render pass. Drawing is not, so
     // Mesh.draw stays uncompiled until there is one.
-    const binding = try gpu.beginOneShot(&context, setup_pool.handle);
+    const binding = try gpu.commands.beginOneShot(&context, setup_pool.handle);
     storage.mesh(uploaded.meshes.items[0]).?.bind(&context, binding, null);
-    try gpu.submitOneShotAndWait(&context, setup_pool.handle, binding);
+    try gpu.commands.submitOneShotAndWait(&context, setup_pool.handle, binding);
 
     // Every transfer above finished, and finishing is what reclaims the blocks,
     // so what is left is the memory the pool grew to rather than anything still
@@ -397,7 +397,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
 
     // Samplers are cached by value, so the same configuration asked for twice is
     // created once.
-    var samplers: gpu.SamplerCache = .init(&context);
+    var samplers: gpu.sampler.SamplerCache = .init(&context);
     defer samplers.deinit(gpa);
     const repeat = try samplers.get(gpa, .{});
     const clamped = try samplers.get(gpa, .{ .address_mode_u = .clamp_to_edge });
@@ -409,7 +409,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
 
     // Materials are packed on the host and uploaded once. The buffer is a single
     // copy shared by every frame, so this is configure-time work, not per-frame.
-    var materials: gpu.MaterialStorage = try .init(&context, &allocator, 64);
+    var materials: gpu.materials.MaterialStorage = try .init(&context, &allocator, 64);
     defer materials.deinit();
 
     var info: res.MaterialInfo = .{
@@ -419,7 +419,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
         .rendering = .{ .alpha_mode = .mask },
     };
     info.textures.base_colour.path = "example.ktx2";
-    try materials.upload(&.{gpu.MaterialData.fromInfo(&info)});
+    try materials.upload(&.{gpu.materials.MaterialData.fromInfo(&info)});
     std.log.info("materials: {d} of {d} packed, {d} bytes", .{
         materials.count,
         materials.capacity,

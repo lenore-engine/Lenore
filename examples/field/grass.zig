@@ -192,7 +192,7 @@ pub const Grass = struct {
     // come back.
     planted: ?u32 = null,
 
-    const bindings = [_]gpu.DescriptorBinding{
+    const bindings = [_]gpu.descriptors.Binding{
         .{
             .slot = 0,
             .name = "map",
@@ -213,11 +213,11 @@ pub const Grass = struct {
         },
     };
 
-    const Sets = gpu.DescriptorSets(&bindings);
-    const LayoutConfig = gpu.PipelineLayoutConfig;
-    const Spec = gpu.ShaderEffectSpec;
+    const Sets = gpu.descriptors.Sets(&bindings);
+    const LayoutConfig = gpu.pipeline.LayoutConfig;
+    const Spec = gpu.effect.Spec;
 
-    const Shaders = gpu.ShaderEffect(.{
+    const Shaders = gpu.effect.ShaderEffect(.{
         .modules = .{"grass"},
         .layouts = .{ "plant", "draw" },
         .pipelines = .{
@@ -449,7 +449,7 @@ pub const Grass = struct {
         device.cmdBindPipeline(commands, .compute, self.shaders.get(.reset));
         device.cmdDispatch(commands, 1, 1, 1);
 
-        gpu.recordMemoryBarrier(self.context, commands, .{
+        gpu.commands.recordMemoryBarrier(self.context, commands, .{
             .src_stage = .{ .compute_shader_bit = true },
             .src_access = .{ .shader_storage_write_bit = true },
             .dst_stage = .{ .compute_shader_bit = true },
@@ -470,7 +470,7 @@ pub const Grass = struct {
         // stage reads the blades, and the indirect stage reads the count before
         // any shader runs at all. A barrier naming only the shader stage would
         // let the draw fetch a command the planter had not finished writing.
-        gpu.recordMemoryBarrier(self.context, commands, .{
+        gpu.commands.recordMemoryBarrier(self.context, commands, .{
             .src_stage = .{ .compute_shader_bit = true },
             .src_access = .{ .shader_storage_write_bit = true },
             .dst_stage = .{
@@ -535,7 +535,7 @@ pub const Grass = struct {
         // the scene the grass stands in went through the same flip on its way
         // into the frame's camera block. Without it the field would be drawn
         // mirrored about the horizon and would still look like grass.
-        push.view_projection = @bitCast(gpu.Uniforms.vulkanClip(view_projection));
+        push.view_projection = @bitCast(gpu.uniforms.vulkanClip(view_projection));
 
         const layout = self.shaders.layoutFor(.blade);
         device.cmdBindDescriptorSets(commands, .graphics, layout, 0, &.{self.sets.set(0)}, &.{});

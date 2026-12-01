@@ -1,7 +1,7 @@
 const std = @import("std");
 const platform = @import("lenore-platform");
 
-const checking = std.debug.runtime_safety;
+const checking = @import("builtin").mode.runtimeSafety();
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 const sample_rate = 48000;
 const duration_frames = 3 * sample_rate;

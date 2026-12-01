@@ -402,7 +402,7 @@ pub const FrameMetrics = struct {
     // a build with the checks off carries neither the field nor the store.
     phases_closed: if (checking) usize else void,
 
-    const checking = std.debug.runtime_safety;
+    const checking = @import("builtin").mode.runtimeSafety();
 
     pub fn init(window_ns: u64) FrameMetrics {
         return .{

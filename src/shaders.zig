@@ -19,13 +19,13 @@ const gpu = @import("lenore-gpu");
 //
 // The eight vertex entry points are the product of the three optional streams a
 // shader path exists for, the skin, the second UV set and the vertex colour,
-// listed in the order `gpu.sceneVariantIndex` computes: skinning is the most
+// listed in the order `gpu.renderer.sceneVariantIndex` computes: skinning is the most
 // significant axis and the colour the least.
 //
 // Six fragment entry points, on the colour axis and whether the pass shades,
 // writes opaque motion or writes motion with MASK coverage. A fragment stage's input is the vertex stage's
 // output, so the variants that carry COLOR_0 need the one that declares it.
-pub const scene: gpu.SceneShader = .{
+pub const scene: gpu.renderer.SceneShader = .{
     .spirv = gpu.spirvWords(@embedFile("scene")),
     .vertex_entry = .{
         "vertexMain",
@@ -50,7 +50,7 @@ pub const scene: gpu.SceneShader = .{
 // on top. It reads the camera, the lights and the cube and declares nothing
 // else, which is what lets it be created against the pipeline layout the scene
 // draws through.
-pub const sky: gpu.SkyShader = .{
+pub const sky: gpu.sky.Shader = .{
     .spirv = gpu.spirvWords(@embedFile("sky")),
     .vertex_entry = "vertexMain",
     .fragment_entry = "fragmentMain",
@@ -60,7 +60,7 @@ pub const sky: gpu.SkyShader = .{
 // tone maps it. The second fragment stage composites the bloom chain's finest
 // level before the operator; the first never names that binding, which is what
 // a recording with no chain behind it is drawn with.
-pub const post: gpu.PostShader = .{
+pub const post: gpu.post.Shader = .{
     .spirv = gpu.spirvWords(@embedFile("fullscreen")),
     .vertex_entry = "vertexMain",
     .fragment_entry = "fragmentMain",
@@ -70,7 +70,7 @@ pub const post: gpu.PostShader = .{
 // The bloom chain over a two-dimensional application's picture: the post
 // pass's words and vertex stage, with a fragment stage that adds the chain to
 // display colour and keeps the picture's coverage.
-pub const overlay_glow: gpu.OverlayGlowShader = .{
+pub const overlay_glow: gpu.overlay_glow.Shader = .{
     .spirv = post.spirv,
     .vertex_entry = post.vertex_entry,
     .fragment_entry = "overlayFragmentMain",
@@ -80,7 +80,7 @@ pub const overlay_glow: gpu.OverlayGlowShader = .{
 // down the chain and adding it back up. Both directions read the level below
 // through one binding and write one level, so the whole difference between them
 // is the fragment stage.
-pub const bloom: gpu.BloomShader = .{
+pub const bloom: gpu.bloom.Shader = .{
     .spirv = gpu.spirvWords(@embedFile("bloom")),
     .vertex_entry = "vertexMain",
     .downsample_entry = "downsampleMain",
@@ -90,7 +90,7 @@ pub const bloom: gpu.BloomShader = .{
 // The sun shadow bake: casters drawn depth-only through the fit's matrix. The
 // fragment entry point is the masked variant's alone, and an opaque caster is
 // drawn with no fragment stage at all.
-pub const shadow: gpu.ShadowShader = .{
+pub const shadow: gpu.shadow.Shader = .{
     .spirv = gpu.spirvWords(@embedFile("shadow")),
     .vertex_entry = "vertexMain",
     .skinned_vertex_entry = "skinnedVertexMain",
@@ -102,7 +102,7 @@ pub const shadow: gpu.ShadowShader = .{
 };
 
 // Screen-space sun visibility, from the prepass depth through Bend's rays.
-pub const screen_shadow: gpu.ScreenShadowShader = .{
+pub const screen_shadow: gpu.screen_shadow.Shader = .{
     .spirv = gpu.spirvWords(@embedFile("screen_shadow")),
     .compute_entry = "computeMain",
 };
@@ -110,7 +110,7 @@ pub const screen_shadow: gpu.ScreenShadowShader = .{
 // Screen-space ambient occlusion: a chain of distances from the stored camera
 // depth, an estimate from the chain and a blur along each axis, every draw one
 // covering triangle against one set layout and one push block.
-pub const ao: gpu.AoShader = .{
+pub const ao: gpu.ao.Shader = .{
     .spirv = gpu.spirvWords(@embedFile("ao")),
     .vertex_entry = "vertexMain",
     .distance_entry = "distanceMain",
@@ -121,7 +121,7 @@ pub const ao: gpu.AoShader = .{
 
 // The probe field's light at half resolution: one covering triangle per frame,
 // each texel looking the field up at the surface the prepass stored there.
-pub const probe_light: gpu.ProbeLightShader = .{
+pub const probe_light: gpu.probe_light.Shader = .{
     .spirv = gpu.spirvWords(@embedFile("probe_light")),
     .vertex_entry = "vertexMain",
     .fragment_entry = "probeLightMain",
@@ -131,7 +131,7 @@ pub const probe_light: gpu.ProbeLightShader = .{
 // The low cloud layer: a march at one pixel of each 4x4 block a frame, then a
 // resolve carrying the last frame's result to every pixel, before the main
 // pass; the background reads what the resolve wrote.
-pub const clouds: gpu.CloudShader = .{
+pub const clouds: gpu.clouds.Shader = .{
     .spirv = gpu.spirvWords(@embedFile("cloud_march")),
     .vertex_entry = "vertexMain",
     .march_entry = "marchMain",
@@ -144,7 +144,7 @@ pub const clouds: gpu.CloudShader = .{
 // The probe field's update, one workgroup per probe tracing its rays with
 // inline ray queries, and the blend of two keys into the field the scene reads.
 // Compute only; built when the device enabled ray queries.
-pub const probes: gpu.ProbesShader = .{
+pub const probes: gpu.probes.Shader = .{
     .spirv = gpu.spirvWords(@embedFile("probes")),
     .update_entry = "updateMain",
     .blend_entry = "blendMain",
@@ -154,7 +154,7 @@ pub const probes: gpu.ProbesShader = .{
 // The overlay: a two-dimensional draw list composited onto the presentable
 // image after the tone operator. One pipeline, because the fragment stage
 // multiplies the vertex colour by the sampled texel whatever the image holds.
-pub const ui: gpu.UiShader = .{
+pub const ui: gpu.ui.Shader = .{
     .spirv = gpu.spirvWords(@embedFile("ui")),
     .vertex_entry = "vertexMain",
     .fragment_entry = "fragmentMain",
@@ -163,7 +163,7 @@ pub const ui: gpu.UiShader = .{
 // The morph prepass: shape targets resolved into a vertex buffer the main pass
 // draws in place of the mesh's own. Compute only, and it shares no binding with
 // any pass above.
-pub const morph: gpu.MorphShader = .{
+pub const morph: gpu.morph.Shader = .{
     .spirv = gpu.spirvWords(@embedFile("morph")),
     .compute_entry = "morphMain",
 };
@@ -171,7 +171,7 @@ pub const morph: gpu.MorphShader = .{
 // The physical sky, marched into the environment cube when the sun moves.
 // Compute only, with a descriptor set of its own; the engine hands it to the
 // renderer when asked for, as it does the meter.
-pub const atmosphere: gpu.AtmosphereShader = .{
+pub const atmosphere: gpu.atmosphere.Shader = .{
     .spirv = gpu.spirvWords(@embedFile("atmosphere")),
     .compute_entry = "atmosphereMain",
 };
@@ -179,7 +179,7 @@ pub const atmosphere: gpu.AtmosphereShader = .{
 // The photocell: the frame's own light, reduced to a coarse grid an application
 // can set an exposure from. Compute only, and it shares no binding with any pass
 // above.
-pub const meter: gpu.MeterShader = .{
+pub const meter: gpu.meter.Shader = .{
     .spirv = gpu.spirvWords(@embedFile("meter")),
     .compute_entry = "meterMain",
 };
@@ -187,7 +187,7 @@ pub const meter: gpu.MeterShader = .{
 // The temporal resolve: this frame's jittered picture and the history of the
 // frames before it, gathered at the output resolution. Optional like the meter,
 // and added by the engine when it is asked for.
-pub const temporal: gpu.TemporalShader = .{
+pub const temporal: gpu.temporal.Shader = .{
     .spirv = gpu.spirvWords(@embedFile("temporal")),
     .vertex_entry = "vertexMain",
     .fragment_entry = "fragmentMain",
@@ -202,7 +202,7 @@ pub const temporal: gpu.TemporalShader = .{
 // taken where the engine is configured rather than by which words exist. The
 // engine adds `meter` above to its copy of this when it is asked for.
 // The engine adds `clouds` above when it is asked for, as it does `meter`.
-pub const renderer: gpu.Shaders = .{
+pub const renderer: gpu.renderer.Shaders = .{
     .scene = scene,
     .sky = sky,
     .post = post,
@@ -426,26 +426,26 @@ comptime {
     for (all) |module| std.debug.assert(module.spirv.len > 0);
 }
 
-pub const frame3d_sky: gpu.Frame3D.SkyShader = .{
+pub const frame3d_sky: gpu.frame3d.SkyShader = .{
     .spirv = gpu.spirvWords(@embedFile("frame3d_sky")),
     .vertex_entry = "vertexMain",
     .fragment_entry = "fragmentMain",
 };
 
-pub const frame3d_fog: gpu.Frame3D.FogShader = .{
+pub const frame3d_fog: gpu.frame3d.FogShader = .{
     .spirv = gpu.spirvWords(@embedFile("frame3d_fog")),
     .vertex_entry = "vertexMain",
     .fragment_entry = "fragmentMain",
 };
 
-pub const frame3d_output: gpu.Frame3D.OutputShader = .{
+pub const frame3d_output: gpu.frame3d.OutputShader = .{
     .spirv = gpu.spirvWords(@embedFile("frame3d_output")),
     .vertex_entry = "vertexMain",
     .fragment_entry = "fragmentMain",
     .resolve_entry = "resolveMain",
 };
 
-pub const frame3d_opaque: gpu.Frame3D.OpaqueShader = .{
+pub const frame3d_opaque: gpu.frame3d.OpaqueShader = .{
     .spirv = gpu.spirvWords(@embedFile("frame3d_opaque")),
     .vertex_entry = .{
         "vertexMain",
@@ -461,7 +461,7 @@ pub const frame3d_opaque: gpu.Frame3D.OpaqueShader = .{
     .mask_fragment_entry = "maskFragmentMain",
 };
 
-pub const frame3d_shadow: gpu.Frame3D.ShadowShader = .{
+pub const frame3d_shadow: gpu.frame3d.ShadowShader = .{
     .spirv = gpu.spirvWords(@embedFile("frame3d_shadow")),
     .vertex_entry = .{ "vertexMain", "uv1VertexMain", "skinnedVertexMain", "skinnedUv1VertexMain" },
     .mask_fragment_entry = "maskFragmentMain",

@@ -74,7 +74,7 @@ pub const CubeLoad = struct {
 };
 
 pub const Loaded = struct {
-    environment: gpu.Environment,
+    environment: gpu.environment.Environment,
     keys: [3][]const u8,
     lut: LutChannels,
     cubes: [2]CubeLoad,
@@ -99,7 +99,7 @@ pub fn load(
     context: *const gpu.Context,
     staging: *gpu.StagingPool,
     textures: *gpu.TextureCache,
-    pool: *const gpu.OneShotPool,
+    pool: *const gpu.commands.OneShotPool,
     directory: []const u8,
 ) !Loaded {
     var root = try std.Io.Dir.cwd().openDir(io, directory, .{});
@@ -168,7 +168,7 @@ pub fn load(
             .bytes = std.mem.sliceAsBytes(decoded.data),
         },
         .r8g8b8a8_unorm,
-        gpu.environmentSampler,
+        gpu.environment.sampler_config,
         &lut_setup,
     );
     // The reference taken above must outlive this submission: releasing it
@@ -194,7 +194,7 @@ fn acquireLambertian(
     textures: *gpu.TextureCache,
     staging: *gpu.StagingPool,
     context: *const gpu.Context,
-    pool: *const gpu.OneShotPool,
+    pool: *const gpu.commands.OneShotPool,
     bytes: []const u8,
 ) !AcquiredCube {
     const reduced = reducedLambertian(allocator, bytes) catch |err| {
@@ -211,7 +211,7 @@ fn acquireLambertian(
         lambertian_extent,
         cube_texel_bytes,
         lambertian_format,
-        gpu.environmentSampler,
+        gpu.environment.sampler_config,
         &setup,
     );
     // The reference taken above must outlive this submission: releasing it
@@ -230,8 +230,8 @@ fn acquireLambertian(
 // reduction applies to: already small enough, more than one level, or an extent
 // the target does not divide.
 fn reducedLambertian(allocator: Allocator, bytes: []const u8) !?[]u8 {
-    if (!gpu.isKtx2(bytes)) return null;
-    const file = try gpu.parseKtx2(bytes);
+    if (!gpu.ktx2.isKtx2(bytes)) return null;
+    const file = try gpu.ktx2.parse(bytes);
     if (file.format != lambertian_format) return null;
     if (file.kind != .cube) return null;
     // One level is what Khronos ships. A chain would have to be reduced level by
@@ -249,7 +249,7 @@ fn reducedLambertian(allocator: Allocator, bytes: []const u8) !?[]u8 {
 const lambertian_format: gpu.vk.Format = .r16g16b16a16_sfloat;
 
 const AcquiredCube = struct {
-    bound: gpu.BoundTexture,
+    bound: gpu.texture_cache.Bound,
     load: CubeLoad,
 };
 
@@ -257,7 +257,7 @@ fn acquireCube(
     textures: *gpu.TextureCache,
     staging: *gpu.StagingPool,
     context: *const gpu.Context,
-    pool: *const gpu.OneShotPool,
+    pool: *const gpu.commands.OneShotPool,
     key: []const u8,
     bytes: []const u8,
 ) !AcquiredCube {
@@ -267,7 +267,7 @@ fn acquireCube(
         bytes,
         .r16g16b16a16_sfloat,
         .cube,
-        gpu.environmentSampler,
+        gpu.environment.sampler_config,
         &setup,
     );
     // The reference taken above must outlive this submission: releasing it
@@ -326,16 +326,16 @@ pub fn reduceCube(
     if (target_extent == 0 or source_extent % target_extent != 0)
         return error.ExtentNotDivisible;
     const source_face_texels = @as(usize, source_extent) * source_extent;
-    if (faces.len != gpu.ktx2CubeFaces * source_face_texels * cube_texel_bytes)
+    if (faces.len != gpu.ktx2.cube_faces * source_face_texels * cube_texel_bytes)
         return error.FaceBytesMismatch;
 
     const factor = source_extent / target_extent;
     const target_face_texels = @as(usize, target_extent) * target_extent;
-    const result = try allocator.alloc(u8, gpu.ktx2CubeFaces * target_face_texels * cube_texel_bytes);
+    const result = try allocator.alloc(u8, gpu.ktx2.cube_faces * target_face_texels * cube_texel_bytes);
     errdefer allocator.free(result);
 
     const divisor: f32 = @floatFromInt(factor * factor);
-    for (0..gpu.ktx2CubeFaces) |face| {
+    for (0..gpu.ktx2.cube_faces) |face| {
         const source_face = faces[face * source_face_texels * cube_texel_bytes ..];
         const target_face = result[face * target_face_texels * cube_texel_bytes ..];
         for (0..target_extent) |row| {

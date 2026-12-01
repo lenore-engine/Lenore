@@ -46,10 +46,10 @@ test "a converted colour texture parses as the format it claims" {
     const file = try convert(allocator, 32, 16, .colour);
     defer allocator.free(file);
 
-    try testing.expect(gpu.isKtx2(file));
-    const parsed = try gpu.parseKtx2(file);
+    try testing.expect(gpu.ktx2.isKtx2(file));
+    const parsed = try gpu.ktx2.parse(file);
 
-    try testing.expectEqual(gpu.Ktx2Kind.texture_2d, parsed.kind);
+    try testing.expectEqual(gpu.ktx2.Kind.texture_2d, parsed.kind);
     try testing.expectEqual(@as(u32, 1), parsed.face_count);
     try testing.expectEqual(@as(u32, 32), parsed.width);
     try testing.expectEqual(@as(u32, 16), parsed.height);
@@ -71,7 +71,7 @@ test "a converted data texture parses as linear" {
     const file = try convert(allocator, 16, 16, .data);
     defer allocator.free(file);
 
-    const parsed = try gpu.parseKtx2(file);
+    const parsed = try gpu.ktx2.parse(file);
     try testing.expectEqual(
         ktx.Semantic.data.vkFormat(),
         @as(u32, @intCast(@backingInt(parsed.format))),
@@ -83,7 +83,7 @@ test "the reader accepts the whole chain and agrees on every level" {
     const file = try convert(allocator, 32, 8, .data);
     defer allocator.free(file);
 
-    const parsed = try gpu.parseKtx2(file);
+    const parsed = try gpu.ktx2.parse(file);
     // The reader refuses a partial chain for a 2D texture, so reaching here at
     // all is the writer producing a complete one.
     try testing.expectEqual(ktx.levelCount(32, 8), parsed.level_count);
@@ -125,7 +125,7 @@ test "extents that are not powers of two survive the round trip" {
         const file = try convert(allocator, case[0], case[1], .colour);
         defer allocator.free(file);
 
-        const parsed = try gpu.parseKtx2(file);
+        const parsed = try gpu.ktx2.parse(file);
         try testing.expectEqual(case[0], parsed.width);
         try testing.expectEqual(case[1], parsed.height);
         try testing.expectEqual(ktx.levelCount(case[0], case[1]), parsed.level_count);

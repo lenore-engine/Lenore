@@ -9,7 +9,7 @@
 // direct) + emission`, through one comparison against the cached shadow map.
 //
 // Eight vertex entries, one per combination of the optional streams (skin,
-// second UV set, vertex colour), named as the stage-6 frame names them, and
+// second UV set, vertex colour), named as `scene.slang` names them, and
 // two fragment entries: solid, and masked, which discards below the
 // material's cutoff. Blended materials are the transparent pass's.
 //

@@ -6,7 +6,7 @@ const zm = @import("zmath");
 
 const testing = std.testing;
 const ZeroLook = @FieldType(lenore.Look, "frame_zero");
-const Shadow = @FieldType(lenore.Engine, "frame_zero_shadow");
+const Shadow = @FieldType(@FieldType(lenore.Engine, "shadows"), "frame_zero");
 
 test "frame zero defaults are noon and pack independent sky and fog controls" {
     var look: ZeroLook = .{};
@@ -34,7 +34,7 @@ test "frame zero shadow offsets are texels of the fit" {
     const look: ZeroLook = .{};
     const matrix = gpu.mat4(zm.identity());
     try testing.expectEqual([4]f32{ 0, 0, 0, 0 }, look.pack(matrix, null, true).shadow);
-    const fit = try scene.SunShadowFit.compute(.{ .centre = @splat(0), .radius = 100 }, look.day.toward, gpu.Frame3D.shadow_map_size);
+    const fit = try scene.SunShadowFit.compute(.{ .centre = @splat(0), .radius = 100 }, look.day.toward, gpu.frame3d.shadow_map_size);
     const shadow = look.pack(matrix, fit, true).shadow;
     try testing.expectApproxEqRel(look.shadow_depth_bias_texels * fit.texel_world_size / fit.depth_span, shadow[0], 1e-6);
     try testing.expectApproxEqRel(look.shadow_normal_offset_texels * fit.texel_world_size, shadow[1], 1e-6);
@@ -46,7 +46,7 @@ test "one shadow map rebakes whole for first use source still changes and a quar
     try testing.expect(cache.needsBake(look.day));
     cache = .{
         .source = .sun,
-        .fit = try scene.SunShadowFit.compute(.{ .centre = @splat(0), .radius = 100 }, look.day.toward, gpu.Frame3D.shadow_map_size),
+        .fit = try scene.SunShadowFit.compute(.{ .centre = @splat(0), .radius = 100 }, look.day.toward, gpu.frame3d.shadow_map_size),
         .dirty = false,
     };
     try testing.expect(!cache.needsBake(look.day));
@@ -76,7 +76,7 @@ test "moving casters rebake alone once a whole bake exists and a source shines" 
     try testing.expect(!cache.needsMovingBake(look.day));
     cache = .{
         .source = .sun,
-        .fit = try scene.SunShadowFit.compute(.{ .centre = @splat(0), .radius = 100 }, look.day.toward, gpu.Frame3D.shadow_map_size),
+        .fit = try scene.SunShadowFit.compute(.{ .centre = @splat(0), .radius = 100 }, look.day.toward, gpu.frame3d.shadow_map_size),
         .dirty = false,
     };
     try testing.expect(!cache.needsMovingBake(look.day));
@@ -114,7 +114,7 @@ test "reference extensions reject frame zero before touching device or input" {
 }
 
 test "application formats and targets come from frame zero without a reference owner" {
-    var frame: gpu.Frame3D.Frame = undefined;
+    var frame: gpu.frame3d.Frame = undefined;
     frame.targets.colour.format = .b10g11r11_ufloat_pack32;
     frame.targets.depth.format = .d32_sfloat;
     frame.targets.colour.width = 640;
@@ -143,5 +143,5 @@ test "frame zero refuses reference upscaling before constructing pipelines" {
     engine.renderer_options.upscaler = .fsr;
     try testing.expectError(error.ReferenceFrameOnly, engine.initRenderer(null));
     try testing.expectEqual(@as(?gpu.Renderer, null), engine.renderer);
-    try testing.expectEqual(@as(?*gpu.Frame3D.Frame, null), engine.frame3d);
+    try testing.expectEqual(@as(?*gpu.frame3d.Frame, null), engine.frame3d);
 }

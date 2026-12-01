@@ -150,10 +150,10 @@ struct MaterialData
 // binding's own contract, which is what lets one shader serve both without a
 // flag deciding between them.
 [[vk::binding(4, 1)]] Sampler2D lightmap;
-// Reserved beside irradiance for application-owned surface shading. Lenore's
-// default glTF path does not reinterpret its normal-mapped PBR indirect term as
-// Backrooms' achromatic directional cache, but both shaders share one scene-set
-// layout and every slot in that layout is declared here for reflection.
+// Reserved beside irradiance for application-owned surface shading, such as
+// an achromatic directional cache. The default glTF path does not read it, but
+// an application's shader shares this scene-set layout and every slot in that
+// layout is declared here for reflection.
 [[vk::binding(5, 1)]] Sampler2D lightmap_direction;
 // How much ambient reaches each pixel, estimated from the camera depth between
 // the prepass and this pass at half the target's resolution, and one wherever
@@ -602,8 +602,8 @@ static const uint least_sun_filter_taps = 4;
 static const uint search_gathers = 8;
 
 // DECIDE: below this irradiance from a light at a point, in the light block's
-// units, its shadow there is taken hard. The ambient's sky in Reclaim gives
-// about 0.16; a lamp of intensity 5 falls under 0.5 past about 3.2 m. Closed by
+// units, its shadow there is taken hard. A daylight sky's ambient gives about
+// 0.16; a lamp of intensity 5 falls under 0.5 past about 3.2 m. Closed by
 // looking at a soft edge at the boundary, and by the frame time.
 static const float soft_shadow_least_irradiance = 0.5;
 // The widest a penumbra or a search may spread, in texels of the layer. Past

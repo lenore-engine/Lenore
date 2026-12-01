@@ -5,10 +5,10 @@ const platform = @import("lenore-platform");
 const res = @import("lenore-resources");
 const zm = @import("zmath");
 
-const env = @import("environment.zig");
-const images = @import("images.zig");
-const time_module = @import("time.zig");
-const world_module = @import("world.zig");
+const env = @import("../3d/environment.zig");
+const images = @import("../3d/images.zig");
+const time_module = @import("../time.zig");
+const world_module = @import("state.zig");
 
 const Allocator = std.mem.Allocator;
 const PhaseTimer = time_module.PhaseTimer;
@@ -55,13 +55,13 @@ pub const Deps = struct {
     context: *const gpu.Context,
     memory: *gpu.MemoryAllocator,
     staging: *gpu.StagingPool,
-    setup_pool: *const gpu.OneShotPool,
+    setup_pool: *const gpu.commands.OneShotPool,
     textures: *gpu.TextureCache,
-    morph_pass: *gpu.MorphPass,
+    morph_pass: *gpu.morph.MorphPass,
 };
 
 pub const Options = struct {
-    capacity: gpu.FrameCapacity,
+    capacity: gpu.frame_set.Capacity,
     placement: zm.Mat = zm.identity(),
     clip: ?u16 = 0,
     // Models drawn beside this one, each at the matrix the application gives it
@@ -117,7 +117,7 @@ const LoadedProp = struct {
 };
 
 const LoadedLightmap = struct {
-    source: gpu.Lightmap,
+    source: gpu.lightmap.Lightmap,
     keys: [2][]u8,
 
     fn release(self: *const LoadedLightmap, allocator: Allocator, textures: *gpu.TextureCache) void {
@@ -131,8 +131,8 @@ const LoadedLightmap = struct {
 pub const Level = struct {
     allocator: Allocator,
 
-    storage: gpu.ResourceStorage,
-    uploaded: gpu.Uploaded,
+    storage: gpu.resources.ResourceStorage,
+    uploaded: gpu.upload.Uploaded,
     // Resolved after every insertion that can grow storage. Nothing is added
     // during the frame loop, so these stay valid for the level's life.
     meshes: []*const gpu.Mesh,
@@ -151,7 +151,7 @@ pub const Level = struct {
     // The packed array every fragment indexes. One buffer for the whole scene
     // rather than one per material: what selects a record is the index the
     // instance carries, not which descriptor set is bound.
-    packed_materials: []gpu.MaterialData,
+    packed_materials: []gpu.materials.MaterialData,
     morph_registrations: []?u32,
     // Meshes whose shape targets did not fit the prepass. They draw at their
     // bind shape, which is a model too large for the viewer rather than a fault
@@ -263,7 +263,7 @@ pub const Level = struct {
         try self.upload(deps, model);
         self.timings.upload_ns = timer.split();
 
-        self.packed_materials = try allocator.alloc(gpu.MaterialData, material_count);
+        self.packed_materials = try allocator.alloc(gpu.materials.MaterialData, material_count);
         var packed_index: usize = 0;
         for (model.materials) |*source| {
             self.packed_materials[packed_index] = .fromInfo(source);
@@ -410,7 +410,7 @@ pub const Level = struct {
             keys[0],
             irradiance,
             .r16g16b16a16_sfloat,
-            gpu.lightmapSampler,
+            gpu.lightmap.sampler_config,
             &setup,
         );
         errdefer deps.textures.release(keys[0]);
@@ -418,7 +418,7 @@ pub const Level = struct {
             keys[1],
             direction,
             .a2b10g10r10_unorm_pack32,
-            gpu.lightmapSampler,
+            gpu.lightmap.sampler_config,
             &setup,
         );
         errdefer deps.textures.release(keys[1]);
@@ -437,7 +437,7 @@ pub const Level = struct {
 
     pub const InstallTarget = union(enum) {
         reference: *gpu.Renderer,
-        frame_zero: *gpu.Frame3D.Frame,
+        frame_zero: *gpu.frame3d.Frame,
     };
 
     // Writes this level into the device objects that outlive it: one descriptor
@@ -451,7 +451,7 @@ pub const Level = struct {
         self: *const Level,
         model: *const gltf.importer.Model,
         target: InstallTarget,
-        materials: *gpu.MaterialStorage,
+        materials: *gpu.materials.MaterialStorage,
         textures: *gpu.TextureCache,
     ) !void {
         // One set per material, in the table's order: the model's, then each
@@ -488,7 +488,7 @@ pub const Level = struct {
         renderer.setEnvironment(if (self.environment) |*loaded|
             loaded.environment
         else
-            try gpu.Environment.neutral(textures));
+            try gpu.environment.Environment.neutral(textures));
 
         // Without a cache the term is exactly zero rather than approximately so,
         // on the same footing as the environment above. The descriptor is
@@ -497,13 +497,13 @@ pub const Level = struct {
         renderer.setLightmap(if (self.lightmap) |loaded|
             loaded.source
         else
-            try gpu.Lightmap.none(textures));
+            try gpu.lightmap.Lightmap.none(textures));
     }
 
     fn installMaterial(
         self: *const Level,
         target: InstallTarget,
-        sets: []const gpu.TextureSetHandle,
+        sets: []const gpu.resources.TextureSetHandle,
         index: u32,
         material: *const res.MaterialInfo,
     ) !void {
@@ -525,7 +525,7 @@ pub const Level = struct {
     fn upload(self: *Level, deps: Deps, model: *const gltf.importer.Model) !void {
         const allocator = self.allocator;
 
-        var batch = try gpu.UploadBatch.begin(
+        var batch = try gpu.upload.Batch.begin(
             allocator,
             deps.context,
             deps.memory,
@@ -632,7 +632,7 @@ pub const Level = struct {
 
 // A level of detail draws under its mesh's material and streams, and never
 // morphs: only a static mesh is given levels.
-fn addLod(batch: *gpu.UploadBatch, mesh: *const gltf.importer.Mesh, lod: *const gltf.importer.Lod) !void {
+fn addLod(batch: *gpu.upload.Batch, mesh: *const gltf.importer.Mesh, lod: *const gltf.importer.Lod) !void {
     _ = try batch.addMesh(u32, .{
         .vertices = lod.vertices,
         .indices = lod.indices,
@@ -641,7 +641,7 @@ fn addLod(batch: *gpu.UploadBatch, mesh: *const gltf.importer.Mesh, lod: *const 
     });
 }
 
-fn addMesh(batch: *gpu.UploadBatch, mesh: *const gltf.importer.Mesh) !void {
+fn addMesh(batch: *gpu.upload.Batch, mesh: *const gltf.importer.Mesh) !void {
     _ = try batch.addMesh(u32, .{
         .vertices = mesh.vertices,
         .indices = mesh.indices,
