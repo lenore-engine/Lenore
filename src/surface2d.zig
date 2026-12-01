@@ -36,8 +36,7 @@ const log = std.log.scoped(.surface2d);
 const frames_in_flight = 2;
 
 // The glyph atlas and three an application adds: an icon atlas, a sheet of
-// thumbnails, and one to spare. Each costs every surface a staging slot per
-// frame in flight at the image's full size, so the bound is kept small.
+// thumbnails, and one to spare. Each costs every surface a descriptor.
 pub const max_dynamic_images = 4;
 
 // Rectangles a frame may keep out of its glow (`Surface.quiet`): a picker's
@@ -64,6 +63,9 @@ pub const DeviceOptions = struct {
         .upload_buffer_block_size = 4 << 20,
         .readback_buffer_block_size = 1 << 20,
     },
+    // What every `addImage` and every row a dynamic image gains travels
+    // through, a run of whole rows at a time. Past it the transfer waits for
+    // the queue and reuses it, so the size trades waits for memory.
     staging: gpu.StagingConfig = .{
         .block_capacity = 64 << 10,
         .max_blocks = 4,
@@ -105,6 +107,15 @@ pub const Rows = struct {
     // The rows a box of written texels lies in.
     pub fn of(box: res.Box) Rows {
         return .{ .first = box.y, .count = box.height };
+    }
+
+    // The one run covering `held`, if any, and `more`. Both lie inside one
+    // image, so neither end overflows.
+    fn span(held: ?Rows, more: Rows) Rows {
+        const before = held orelse return more;
+        const first = @min(before.first, more.first);
+        const end = @max(before.first + before.count, more.first + more.count);
+        return .{ .first = first, .count = end - first };
     }
 };
 
@@ -156,6 +167,10 @@ const Dynamic = struct {
     width: u32,
     height: u32,
     source: DynamicSource,
+    // Rows taken from the source and not yet known to be on the device. Kept
+    // until a transfer carrying them has finished, so a failed one leaves
+    // them for the next frame rather than losing them.
+    pending: ?Rows = null,
 };
 
 const Uploaded = struct {
@@ -174,8 +189,8 @@ const Uploaded = struct {
 };
 
 pub const AddDynamicError = error{
-    // Every surface stages every dynamic image, so one is added only while no
-    // surface is open.
+    // Every surface registers every dynamic image when it opens, so one is
+    // added only while no surface is open.
     SurfacesOpen,
     TooManyDynamicImages,
 };
@@ -438,6 +453,50 @@ pub const Device = struct {
         return self.fonts.shape(self.allocator, id, source, glyphs, placements);
     }
 
+    // Carries whatever the dynamic images gained to the device, as whole rows,
+    // before a surface records the frame that samples them.
+    //
+    // The rows are taken once, by whichever surface draws first, and the
+    // images are shared, so every surface samples the result. They go through
+    // the device's staging pool in a submission of their own that is waited
+    // for, and that wait is for the whole graphics queue (`gpu.Transfer`): a
+    // frame that brings new texels waits for the frames still in flight, and
+    // one that brings none submits nothing. What it buys is one bounded
+    // staging pool for the device, where a copy recorded into each surface's
+    // frame needs staging of its own per surface and per frame in flight.
+    //
+    // Rows a failed transfer did not carry stay pending and go with the next
+    // frame's (`Dynamic.pending`); rows a source reports outside its image,
+    // or a source whose texels are not its image's size, are dropped with
+    // the error.
+    fn uploadDynamics(self: *Device) !void {
+        const dynamics = self.dynamics[0..self.dynamic_count];
+        var any = false;
+        for (dynamics) |*dynamic| {
+            if (dynamic.source.take_dirty(dynamic.source.context)) |dirty| {
+                if (dirty.first > dynamic.height or dirty.count > dynamic.height - dirty.first)
+                    return error.InvalidDynamicRows;
+                if (dirty.count != 0) dynamic.pending = .span(dynamic.pending, dirty);
+            }
+            if (dynamic.pending == null) continue;
+            if (dynamic.source.pixels(dynamic.source.context).len != @as(usize, dynamic.width) * texel_bytes * dynamic.height) {
+                dynamic.pending = null;
+                return error.InvalidDynamicRows;
+            }
+            any = true;
+        }
+        if (!any) return;
+
+        var transfer: gpu.Transfer = try .begin(&self.context, self.setup_pool.handle, &self.staging);
+        defer transfer.deinit();
+        for (dynamics) |*dynamic| {
+            const rows = dynamic.pending orelse continue;
+            try uploadRows(dynamic, &transfer, dynamic.source.pixels(dynamic.source.context), rows);
+        }
+        try transfer.finish();
+        for (dynamics) |*dynamic| dynamic.pending = null;
+    }
+
     fn uploadedOf(self: *Device, id: ImageId) ?*Uploaded {
         if (id.slot() >= self.images.items.len) return null;
         const uploaded = &self.images.items[id.slot()];
@@ -445,6 +504,44 @@ pub const Device = struct {
         return uploaded;
     }
 };
+
+// Copies `rows` of `pixels` into the image a run at a time, as much as the
+// staging pool gives. Rows the caller checked lie inside the image.
+//
+// Each run is a copy between two barriers of its own. The first makes it wait
+// for the fragment reads of every frame submitted before it, all on the one
+// queue; the second makes every later frame's sampling wait for it. A
+// reservation may flush, which submits what was recorded and begins another
+// command buffer, and it does so only between runs, so whatever reaches the
+// queue leaves the image as frames sample it, whether or not a later run
+// fails. `transfer.commandBuffer()` is read after each reservation for that
+// reason.
+fn uploadRows(dynamic: *const Dynamic, transfer: *gpu.Transfer, pixels: []const u8, rows: Rows) !void {
+    const row_bytes = @as(usize, dynamic.width) * texel_bytes;
+    const end = rows.first + rows.count;
+    var row = rows.first;
+    while (row < end) {
+        const reservation = try transfer.reserve(.{
+            .size = @as(u64, end - row) * row_bytes,
+            .alignment = texel_bytes,
+            .granularity = row_bytes,
+        });
+        // Whole rows: the pool gives the whole request or a multiple of its
+        // granularity.
+        const copied: u32 = @intCast(reservation.bytes.len / row_bytes);
+        @memcpy(reservation.bytes, pixels[@as(usize, row) * row_bytes ..][0..reservation.bytes.len]);
+        const commands = transfer.commandBuffer();
+        dynamic.image.recordLayoutTransition(commands, .fromShaderRead(.{ .fragment_shader_bit = true }));
+        try dynamic.image.recordCopyFrom(reservation.source, commands, .{
+            .buffer_offset = reservation.offset,
+            .mip_level = 0,
+            .first_row = row,
+            .row_count = copied,
+        });
+        dynamic.image.recordLayoutTransition(commands, .toShaderRead(.{ .fragment_shader_bit = true }));
+        row += copied;
+    }
+}
 
 fn takeGlyphRows(context: *anyopaque) ?Rows {
     const fonts: *font.Fonts = @ptrCast(@alignCast(context));
@@ -485,14 +582,8 @@ pub const Surface = struct {
     white: res.ImageHandle,
     glyph_atlas: res.ImageHandle,
 
-    // One per dynamic image of the device, in its order. A staging slot holds
-    // the image's whole size as `u32`, which carries the multiple of four a
-    // buffer-to-image copy requires of its offset. The surface's own, though
-    // the image is shared: a slot here is free once this surface's frame in it
-    // has completed, and the fence that says so is this surface's. Another
-    // surface's frame may still be copying out of a slot of the same number.
+    // One per dynamic image of the device, in its order.
     dynamic_handles: [max_dynamic_images]res.ImageHandle,
-    dynamic_staging: [max_dynamic_images]gpu.PerFrame(u32),
 
     // The uploaded images this surface's pass names, and by what.
     bound: std.ArrayList(Binding),
@@ -566,8 +657,6 @@ pub const Surface = struct {
 
         self.white = try self.ui_pass.registry.add(context, allocator, device.white.view, device.white.sampler, .coverage);
 
-        var staged: usize = 0;
-        errdefer for (self.dynamic_staging[0..staged]) |*staging| staging.deinit();
         for (device.dynamics[0..device.dynamic_count], 0..) |*dynamic, index| {
             self.dynamic_handles[index] = try self.ui_pass.registry.add(
                 context,
@@ -576,14 +665,6 @@ pub const Surface = struct {
                 device.pixel_sampler,
                 dynamic.source.kind,
             );
-            self.dynamic_staging[index] = try .init(
-                context,
-                &device.memory,
-                frames_in_flight,
-                @as(usize, dynamic.width) * dynamic.height,
-                .{ .transfer_src_bit = true },
-            );
-            staged += 1;
         }
         self.glyph_atlas = self.dynamic_handles[@backingInt(DynamicImage.glyph_atlas)];
 
@@ -594,8 +675,8 @@ pub const Surface = struct {
     pub fn deinit(self: *Surface) void {
         const device = self.device;
         const context = &device.context;
-        // Every submission that names the swapchain's images, this surface's
-        // staging or its pass has to finish first, and the device's queue is
+        // Every submission that names the swapchain's images or this
+        // surface's pass has to finish first, and the device's queue is
         // the only thing that knows when the last of them did.
         context.waitIdle() catch |err| log.err("the device did not drain: {t}", .{err});
 
@@ -603,7 +684,6 @@ pub const Surface = struct {
             if (device.uploadedOf(binding.id)) |uploaded| uploaded.bindings -= 1;
         }
         self.bound.deinit(device.allocator);
-        for (self.dynamic_staging[0..device.dynamic_count]) |*staging| staging.deinit();
         self.ui_pass.deinit();
         if (self.glow) |*glow| glow.deinit();
         for (self.frames) |slot| slot.deinit(context);
@@ -728,6 +808,9 @@ pub const Surface = struct {
             .height = @floatFromInt(target_extent.height),
         });
         try draw(context, self, &canvas);
+        // What the draw rasterised into a dynamic image, before the frame
+        // that samples it is submitted.
+        try self.device.uploadDynamics();
 
         const acquired = self.swapchain.acquireNextImage(slot.image_acquired) catch |err| switch (err) {
             error.OutOfDateKHR => {
@@ -739,7 +822,6 @@ pub const Surface = struct {
         if (acquired.state == .suboptimal) self.stale = true;
 
         const commands = try slot.beginCommands(device);
-        for (0..self.device.dynamic_count) |index| try self.uploadDynamic(commands, index);
 
         const image = self.swapchain.images[acquired.image_index];
         const target: gpu.PostTarget = .{
@@ -779,39 +861,5 @@ pub const Surface = struct {
 
         self.frame_index = (self.frame_index + 1) % frames_in_flight;
         return true;
-    }
-
-    // Carries whatever a dynamic image gained to the device, as whole rows.
-    //
-    // The rows are taken once, by whichever surface draws first, and the image
-    // is shared, so every surface samples the result. The first barrier makes
-    // the copy wait for the fragment reads of any frame still in flight, this
-    // surface's or another's, since all of them are on the one queue; the
-    // second makes every later frame's sampling wait for the copy. A frame
-    // whose sources report nothing records nothing.
-    fn uploadDynamic(self: *Surface, commands: gpu.vk.CommandBuffer, index: usize) !void {
-        const dynamic = &self.device.dynamics[index];
-        const rows = dynamic.source.take_dirty(dynamic.source.context) orelse return;
-        const pixels = dynamic.source.pixels(dynamic.source.context);
-
-        const row_bytes = @as(usize, dynamic.width) * texel_bytes;
-        if (pixels.len != row_bytes * dynamic.height) return error.InvalidDynamicRows;
-        if (rows.first > dynamic.height or rows.count > dynamic.height - rows.first)
-            return error.InvalidDynamicRows;
-
-        const first = @as(usize, rows.first) * row_bytes;
-        const length = @as(usize, rows.count) * row_bytes;
-        const staging = &self.dynamic_staging[index];
-        const slot = std.mem.sliceAsBytes(staging.slice(self.frame_index));
-        @memcpy(slot[0..length], pixels[first..][0..length]);
-
-        dynamic.image.recordLayoutTransition(commands, .fromShaderRead(.{ .fragment_shader_bit = true }));
-        try dynamic.image.recordCopyFrom(staging.storageBuffer(), commands, .{
-            .buffer_offset = staging.dynamicOffset(self.frame_index),
-            .mip_level = 0,
-            .first_row = rows.first,
-            .row_count = rows.count,
-        });
-        dynamic.image.recordLayoutTransition(commands, .toShaderRead(.{ .fragment_shader_bit = true }));
     }
 };
