@@ -32,7 +32,11 @@ The rest of the application is setup and one call:
 
 ```zig
 var engine: lenore.Engine = undefined;
-try engine.init(gpa, .{ .title = "minimal", .frame_capacity = capacity, .material_capacity = n });
+try engine.init(gpa, .{
+    .title = "minimal",
+    .frame_capacity = capacity,
+    .material_capacity = @intCast(@max(model.materials.len, 1)),
+});
 defer engine.deinit();
 
 var level = try lenore.Level.init(gpa, engine.deps(), &model, .{ .capacity = capacity });
@@ -45,7 +49,7 @@ var quit: Quit = .{};
 try engine.run(&level, .{ &orbit, &report, &quit });
 ```
 
-`run` draws frames until the window closes or a component calls `engine.requestExit()`. The engine's own camera and frame report are components like any other, so an application replaces them by leaving them out of the tuple. A complete program of this shape, with model loading and a widget panel, is [`examples/ui_scene/main.zig`](examples/ui_scene/main.zig).
+`run` draws frames until the window closes or a component calls `engine.requestExit()`. The engine's own camera and frame report are components like any other, so an application replaces them by leaving them out of the tuple. The whole program, with the model loaded and one light set, is [`examples/minimal/main.zig`](examples/minimal/main.zig), about a hundred lines. Every other example has its shape and adds what it demonstrates.
 
 ---
 
@@ -115,7 +119,7 @@ Needs Zig 0.17.1 and `slangc` on `PATH`; the shaders in `assets/shaders/` are wr
 ```sh
 git clone --recursive <this repository>
 zig build examples                       # every example
-zig build run-ui_scene -- model.glb      # one of them
+zig build run-minimal -- model.glb       # the program above
 zig build test                           # the engine's suite and the editor's
 zig build run-editor
 cd lenore-gpu && zig build test          # a module, from its own directory
@@ -129,6 +133,7 @@ The shipping configuration is `--release=fast`. To build without network, lay th
 
 | Example | What it demonstrates |
 | --- | --- |
+| `minimal` | the program under [One application](#one-application): a model, one light, the orbit camera, escape to quit |
 | `platform_window` | `lenore-platform` alone: a window and its events, no device |
 | `gpu_core` | `lenore-gpu` alone: device memory and the staging pool under a load larger than the pool |
 | `ui_panel` | the overlay on the device, with no scene |
