@@ -42,7 +42,7 @@ test "a batch keeps its mesh, material, run and face policy" {
     // Three different cull modes, three different materials, two runs of
     // different length. Equal values anywhere here would let a translation that
     // copied the wrong field pass.
-    const batches = [_]lenore.RecordPlan.Batch{
+    const batches = [_]lenore.translate.RecordPlan.Batch{
         .{ .mesh = &mesh_a, .material = 7, .face_culling = .none, .front_face = .counter_clockwise, .first_instance = 0, .instance_count = 2 },
         .{ .mesh = &mesh_b, .material = 3, .face_culling = .back, .front_face = .counter_clockwise, .first_instance = 2, .instance_count = 1 },
         .{ .mesh = &mesh_a, .material = 5, .face_culling = .front, .front_face = .clockwise, .first_instance = 3, .instance_count = 4 },
@@ -51,7 +51,7 @@ test "a batch keeps its mesh, material, run and face policy" {
     const sources: [7]?gpu.mesh.VertexSource = @splat(null);
     var destination: [3]gpu.renderer.RecordBatch = undefined;
 
-    const records = try lenore.recordBatches(&batches, &ordered, &sources, &destination);
+    const records = try lenore.translate.recordBatches(&batches, &ordered, &sources, &destination);
     try testing.expectEqual(@as(usize, 3), records.len);
 
     try testing.expectEqual(&mesh_a, records[0].mesh);
@@ -81,7 +81,7 @@ test "the vertex source is the batch's first draw, through the order" {
     // The order is not the identity, so indexing `sources` by `first_instance`
     // instead of by `ordered[first_instance]` reads a different slot. The two
     // are told apart by giving every mesh a distinguishable offset.
-    const batches = [_]lenore.RecordPlan.Batch{
+    const batches = [_]lenore.translate.RecordPlan.Batch{
         .{ .mesh = &mesh_a, .material = 0, .face_culling = .none, .front_face = .counter_clockwise, .first_instance = 0, .instance_count = 1 },
         .{ .mesh = &mesh_b, .material = 1, .face_culling = .none, .front_face = .counter_clockwise, .first_instance = 1, .instance_count = 1 },
         .{ .mesh = &mesh_a, .material = 2, .face_culling = .none, .front_face = .counter_clockwise, .first_instance = 2, .instance_count = 1 },
@@ -94,14 +94,14 @@ test "the vertex source is the batch's first draw, through the order" {
     };
     var destination: [3]gpu.renderer.RecordBatch = undefined;
 
-    const records = try lenore.recordBatches(&batches, &ordered, &sources, &destination);
+    const records = try lenore.translate.recordBatches(&batches, &ordered, &sources, &destination);
     try testing.expectEqual(@as(u64, 300), records[0].vertex_source.?.offset);
     try testing.expectEqual(@as(u64, 100), records[1].vertex_source.?.offset);
     try testing.expectEqual(@as(?gpu.mesh.VertexSource, null), records[2].vertex_source);
 }
 
 test "a destination shorter than the batch list is refused" {
-    const batches = [_]lenore.RecordPlan.Batch{
+    const batches = [_]lenore.translate.RecordPlan.Batch{
         .{ .mesh = &mesh_a, .material = 0, .face_culling = .none, .front_face = .counter_clockwise, .first_instance = 0, .instance_count = 1 },
         .{ .mesh = &mesh_b, .material = 1, .face_culling = .none, .front_face = .counter_clockwise, .first_instance = 1, .instance_count = 1 },
     };
@@ -111,7 +111,7 @@ test "a destination shorter than the batch list is refused" {
 
     try testing.expectError(
         error.BatchDestinationTooSmall,
-        lenore.recordBatches(&batches, &ordered, &sources, &destination),
+        lenore.translate.recordBatches(&batches, &ordered, &sources, &destination),
     );
 }
 
@@ -119,40 +119,40 @@ test "a batch reaching past the order or the sources is refused" {
     const sources = [_]?gpu.mesh.VertexSource{ null, null };
     var destination: [1]gpu.renderer.RecordBatch = undefined;
 
-    const past_order = [_]lenore.RecordPlan.Batch{
+    const past_order = [_]lenore.translate.RecordPlan.Batch{
         .{ .mesh = &mesh_a, .material = 0, .face_culling = .none, .front_face = .counter_clockwise, .first_instance = 4, .instance_count = 1 },
     };
     const short_order = [_]u32{ 0, 1 };
     try testing.expectError(
         error.BatchDrawOutOfRange,
-        lenore.recordBatches(&past_order, &short_order, &sources, &destination),
+        lenore.translate.recordBatches(&past_order, &short_order, &sources, &destination),
     );
 
     // In range for the order, and the draw it names is past the sources.
-    const in_order = [_]lenore.RecordPlan.Batch{
+    const in_order = [_]lenore.translate.RecordPlan.Batch{
         .{ .mesh = &mesh_a, .material = 0, .face_culling = .none, .front_face = .counter_clockwise, .first_instance = 0, .instance_count = 1 },
     };
     const wide_draw = [_]u32{9};
     try testing.expectError(
         error.BatchDrawOutOfRange,
-        lenore.recordBatches(&in_order, &wide_draw, &sources, &destination),
+        lenore.translate.recordBatches(&in_order, &wide_draw, &sources, &destination),
     );
 
     // Exactly at each bound, which is the only place the comparison itself is
     // observable: a guard written with `>` admits these and reads one past the
     // end of the caller's slice.
-    const at_order_end = [_]lenore.RecordPlan.Batch{
+    const at_order_end = [_]lenore.translate.RecordPlan.Batch{
         .{ .mesh = &mesh_a, .material = 0, .face_culling = .none, .front_face = .counter_clockwise, .first_instance = 2, .instance_count = 1 },
     };
     try testing.expectError(
         error.BatchDrawOutOfRange,
-        lenore.recordBatches(&at_order_end, &short_order, &sources, &destination),
+        lenore.translate.recordBatches(&at_order_end, &short_order, &sources, &destination),
     );
 
     const at_sources_end = [_]u32{2};
     try testing.expectError(
         error.BatchDrawOutOfRange,
-        lenore.recordBatches(&in_order, &at_sources_end, &sources, &destination),
+        lenore.translate.recordBatches(&in_order, &at_sources_end, &sources, &destination),
     );
 }
 
@@ -161,16 +161,16 @@ test "an empty batch list translates to an empty record list" {
     const sources = [_]?gpu.mesh.VertexSource{null};
     var destination: [1]gpu.renderer.RecordBatch = undefined;
 
-    const records = try lenore.recordBatches(&.{}, &ordered, &sources, &destination);
+    const records = try lenore.translate.recordBatches(&.{}, &ordered, &sources, &destination);
     try testing.expectEqual(@as(usize, 0), records.len);
 }
 
 test "the no-pose marker becomes zero and every other base passes through" {
-    try testing.expectEqual(@as(u32, 0), lenore.jointBase(scene.no_joint_base));
-    try testing.expectEqual(@as(u32, 0), lenore.jointBase(0));
+    try testing.expectEqual(@as(u32, 0), lenore.translate.jointBase(scene.no_joint_base));
+    try testing.expectEqual(@as(u32, 0), lenore.translate.jointBase(0));
     // Not zero and not the marker, so a function returning either constant
     // fails here.
-    try testing.expectEqual(@as(u32, 37), lenore.jointBase(37));
+    try testing.expectEqual(@as(u32, 37), lenore.translate.jointBase(37));
 }
 
 test "vertex sources are refused before the pass is read" {
@@ -182,13 +182,13 @@ test "vertex sources are refused before the pass is read" {
 
     try testing.expectError(
         error.VertexSourceCountMismatch,
-        lenore.fillVertexSources(&pass, &registrations, 0, &destination),
+        lenore.translate.fillVertexSources(&pass, &registrations, 0, &destination),
     );
 }
 
 test "a directional light is oriented by its node and nothing else" {
     const half_turn = zm.rotationY(std.math.pi);
-    const light = try lenore.sceneLight(documentLight(.directional, 3, half_turn));
+    const light = try lenore.translate.sceneLight(documentLight(.directional, 3, half_turn));
 
     // Untransformed it points down -Z; a half turn about Y sends it to +Z.
     const direction = light.kind.directional;
@@ -200,7 +200,7 @@ test "a directional light is oriented by its node and nothing else" {
 
 test "a spot light is placed by its node and keeps its cone ordered" {
     const world = zm.translation(2, -5, 11);
-    const light = try lenore.sceneLight(documentLight(.spot, 1, world));
+    const light = try lenore.translate.sceneLight(documentLight(.spot, 1, world));
 
     const cone = light.kind.spot;
     try testing.expectApproxEqAbs(@as(f32, 2), cone.position[0], 1e-5);
@@ -264,7 +264,7 @@ test "a rejected light is dropped and the rest of the document still draws" {
     };
 
     var block: [gpu.uniforms.max_lights]gpu.uniforms.Light = undefined;
-    const live = lenore.packDocumentLights(&document, &block);
+    const live = lenore.translate.packDocumentLights(&document, &block);
     for (live) |light| try testing.expectEqual(@as(u32, 0), light.clip_enabled);
 
     try testing.expectEqual(@as(usize, 2), live.len);
@@ -285,7 +285,7 @@ test "a document with more lights than the block holds fills it and stops" {
     }
 
     var block: [gpu.uniforms.max_lights]gpu.uniforms.Light = undefined;
-    const live = lenore.packDocumentLights(&document, &block);
+    const live = lenore.translate.packDocumentLights(&document, &block);
     for (live) |light| try testing.expectEqual(@as(u32, 0), light.clip_enabled);
 
     try testing.expectEqual(@as(usize, gpu.uniforms.max_lights), live.len);
@@ -306,7 +306,7 @@ fn uiMetrics(generation: u32) platform.Payload {
     } };
 }
 
-fn uiTranslator(generation: u32) lenore.UiEvents {
+fn uiTranslator(generation: u32) lenore.translate.UiEvents {
     var state: platform.InputState = .{};
     state.apply(uiMetrics(generation));
     return .init(state.metrics);
@@ -447,7 +447,7 @@ test "the wheel crosses in raster pixels, and the other way up" {
 test "a wheel before the window has described itself crosses as nothing" {
     // No metrics, so there is no ratio to turn a logical distance into a
     // raster one, and inventing one would scroll by the wrong amount.
-    var events: lenore.UiEvents = .init(null);
+    var events: lenore.translate.UiEvents = .init(null);
     try testing.expectEqual(null, events.translate(&uiEvent(.{ .scroll = .{
         .line_delta = .{ 0, 1 },
     } })));
@@ -525,13 +525,13 @@ test "the keys a text field navigates by cross with their modifiers" {
 test "document fixture clearance reaches the scene light and packed shadow near" {
     var entry = documentLight(.spot, 5, zm.identity());
     entry.fixture_clearance = 0.42;
-    const light = try lenore.sceneLight(entry);
+    const light = try lenore.translate.sceneLight(entry);
     try testing.expectApproxEqAbs(@as(f32, 0.43), light.shadow_near, 1e-6);
     try testing.expectEqual(light.shadow_near, lenore.packLight(light).shadow_near);
     var block: [gpu.uniforms.max_lights]gpu.uniforms.Light = undefined;
-    const lights = lenore.packDocumentLights(&.{entry}, &block);
+    const lights = lenore.translate.packDocumentLights(&.{entry}, &block);
     try testing.expectEqual(@as(usize, 1), lights.len);
     try testing.expectEqual(light.shadow_near, lights[0].shadow_near);
     entry.fixture_clearance = 0;
-    try testing.expectEqual(@as(f32, 0.025), (try lenore.sceneLight(entry)).shadow_near);
+    try testing.expectEqual(@as(f32, 0.025), (try lenore.translate.sceneLight(entry)).shadow_near);
 }

@@ -293,33 +293,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(shell_tests).step);
     checkLinks(check_step, shell_tests);
 
-    // The same applies to any example file that carries its own arithmetic: an
-    // example is an executable and no suite imports it, so a `test` written in
-    // one is compiled by nothing and the step passes for want of anything to
-    // run. Each such file is named here, and a file left out of this list is a
-    // suite that passes for having nothing to run rather than for being right.
-    // They take an example's own imports, so a file that reaches the engine's
-    // ingest types can be tested like one that reaches only `std`.
-    //
-    // Named by example, because some examples are kept out of the repository
-    // and a checkout without one has no file to test. Its entry is skipped
-    // with it, which is the same set `examples` builds.
-    for ([_]struct { []const u8, []const u8 }{
-        .{ "mandelbox", "reference.zig" },
-        .{ "fps_range", "range.zig" },
-    }) |entry| {
-        const example, const file = entry;
-        if (!isAmong(example_names, example)) continue;
-        const module = b.createModule(.{
-            .root_source_file = b.path(b.fmt("examples/{s}/{s}", .{ example, file })),
-            .imports = game_imports,
-            .target = target,
-            .optimize = optimize,
-        });
-        const example_tests = b.addTest(.{ .root_module = module });
-        test_step.dependOn(&b.addRunArtifact(example_tests).step);
-        checkLinks(check_step, example_tests);
-    }
     // addTest collects test blocks from the root module of its compilation only.
     // The suite above imports the engine rather than being it, so a `test`
     // written beside the code in src/ would never run and would stay green

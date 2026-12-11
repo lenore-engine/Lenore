@@ -25,13 +25,13 @@ const em: f32 = pixel_size;
 const run_glyphs = 8;
 const run_placements = run_glyphs * res.SubpixelBuckets.most.count();
 
-fn loaded(store: *lenore.Fonts) !lenore.FontId {
+fn loaded(store: *lenore.fonts.Fonts) !lenore.FontId {
     store.* = try .init(testing.allocator, .{});
     return store.add(testing.allocator, ahem, 0, pixel_size, .{});
 }
 
 test "a face opened over borrowed bytes reports the font's line metrics" {
-    var store: lenore.Fonts = undefined;
+    var store: lenore.fonts.Fonts = undefined;
     const id = try loaded(&store);
     defer store.deinit(testing.allocator);
 
@@ -48,7 +48,7 @@ test "a face opened over borrowed bytes reports the font's line metrics" {
 }
 
 test "loading a face rasterises the printable range and leaves it to be uploaded" {
-    var store: lenore.Fonts = undefined;
+    var store: lenore.fonts.Fonts = undefined;
     const id = try loaded(&store);
     defer store.deinit(testing.allocator);
     _ = id;
@@ -69,7 +69,7 @@ test "loading a face rasterises the printable range and leaves it to be uploaded
 }
 
 test "a run that was prewarmed shapes and places without touching the atlas" {
-    var store: lenore.Fonts = undefined;
+    var store: lenore.fonts.Fonts = undefined;
     const id = try loaded(&store);
     defer store.deinit(testing.allocator);
     _ = store.takeDirty();
@@ -102,7 +102,7 @@ test "a run that was prewarmed shapes and places without touching the atlas" {
 }
 
 test "a space is a placement with no ink and still advances" {
-    var store: lenore.Fonts = undefined;
+    var store: lenore.fonts.Fonts = undefined;
     const id = try loaded(&store);
     defer store.deinit(testing.allocator);
 
@@ -119,7 +119,7 @@ test "a space is a placement with no ink and still advances" {
 }
 
 test "the store holds the faces it was given room for and no more" {
-    var store: lenore.Fonts = try .init(testing.allocator, .{ .faces = 1 });
+    var store: lenore.fonts.Fonts = try .init(testing.allocator, .{ .faces = 1 });
     defer store.deinit(testing.allocator);
 
     _ = try store.add(testing.allocator, ahem, 0, pixel_size, .{});
@@ -130,7 +130,7 @@ test "the store holds the faces it was given room for and no more" {
 }
 
 test "a removed face gives its number back and the others keep theirs" {
-    var store: lenore.Fonts = try .init(testing.allocator, .{ .faces = 2 });
+    var store: lenore.fonts.Fonts = try .init(testing.allocator, .{ .faces = 2 });
     defer store.deinit(testing.allocator);
 
     const small = try store.add(testing.allocator, ahem, 0, pixel_size, .{});
@@ -149,7 +149,7 @@ test "a removed face gives its number back and the others keep theirs" {
 }
 
 test "a face that stays shapes its prewarmed range without touching the atlas after a removal" {
-    var store: lenore.Fonts = try .init(testing.allocator, .{});
+    var store: lenore.fonts.Fonts = try .init(testing.allocator, .{});
     defer store.deinit(testing.allocator);
     const gone = try store.add(testing.allocator, ahem, 0, pixel_size, .{});
     const kept = try store.add(testing.allocator, ahem, 0, 2 * pixel_size, .{});
@@ -170,7 +170,7 @@ test "a face that stays shapes its prewarmed range without touching the atlas af
 // again, which without the room coming back would fill the atlas.
 test "faces opened and removed in turn never fill the atlas" {
     // Room for about two faces at this size and no more (see Capacity).
-    var store: lenore.Fonts = try .init(testing.allocator, .{ .atlas_size = 512 });
+    var store: lenore.fonts.Fonts = try .init(testing.allocator, .{ .atlas_size = 512 });
     defer store.deinit(testing.allocator);
     var current = try store.add(testing.allocator, ahem, 0, pixel_size, .{});
     for (0..8) |_| {
@@ -182,7 +182,7 @@ test "faces opened and removed in turn never fill the atlas" {
 }
 
 test "a face that will not open leaves the store as it was" {
-    var store: lenore.Fonts = try .init(testing.allocator, .{});
+    var store: lenore.fonts.Fonts = try .init(testing.allocator, .{});
     defer store.deinit(testing.allocator);
 
     // The bytes are not a font. What matters is that the failure is reported
@@ -203,7 +203,7 @@ test "a face that will not open leaves the store as it was" {
 test "a face whose prewarm fails takes its glyphs back out of the atlas" {
     // An atlas too small for the printable range at this size, so the prewarm
     // fills it and stops partway instead of failing on the first glyph.
-    var store: lenore.Fonts = try .init(testing.allocator, .{ .atlas_size = 64 });
+    var store: lenore.fonts.Fonts = try .init(testing.allocator, .{ .atlas_size = 64 });
     defer store.deinit(testing.allocator);
 
     try testing.expectError(
@@ -228,7 +228,7 @@ test "a face whose prewarm fails takes its glyphs back out of the atlas" {
 // engine's `shapeLabel` adds the atlas handle to the same three numbers, and it
 // needs a device.
 test "a caption carries its own measurement" {
-    var store: lenore.Fonts = undefined;
+    var store: lenore.fonts.Fonts = undefined;
     const id = try loaded(&store);
     defer store.deinit(testing.allocator);
 
@@ -240,7 +240,7 @@ test "a caption carries its own measurement" {
     const caption: imui.Label = .{
         .run = run,
         .metrics = metrics,
-        .advance = lenore.fontAdvance(run.glyphs),
+        .advance = lenore.fonts.advance(run.glyphs),
         .atlas = @fromBackingInt(@intCast(1)),
     };
 
@@ -267,11 +267,11 @@ test "the host's preferences map onto the modes this engine has" {
     // horizontally, so the two steps this engine does not have would be the
     // same picture as the one it does.
     for ([_]platform.SystemFontHintStyle{ .slight, .medium, .full }) |style| {
-        const rendering: lenore.FontRendering = .fromHost(.{ .hint_style = style });
+        const rendering: lenore.fonts.Rendering = .fromHost(.{ .hint_style = style });
         try testing.expectEqual(text.Hinting.light, rendering.hinting);
     }
     {
-        const rendering: lenore.FontRendering = .fromHost(.{ .hint_style = .none });
+        const rendering: lenore.fonts.Rendering = .fromHost(.{ .hint_style = .none });
         try testing.expectEqual(text.Hinting.none, rendering.hinting);
     }
 
@@ -279,17 +279,17 @@ test "the host's preferences map onto the modes this engine has" {
     // other one is answered with grayscale rather than with the stripes in the
     // wrong order, which would put coverage on the wrong colour.
     {
-        const rendering: lenore.FontRendering = .fromHost(.{ .subpixel = .rgb });
+        const rendering: lenore.fonts.Rendering = .fromHost(.{ .subpixel = .rgb });
         try testing.expectEqual(text.Antialias.subpixel, rendering.antialias);
     }
     for ([_]platform.SystemFontSubpixel{ .bgr, .vrgb, .vbgr, .none }) |layout| {
-        const rendering: lenore.FontRendering = .fromHost(.{ .subpixel = layout });
+        const rendering: lenore.fonts.Rendering = .fromHost(.{ .subpixel = layout });
         try testing.expectEqual(text.Antialias.grayscale, rendering.antialias);
     }
     // Nobody having said is not a display saying it has no stripe order, so it
     // is not answered the same way.
     {
-        const rendering: lenore.FontRendering = .fromHost(.{ .subpixel = .unknown });
+        const rendering: lenore.fonts.Rendering = .fromHost(.{ .subpixel = .unknown });
         try testing.expectEqual(text.Antialias.subpixel, rendering.antialias);
     }
 
@@ -297,7 +297,7 @@ test "the host's preferences map onto the modes this engine has" {
     // either, this project having no monochrome rasterisation, but it is the
     // closest thing it produces.
     {
-        const rendering: lenore.FontRendering = .fromHost(.{ .antialias = false, .subpixel = .rgb });
+        const rendering: lenore.fonts.Rendering = .fromHost(.{ .antialias = false, .subpixel = .rgb });
         try testing.expectEqual(text.Antialias.grayscale, rendering.antialias);
     }
 }
@@ -313,7 +313,7 @@ test "the subpixel count falls as a face grows" {
     // in it: measured, one face at sixteen pixels with its four buckets takes
     // 256 of the default's 512 texel rows. That is the packing rather than the
     // policy, and the policy is what this test is about.
-    var store: lenore.Fonts = try .init(testing.allocator, .{ .atlas_size = 1024 });
+    var store: lenore.fonts.Fonts = try .init(testing.allocator, .{ .atlas_size = 1024 });
     defer store.deinit(testing.allocator);
 
     const small = try store.add(testing.allocator, ahem, 0, 16, .{});
@@ -331,7 +331,7 @@ test "the subpixel count falls as a face grows" {
 // nothing: one lookup per glyph, and a drawing side that rounds to the nearest
 // pixel and finds the only rasterisation there is.
 test "a face of one bucket carries one placement per glyph" {
-    var store: lenore.Fonts = try .init(testing.allocator, .{});
+    var store: lenore.fonts.Fonts = try .init(testing.allocator, .{});
     defer store.deinit(testing.allocator);
     const id = try store.add(testing.allocator, ahem, 0, 24, .{});
 
@@ -349,7 +349,7 @@ test "a face of one bucket carries one placement per glyph" {
 // missing looks like a line. The placements are the tighter of the two here,
 // which is the case a caller gets wrong by sizing them per glyph.
 test "placements too small for the glyphs refuse the run" {
-    var store: lenore.Fonts = undefined;
+    var store: lenore.fonts.Fonts = undefined;
     const id = try loaded(&store);
     defer store.deinit(testing.allocator);
 
@@ -376,13 +376,13 @@ test "placements too small for the glyphs refuse the run" {
 // is why a size is taken from the vertical one and why the horizontal is not a
 // second case here.
 test "a logical size becomes the raster size the scale asks for" {
-    try testing.expectEqual(@as(u32, 21), lenore.fontPixelsFor(14, 1.49952));
-    try testing.expectEqual(@as(u32, 14), lenore.fontPixelsFor(14, 1.0));
+    try testing.expectEqual(@as(u32, 21), lenore.fonts.pixelsFor(14, 1.49952));
+    try testing.expectEqual(@as(u32, 14), lenore.fonts.pixelsFor(14, 1.0));
 
     // Ties go away from zero, which is `@round`, so a size landing exactly
     // between two rasters takes the larger. Nothing depends on which way it
     // goes; what a test buys is that it is one way and not the compiler's.
-    try testing.expectEqual(@as(u32, 11), lenore.fontPixelsFor(10, 1.05));
+    try testing.expectEqual(@as(u32, 11), lenore.fonts.pixelsFor(10, 1.05));
 }
 
 // Every input that would make the narrowing inside `pixelsFor` undefined, plus
@@ -391,19 +391,19 @@ test "a logical size becomes the raster size the scale asks for" {
 // ReleaseFast, so the branch is what has to be right.
 test "a size no face can be opened at is refused rather than clamped" {
     // Not a number, either side of the multiplication.
-    try testing.expectEqual(@as(u32, 0), lenore.fontPixelsFor(std.math.nan(f32), 1.5));
-    try testing.expectEqual(@as(u32, 0), lenore.fontPixelsFor(14, std.math.nan(f32)));
-    try testing.expectEqual(@as(u32, 0), lenore.fontPixelsFor(std.math.inf(f32), 1.5));
+    try testing.expectEqual(@as(u32, 0), lenore.fonts.pixelsFor(std.math.nan(f32), 1.5));
+    try testing.expectEqual(@as(u32, 0), lenore.fonts.pixelsFor(14, std.math.nan(f32)));
+    try testing.expectEqual(@as(u32, 0), lenore.fonts.pixelsFor(std.math.inf(f32), 1.5));
 
     // Below a whole pixel, and at or below nothing.
-    try testing.expectEqual(@as(u32, 0), lenore.fontPixelsFor(0.4, 1.0));
-    try testing.expectEqual(@as(u32, 0), lenore.fontPixelsFor(0, 1.5));
-    try testing.expectEqual(@as(u32, 0), lenore.fontPixelsFor(-14, 1.5));
+    try testing.expectEqual(@as(u32, 0), lenore.fonts.pixelsFor(0.4, 1.0));
+    try testing.expectEqual(@as(u32, 0), lenore.fonts.pixelsFor(0, 1.5));
+    try testing.expectEqual(@as(u32, 0), lenore.fonts.pixelsFor(-14, 1.5));
 
     // The largest face FreeType will build is admitted; one past it is refused
     // rather than lowered onto it, which is the whole difference between this
     // and a clamp.
-    try testing.expectEqual(@as(u32, 0xFFFF), lenore.fontPixelsFor(0xFFFF, 1.0));
-    try testing.expectEqual(@as(u32, 0), lenore.fontPixelsFor(0x10000, 1.0));
-    try testing.expectEqual(@as(u32, 0), lenore.fontPixelsFor(1000, 1000));
+    try testing.expectEqual(@as(u32, 0xFFFF), lenore.fonts.pixelsFor(0xFFFF, 1.0));
+    try testing.expectEqual(@as(u32, 0), lenore.fonts.pixelsFor(0x10000, 1.0));
+    try testing.expectEqual(@as(u32, 0), lenore.fonts.pixelsFor(1000, 1000));
 }

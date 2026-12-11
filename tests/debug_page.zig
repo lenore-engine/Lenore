@@ -8,7 +8,7 @@ const testing = std.testing;
 const vulkan_1_3_280: u32 = (1 << 22) | (3 << 12) | 280;
 
 test "an API version decodes as vk.xml packs it" {
-    const version = lenore.decodeApiVersion(vulkan_1_3_280);
+    const version = lenore.debug.decodeApi(vulkan_1_3_280);
     try testing.expectEqual(@as(u32, 1), version.major);
     try testing.expectEqual(@as(u32, 3), version.minor);
     try testing.expectEqual(@as(?u32, 280), version.patch);
@@ -16,11 +16,11 @@ test "an API version decodes as vk.xml packs it" {
 }
 
 test "a driver without a vendor packing reads as an API version" {
-    const amd = lenore.decodeDriverVersion(0x1002, .linux, vulkan_1_3_280);
-    try testing.expectEqual(lenore.decodeApiVersion(vulkan_1_3_280), amd);
+    const amd = lenore.debug.decodeDriver(0x1002, .linux, vulkan_1_3_280);
+    try testing.expectEqual(lenore.debug.decodeApi(vulkan_1_3_280), amd);
     // Intel packs its own way only on Windows.
-    const intel = lenore.decodeDriverVersion(0x8086, .linux, vulkan_1_3_280);
-    try testing.expectEqual(lenore.decodeApiVersion(vulkan_1_3_280), intel);
+    const intel = lenore.debug.decodeDriver(0x8086, .linux, vulkan_1_3_280);
+    try testing.expectEqual(lenore.debug.decodeApi(vulkan_1_3_280), intel);
 }
 
 test "the machine lists the device as its properties give it" {
@@ -32,7 +32,7 @@ test "the machine lists the device as its properties give it" {
     const name = "Test GPU";
     @memcpy(properties.device_name[0..name.len], name);
 
-    const machine: lenore.DebugMachine = .init(properties);
+    const machine: lenore.debug.Machine = .init(properties);
     const rows = machine.rows();
     try testing.expectEqual(@as(usize, 7), rows.len);
     const expected = [_][2][]const u8{
@@ -49,23 +49,23 @@ test "the machine lists the device as its properties give it" {
 }
 
 test "a debug line is cut at a character, not inside one" {
-    var line: lenore.DebugLine = .{ .key_color = lenore.debug_colours.cyan };
+    var line: lenore.debug.Line = .{ .key_color = lenore.debug.colours.cyan };
     // Two-byte characters past the line's capacity.
     var long: [800]u8 = undefined;
     for (0..400) |index| @memcpy(long[2 * index ..][0..2], "ж");
-    line.text(lenore.debug_colours.bright, "{s}", .{&long});
+    line.text(lenore.debug.colours.bright, "{s}", .{&long});
     const span = line.spans[0];
     const written = line.buffer[span.start..span.end];
     try testing.expect(std.unicode.utf8ValidateSlice(written));
     // The capacity is even, so whole two-byte characters fill it exactly.
     try testing.expectEqual(line.buffer.len, written.len);
     // Full: what follows is dropped rather than overwriting.
-    line.text(lenore.debug_colours.bright, "more", .{});
+    line.text(lenore.debug.colours.bright, "more", .{});
     try testing.expectEqual(@as(usize, 1), line.count);
 }
 
 test "a section keeps its first lines and drops the rest" {
-    var section: lenore.DebugSection = .{};
+    var section: lenore.debug.Section = .{};
     for (0..section.lines.len + 5) |index| section.line().field("Row", "{d}", .{index});
     try testing.expectEqual(section.lines.len, section.count);
 }

@@ -28,19 +28,21 @@ for this permission up front loses the ability to change licence the moment it
 becomes popular enough to want to. Asking later means finding every contributor
 who ever landed a patch. See `NOTICE.md`.
 
-## No machine-generated code
+## AI assistance
 
-Contributions must be written by their author. Machine-generated code is not
-accepted, in whole or in part, and the DCO sign-off is your statement that the
-contribution is your own work.
+The project is written with controlled AI assistance (see `NOTICE.md`), and a
+contribution may be too, on the same terms:
 
-This is not an aesthetic rule. Material without human authorship is treated as
-uncopyrightable in several jurisdictions, so generated code cannot be licensed
-by anyone — it would leave holes in the grant that `LICENSE` makes. The
-reasoning is in `NOTICE.md`.
+- you have read and understood every line you submit, and can explain and
+  defend it in review without going back to the tool;
+- design decisions are yours, not the tool's;
+- the commit message names the assistant that drafted code, as a trailer such
+  as `Co-Authored-By:`.
 
-Assistants are welcome for the things around the code: specifications, review,
-documentation, build tooling.
+A patch that was generated and submitted without that work will be closed.
+The DCO sign-off is your statement that you have the right to submit the
+contribution under the project's licence; an assistant's output does not
+change what you certify.
 
 ## Before you open a pull request
 
@@ -52,6 +54,16 @@ documentation, build tooling.
   a bug, not a warning.
 - Behaviour that only a GPU can demonstrate is not asserted from a build. Say
   what you ran and on what device.
+
+## `DECIDE:` markers
+
+An open design decision is left in the code as a `// DECIDE:` comment at the
+line it concerns, not in an issue far from it. A marker that remains in the
+tree states what measurement closes it: these are decisions that need evidence
+only a running program can produce, such as an energy reading, a latency, or a
+run on another platform. Closing one means taking that measurement and
+replacing the marker with the decision and its reason. A pull request may
+raise a marker; only the maintainer closes one.
 
 ## Scope
 

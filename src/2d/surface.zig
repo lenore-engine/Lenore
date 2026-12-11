@@ -153,7 +153,7 @@ pub const DynamicSpec = struct {
 // `values` are `DeviceOptions.dynamics`: the array is laid out in the order
 // `id` counts, so a name and its image cannot come apart.
 //
-//   const Images = lenore.DynamicImages(enum { pictures });
+//   const Images = lenore.surface.DynamicImages(enum { pictures });
 //   const specs: Images.Specs = .init(.{ .pictures = ... });
 //   ... .dynamics = &specs.values ...
 //   surface.dynamicHandle(Images.id(.pictures))

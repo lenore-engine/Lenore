@@ -74,7 +74,7 @@ test "the device phase is independently destructible" {
     defer engine.deinit();
 }
 
-fn bake(request: lenore.ShadowBakeRequest) gpu.renderer.ShadowBake {
+fn bake(request: lenore.shadow.ShadowBakeRequest) gpu.renderer.ShadowBake {
     return request.decide();
 }
 
@@ -139,11 +139,11 @@ test "animated casters re-record under a sun that has not moved" {
 
 test "a scale of one leaves the surface untouched" {
     const surface: platform.Extent2D = .{ .width = 2560, .height = 1600 };
-    try testing.expectEqual(surface, lenore.scaledExtent(surface, 1.0));
+    try testing.expectEqual(surface, lenore.engine.scaledExtent(surface, 1.0));
 }
 
 test "two thirds of a side is four ninths of the pixels" {
-    const scaled = lenore.scaledExtent(.{ .width = 2560, .height = 1600 }, 2.0 / 3.0);
+    const scaled = lenore.engine.scaledExtent(.{ .width = 2560, .height = 1600 }, 2.0 / 3.0);
     try testing.expectEqual(@as(u32, 1707), scaled.width);
     try testing.expectEqual(@as(u32, 1067), scaled.height);
 
@@ -157,11 +157,11 @@ test "two thirds of a side is four ninths of the pixels" {
 
 test "a side is rounded rather than truncated" {
     // 3 * 0.5 is 1.5, which floors to one and rounds to two.
-    try testing.expectEqual(@as(u32, 2), lenore.scaledExtent(.{ .width = 3, .height = 3 }, 0.5).width);
+    try testing.expectEqual(@as(u32, 2), lenore.engine.scaledExtent(.{ .width = 3, .height = 3 }, 0.5).width);
 }
 
 test "no side scales away to nothing" {
-    const scaled = lenore.scaledExtent(.{ .width = 1, .height = 1 }, 0.01);
+    const scaled = lenore.engine.scaledExtent(.{ .width = 1, .height = 1 }, 0.01);
     try testing.expectEqual(@as(u32, 1), scaled.width);
     try testing.expectEqual(@as(u32, 1), scaled.height);
 }
@@ -169,7 +169,7 @@ test "no side scales away to nothing" {
 test "box occlusion is off by default and the look borrows the configured boxes" {
     const defaults: lenore.Look = .{};
     try testing.expectEqual(@as(usize, 0), defaults.box_occlusion.boxes.len);
-    const boxes = [_]lenore.OccluderBox{.{ .min = .{ 0, 0, 0 }, .max = .{ 1, 1, 1 } }};
+    const boxes = [_]gpu.uniforms.OccluderBox{.{ .min = .{ 0, 0, 0 }, .max = .{ 1, 1, 1 } }};
     const look: lenore.Look = .{ .box_occlusion = .{ .boxes = &boxes, .radius = 1 } };
     try testing.expectEqual(&boxes[0], &look.box_occlusion.boxes[0]);
     try testing.expectEqual(@as(f32, 1), look.box_occlusion.radius);

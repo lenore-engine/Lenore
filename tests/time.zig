@@ -33,7 +33,7 @@ const ms = std.time.ns_per_ms;
 
 test "a frame's delta is the interval, and the index counts from zero" {
     var fake: FakeIo = .init(5_000);
-    var frame_clock: lenore.FrameClock = .start(.init(fake.io()));
+    var frame_clock: lenore.time.FrameClock = .start(.init(fake.io()));
 
     // Three different intervals. Equal ones would let an accumulator that
     // reused the previous frame's value pass.
@@ -49,7 +49,7 @@ test "a frame's delta is the interval, and the index counts from zero" {
         try testing.expectEqual(expected_elapsed, time.elapsed_ns);
         try testing.expectEqual(false, time.stalled());
         try testing.expectApproxEqAbs(
-            @as(f32, @floatCast(lenore.seconds(interval))),
+            @as(f32, @floatCast(lenore.time.seconds(interval))),
             time.delta,
             1e-9,
         );
@@ -58,7 +58,7 @@ test "a frame's delta is the interval, and the index counts from zero" {
 
 test "a stalled frame is clamped for the world and reported in full" {
     var fake: FakeIo = .init(0);
-    var frame_clock: lenore.FrameClock = .start(.init(fake.io()));
+    var frame_clock: lenore.time.FrameClock = .start(.init(fake.io()));
 
     // Well past the bound, and not a multiple of it, so a clamp that returned
     // the interval or a fraction of it is visible.
@@ -76,14 +76,14 @@ test "a stalled frame is clamped for the world and reported in full" {
 
 test "the exact bound is not a stall, and one nanosecond past it is" {
     var fake: FakeIo = .init(0);
-    var frame_clock: lenore.FrameClock = .start(.init(fake.io()));
+    var frame_clock: lenore.time.FrameClock = .start(.init(fake.io()));
 
-    fake.advance(@intCast(lenore.max_frame_delta_ns));
+    fake.advance(@intCast(lenore.time.max_frame_delta_ns));
     const at_bound = frame_clock.tick();
     try testing.expectEqual(false, at_bound.stalled());
     try testing.expectApproxEqAbs(@as(f32, 0.1), at_bound.delta, 1e-9);
 
-    fake.advance(@intCast(lenore.max_frame_delta_ns + 1));
+    fake.advance(@intCast(lenore.time.max_frame_delta_ns + 1));
     try testing.expect(frame_clock.tick().stalled());
 }
 
@@ -93,7 +93,7 @@ test "the exact bound is not a stall, and one nanosecond past it is" {
 test "a frame late in a long run keeps its interval exactly" {
     const ten_hours: i96 = 10 * 3600 * std.time.ns_per_s;
     var fake: FakeIo = .init(0);
-    var frame_clock: lenore.FrameClock = .start(.init(fake.io()));
+    var frame_clock: lenore.time.FrameClock = .start(.init(fake.io()));
 
     fake.advance(ten_hours);
     _ = frame_clock.tick();
@@ -109,7 +109,7 @@ test "a frame late in a long run keeps its interval exactly" {
 }
 
 test "the fps window closes on time and separates the worst frame from the mean" {
-    var counter: lenore.FpsCounter = .init(150 * ms);
+    var counter: lenore.time.FpsCounter = .init(150 * ms);
 
     // Nine frames of 10 ms and one of 60: the window fills at exactly 150 ms
     // with a mean of 15 and a worst of 60. Equal frames would let a counter
@@ -136,7 +136,7 @@ test "the fps window closes on time and separates the worst frame from the mean"
 }
 
 test "a closed window carries nothing into the next one" {
-    var counter: lenore.FpsCounter = .init(10 * ms);
+    var counter: lenore.time.FpsCounter = .init(10 * ms);
     const slow: lenore.FrameTime = .{
         .elapsed_ns = 0,
         .interval_ns = 40 * ms,
@@ -163,7 +163,7 @@ test "a closed window carries nothing into the next one" {
 
 test "phase splits partition the total" {
     var fake: FakeIo = .init(1_000);
-    var timer: lenore.PhaseTimer = .begin(.init(fake.io()));
+    var timer: lenore.time.PhaseTimer = .begin(.init(fake.io()));
 
     fake.advance(3 * ms);
     const first = timer.split();
@@ -181,7 +181,7 @@ test "phase splits partition the total" {
 
 test "the total excludes a phase that is still running" {
     var fake: FakeIo = .init(0);
-    var timer: lenore.PhaseTimer = .begin(.init(fake.io()));
+    var timer: lenore.time.PhaseTimer = .begin(.init(fake.io()));
 
     fake.advance(5 * ms);
     _ = timer.split();
@@ -191,10 +191,10 @@ test "the total excludes a phase that is still running" {
 }
 
 test "the phase window averages over the frames it summed" {
-    var window: lenore.FramePhases = .{};
+    var window: lenore.time.FramePhases = .{};
     // Three frames of different shapes, so a mean taken over the wrong count or
     // a field summed into its neighbour is visible.
-    for ([_]lenore.FramePhases{
+    for ([_]lenore.time.FramePhases{
         .{ .wait_ns = 100, .world_ns = 20, .record_ns = 6 },
         .{ .wait_ns = 200, .world_ns = 40, .record_ns = 9 },
         .{ .wait_ns = 300, .world_ns = 60, .record_ns = 15 },
@@ -211,16 +211,16 @@ test "the phase window averages over the frames it summed" {
 }
 
 test "a window of no frames divides nothing" {
-    const window: lenore.FramePhases = .{ .wait_ns = 7 };
+    const window: lenore.time.FramePhases = .{ .wait_ns = 7 };
     try testing.expectEqual(@as(u64, 0), window.mean(0).wait_ns);
 }
 
 // One whole frame: every phase closed in order, then the frame ended. The value
 // a phase gets is a function of its position, so a split written into its
 // neighbour's field moves a number the assertions name.
-fn wholeFrame(metrics: *lenore.FrameMetrics, weight: u64, interval_ns: u64) void {
+fn wholeFrame(metrics: *lenore.time.FrameMetrics, weight: u64, interval_ns: u64) void {
     metrics.beginFrame();
-    inline for (@typeInfo(lenore.Phase).@"enum".field_values) |field_value| {
+    inline for (@typeInfo(lenore.time.Phase).@"enum".field_values) |field_value| {
         metrics.record(@fromBackingInt(@intCast(field_value)), weight * (field_value + 1));
     }
     metrics.endFrame(.{
@@ -232,9 +232,9 @@ fn wholeFrame(metrics: *lenore.FrameMetrics, weight: u64, interval_ns: u64) void
 }
 
 test "every phase closes its own field" {
-    var metrics: lenore.FrameMetrics = .init(std.time.ns_per_s);
+    var metrics: lenore.time.FrameMetrics = .init(std.time.ns_per_s);
     metrics.beginFrame();
-    inline for (@typeInfo(lenore.Phase).@"enum".field_values) |field_value| {
+    inline for (@typeInfo(lenore.time.Phase).@"enum".field_values) |field_value| {
         metrics.record(@fromBackingInt(@intCast(field_value)), field_value + 1);
     }
 
@@ -253,12 +253,12 @@ test "every phase closes its own field" {
 }
 
 test "a window reports the phases of exactly the frames it counted" {
-    var metrics: lenore.FrameMetrics = .init(100 * ms);
+    var metrics: lenore.time.FrameMetrics = .init(100 * ms);
 
     // Three frames of different weights, so a mean taken over the wrong count
     // is visible rather than cancelling.
     wholeFrame(&metrics, 1, 30 * ms);
-    try testing.expectEqual(@as(?lenore.FpsCounter.Report, null), metrics.last_fps);
+    try testing.expectEqual(@as(?lenore.time.FpsCounter.Report, null), metrics.last_fps);
     wholeFrame(&metrics, 2, 30 * ms);
     try testing.expectEqual(@as(u64, 0), metrics.closed_windows);
 
@@ -277,7 +277,7 @@ test "a window reports the phases of exactly the frames it counted" {
 }
 
 test "a window keeps its longest frame whole and starts the next without it" {
-    var metrics: lenore.FrameMetrics = .init(100 * ms);
+    var metrics: lenore.time.FrameMetrics = .init(100 * ms);
     wholeFrame(&metrics, 1, 30 * ms);
     wholeFrame(&metrics, 5, 30 * ms);
     wholeFrame(&metrics, 2, 40 * ms);
@@ -292,7 +292,7 @@ test "a window keeps its longest frame whole and starts the next without it" {
 }
 
 test "a frame the loop abandoned is in no window" {
-    var metrics: lenore.FrameMetrics = .init(ms);
+    var metrics: lenore.time.FrameMetrics = .init(ms);
 
     // Opened, four phases closed, and then dropped where the loop takes an
     // early exit. Its numbers are large enough to be unmistakable in the answer.
@@ -310,7 +310,7 @@ test "a frame the loop abandoned is in no window" {
 }
 
 test "a closed window carries no phases into the next one" {
-    var metrics: lenore.FrameMetrics = .init(ms);
+    var metrics: lenore.time.FrameMetrics = .init(ms);
 
     wholeFrame(&metrics, 4, 2 * ms);
     try testing.expectEqual(@as(u64, 4 * 55), metrics.last_phases.total());
@@ -352,7 +352,7 @@ test "the shader clock folds into its period and keeps its resolution" {
     // anything periodic in it, which is what everything reading this clock has
     // to be anyway.
     const worst: lenore.FrameTime = .{
-        .elapsed_ns = lenore.shaderClockPeriodNs - 1,
+        .elapsed_ns = lenore.time.shader_clock_period_ns - 1,
         .interval_ns = 0,
         .delta = 0.0,
         .index = 0,

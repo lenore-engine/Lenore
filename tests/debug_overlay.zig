@@ -8,20 +8,20 @@ fn frame(interval_ns: u64) lenore.FrameTime {
 }
 
 test "the frame graph keeps the last frames, oldest first" {
-    var graph: lenore.FrameGraph = .{};
-    try testing.expectEqual(@as(?lenore.FrameGraph.Summary, null), graph.summary());
-    for (0..lenore.debug_graph_frames + 3) |index| graph.record(frame(index + 1));
-    try testing.expectEqual(@as(usize, lenore.debug_graph_frames), graph.filled);
+    var graph: lenore.debug.FrameGraph = .{};
+    try testing.expectEqual(@as(?lenore.debug.FrameGraph.Summary, null), graph.summary());
+    for (0..lenore.debug.graph_frames + 3) |index| graph.record(frame(index + 1));
+    try testing.expectEqual(@as(usize, lenore.debug.graph_frames), graph.filled);
     // The first three were overwritten.
     try testing.expectEqual(@as(u32, 4), graph.interval(0));
-    try testing.expectEqual(@as(u32, lenore.debug_graph_frames + 3), graph.interval(graph.filled - 1));
+    try testing.expectEqual(@as(u32, lenore.debug.graph_frames + 3), graph.interval(graph.filled - 1));
 }
 
 // The case the graph is for: a steady rate with every fourth frame a refresh
 // late. The median stays the refresh, the late frames are counted, and the
 // spread says the run is uneven where the mean alone would not.
 test "the frame graph's summary separates late frames from the rate" {
-    var graph: lenore.FrameGraph = .{};
+    var graph: lenore.debug.FrameGraph = .{};
     for (0..40) |index| graph.record(frame(if (index % 4 == 3) 16_666_666 else 8_333_333));
     const summary = graph.summary().?;
     try testing.expectEqual(@as(u32, 8_333_333), summary.median_ns);
@@ -33,7 +33,7 @@ test "the frame graph's summary separates late frames from the rate" {
 }
 
 test "an interval past what the graph holds is held at its largest" {
-    var graph: lenore.FrameGraph = .{};
+    var graph: lenore.debug.FrameGraph = .{};
     graph.record(frame(std.math.maxInt(u64)));
     try testing.expectEqual(@as(u32, std.math.maxInt(u32)), graph.interval(0));
 }

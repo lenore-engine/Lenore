@@ -32,7 +32,7 @@ test "a prefix and a reply longer than their buffers are cut, not refused" {
 }
 
 test "overlay lines are cut at their capacity and dropped past the last" {
-    var lines: lenore.DebugLines = .{};
+    var lines: lenore.debug.OverlayLines = .{};
     const long: [200]u8 = @splat('b');
     lines.add("{s}", .{&long});
     try testing.expectEqual(@as(usize, 120), lines.line(0).len);
@@ -42,7 +42,7 @@ test "overlay lines are cut at their capacity and dropped past the last" {
 }
 
 test "an overlay without a font cannot be toggled open" {
-    var overlay: lenore.DebugOverlay = .{ .font = null };
+    var overlay: lenore.debug.Overlay = .{ .font = null };
     overlay.toggle();
     try testing.expect(!overlay.open);
 }

@@ -51,19 +51,19 @@ test "the device-facing surface is compiled" {
     // through `DrawPlan.rebuild`, `World.packJoints` and the animators
     // separately; this is what compiles the body that puts them in sequence.
     _ = &lenore.World.update;
-    _ = &lenore.fillVertexSources;
+    _ = &lenore.translate.fillVertexSources;
 
     // The upload half of the image pass. Everything it decides is reachable
     // without a device and tested separately; what needs one is the transfer it
     // hands each decoded image to.
-    _ = &lenore.ImageLoader.load;
-    _ = &lenore.ImageLoader.textureSet;
+    _ = &lenore.images.ImageLoader.load;
+    _ = &lenore.images.ImageLoader.textureSet;
 
     // Reading an environment is three transfers and a cache. What decides
     // whether the table it read is the right one is `lutChannels`, which is
     // tested on its own.
-    _ = &lenore.loadEnvironment;
-    _ = &lenore.LoadedEnvironment.release;
+    _ = &lenore.environment.load;
+    _ = &lenore.environment.Loaded.release;
 
     // Opening a model is one upload batch and one prepass registration, so all
     // of it needs a device. What it decides that does not is in `World`, which
@@ -80,11 +80,11 @@ test "the device-facing surface is compiled" {
     _ = &lenore.Console.init;
     _ = &lenore.Console.regions;
     _ = &lenore.Console.draw;
-    _ = &lenore.DebugOverlay.init;
-    _ = &lenore.DebugOverlay.draw;
-    _ = &lenore.DebugPage.begin;
-    _ = &lenore.DebugPage.engineSections;
-    _ = &lenore.openDebugFont;
+    _ = &lenore.debug.Overlay.init;
+    _ = &lenore.debug.Overlay.draw;
+    _ = &lenore.debug.Page.begin;
+    _ = &lenore.debug.Page.engineSections;
+    _ = &lenore.debug.openFont;
 }
 
 test "the two-dimensional surface is compiled" {

@@ -62,7 +62,7 @@ fn material(mode: res.MaterialInfo.Rendering.AlphaMode) res.MaterialInfo {
 
 test "an unanchored draw is placed by the model matrix alone" {
     const placement = zm.translation(3, 0, 0);
-    const placed = lenore.instanceMatrix(null, null, placement);
+    const placed = lenore.world.instanceMatrix(null, null, placement);
     try testing.expectEqual(placement, placed);
 }
 
@@ -74,18 +74,18 @@ test "an anchor applies before the placement, not after" {
     animator.world_transforms = &transforms;
 
     const placement = zm.rotationY(std.math.pi / 2.0);
-    const placed = lenore.instanceMatrix(0, &animator, placement);
+    const placed = lenore.world.instanceMatrix(0, &animator, placement);
 
     // Row vectors: the anchor's translation is carried through the rotation.
     // Anchor then rotate sends (10, 0, 0) to about (0, 0, -10); rotate then
     // anchor would leave it at (10, 0, 0).
-    const origin = lenore.placePoint(.{ 0, 0, 0 }, placed);
+    const origin = lenore.world.placePoint(.{ 0, 0, 0 }, placed);
     try testing.expectApproxEqAbs(@as(f32, 0), origin[0], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, -10), origin[2], 1e-5);
 }
 
 test "a point carried by a matrix picks up its translation" {
-    const moved = lenore.placePoint(.{ 1, 2, 3 }, zm.translation(10, 20, 30));
+    const moved = lenore.world.placePoint(.{ 1, 2, 3 }, zm.translation(10, 20, 30));
     try testing.expectApproxEqAbs(@as(f32, 11), moved[0], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 22), moved[1], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 33), moved[2], 1e-5);
@@ -1258,7 +1258,7 @@ const WithProp = struct {
     }
 
     // Whether any draw in `run` is among what the plan records.
-    fn records(self: *const WithProp, run: lenore.DrawPlan.Run) bool {
+    fn records(self: *const WithProp, run: lenore.world.DrawPlan.Run) bool {
         for (self.world.plan.ordered) |draw| {
             if (draw >= run.first and draw < run.first + run.count) return true;
         }
@@ -1428,18 +1428,18 @@ test "a prop that animates is refused" {
         .node_animation = null,
         .morph_templates = &.{},
     };
-    try lenore.checkProp(&model);
+    try lenore.world.checkProp(&model);
 
     meshes[0].anchor = 0;
-    try testing.expectError(error.PropNotRigid, lenore.checkProp(&model));
+    try testing.expectError(error.PropNotRigid, lenore.world.checkProp(&model));
     meshes[0].anchor = null;
 
     meshes[0].material = 1;
-    try testing.expectError(error.MaterialIndexOutOfRange, lenore.checkProp(&model));
+    try testing.expectError(error.MaterialIndexOutOfRange, lenore.world.checkProp(&model));
     meshes[0].material = 0;
 
     model.meshes = &.{};
-    try testing.expectError(error.PropWithoutGeometry, lenore.checkProp(&model));
+    try testing.expectError(error.PropWithoutGeometry, lenore.world.checkProp(&model));
 }
 
 // A rigid level and a skinned prop beside it: one skin of two independent
@@ -1529,7 +1529,7 @@ test "a skinned prop is accepted, and every copy holds a skeleton of its own" {
     var fixture: SkinnedProp = undefined;
     try fixture.build(allocator);
     defer fixture.deinit(allocator);
-    try lenore.checkProp(&fixture.prop);
+    try lenore.world.checkProp(&fixture.prop);
 
     var world = try fixture.open(allocator, 2);
     defer world.deinit();
@@ -1785,13 +1785,13 @@ test "a skinned prop is accepted beside a rigid template, and refused below an a
     // Never dereferenced: nothing of a prop reads it.
     var template: res.NodeTemplate = undefined;
     fixture.prop.node_animation = &template;
-    try lenore.checkProp(&fixture.prop);
+    try lenore.world.checkProp(&fixture.prop);
 
     // A skeleton carried by an animated node needs the rigid animator a prop
     // does not get.
     var links = [_]gltf.importer.PrefixLink{.{ .slot = 0, .node_slot = 0 }};
     fixture.skins[0].prefix_links = &links;
-    try testing.expectError(error.PropNotRigid, lenore.checkProp(&fixture.prop));
+    try testing.expectError(error.PropNotRigid, lenore.world.checkProp(&fixture.prop));
 }
 
 test "a skinned prop whose vertices name a joint past its skin is refused" {
@@ -2073,7 +2073,7 @@ const WithStreamed = struct {
 
 // Six indices over four vertices starting at `first`, in a unit-wide box
 // running along z from `near` to `far`, or from x 5 to 6 when `aside`.
-fn streamedDraw(first: u32, near: f32, far: f32, aside: bool) lenore.StreamedDraw {
+fn streamedDraw(first: u32, near: f32, far: f32, aside: bool) lenore.world.StreamedDraw {
     const x: res.Vec3 = if (aside) .{ 5, 0, 0 } else .{ -1, 0, 0 };
     return .{
         .range = .{ .first_index = first, .index_count = 6, .vertex_offset = @intCast(first), .vertex_count = 4 },
@@ -2082,7 +2082,7 @@ fn streamedDraw(first: u32, near: f32, far: f32, aside: bool) lenore.StreamedDra
 }
 
 // The ranges of the first streamed batch the plan records, or none.
-fn streamedRanges(plan: *const lenore.DrawPlan) []const gpu.renderer.DrawRange {
+fn streamedRanges(plan: *const lenore.world.DrawPlan) []const gpu.renderer.DrawRange {
     for (plan.records) |record| {
         if (record.mesh == &streamed_mesh) return record.ranges;
     }
@@ -2165,7 +2165,7 @@ test "streamed draws go to their half, casters first, and the plan they make is 
     try testing.expectEqual(@as(usize, 4), plan.visible_records);
     try testing.expectEqual(@as(usize, 1), plan.caster_runs.visible);
     try testing.expectEqual(@as(usize, 1), plan.caster_runs.culled);
-    const expected = [_]?lenore.StreamedDraw{ seen_casting, seen_only, null, null, casting_only, neither };
+    const expected = [_]?lenore.world.StreamedDraw{ seen_casting, seen_only, null, null, casting_only, neither };
     for (plan.records, expected) |record, draw| {
         if (draw) |streamed| {
             try testing.expectEqual(@as(*const gpu.Mesh, &streamed_mesh), record.mesh);
@@ -2295,7 +2295,7 @@ test "a refused set leaves the one before it drawn" {
     // meets its maximum on an axis is not inverted.
     var flat = streamedDraw(6, 4, 6, false);
     flat.bounds.max[1] = flat.bounds.min[1];
-    const kept = [_]lenore.StreamedDraw{ streamedDraw(0, 4, 6, false), flat };
+    const kept = [_]lenore.world.StreamedDraw{ streamedDraw(0, 4, 6, false), flat };
     try fixture.world.setStreamed(&kept);
 
     // Each refused set opens with a draw that would have been accepted, so a
@@ -2361,7 +2361,7 @@ test "the region costs the instance ring one record whatever its capacity" {
     };
     const resident: [8]*const gpu.Mesh = @splat(&mesh_a);
     const registrations: [8]?u32 = @splat(null);
-    const region: lenore.WorldStreamed = .{ .mesh = readyStreamedMesh(), .material = 0, .capacity = 100_000 };
+    const region: lenore.World.Streamed = .{ .mesh = readyStreamedMesh(), .material = 0, .capacity = 100_000 };
 
     // Seven draws and the region's record fill the room for eight.
     model.meshes = meshes[0..7];
@@ -2389,7 +2389,7 @@ test "the region's material is found across the whole table and must be solid" {
 
     const level_resident = [_]*const gpu.Mesh{&mesh_a};
     const prop_resident = [_]*const gpu.Mesh{ &mesh_a, &mesh_a };
-    const props = [_]lenore.PropSource{.{ .model = &fixture.prop, .meshes = &prop_resident }};
+    const props = [_]lenore.world.PropSource{.{ .model = &fixture.prop, .meshes = &prop_resident }};
     const mesh = readyStreamedMesh();
     var world = try lenore.World.init(testing.allocator, &fixture.level, &level_resident, &.{null}, .{
         .capacity = capacity,
@@ -2506,7 +2506,7 @@ test "the culled half splices like the visible one, and the shared record follow
     try testing.expectEqual(@as(usize, 4), plan.visible_records);
     try testing.expectEqual(@as(usize, 1), plan.caster_runs.visible);
     try testing.expectEqual(@as(usize, 2), plan.caster_runs.culled);
-    const expected = [_]?lenore.StreamedDraw{ seen_casting, seen_only, null, null, null, casting_only, neither, null };
+    const expected = [_]?lenore.world.StreamedDraw{ seen_casting, seen_only, null, null, null, casting_only, neither, null };
     for (plan.records, expected) |record, draw| {
         if (draw) |streamed| {
             try testing.expectEqual(@as(*const gpu.Mesh, &streamed_mesh), record.mesh);

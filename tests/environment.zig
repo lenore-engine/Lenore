@@ -20,7 +20,7 @@ test "a table that ramps in both channels is the one to sample" {
         texel(30, 70, 180),
     };
 
-    const found = lenore.lutChannels(&table);
+    const found = lenore.environment.lutChannels(&table);
     try testing.expectEqual([2]u8{ 10, 60 }, found.scale);
     try testing.expectEqual([2]u8{ 40, 90 }, found.bias);
     try testing.expect(found.varies());
@@ -37,23 +37,23 @@ test "the single-channel table Khronos also ships is rejected" {
         texel(0, 0, 96),
     };
 
-    const found = lenore.lutChannels(&table);
+    const found = lenore.environment.lutChannels(&table);
     try testing.expectEqual(false, found.varies());
 }
 
 test "a table that varies in only one of the two channels is rejected" {
     const scale_only = [_]Texel{ texel(10, 50, 0), texel(90, 50, 0) };
-    try testing.expectEqual(false, lenore.lutChannels(&scale_only).varies());
+    try testing.expectEqual(false, lenore.environment.lutChannels(&scale_only).varies());
 
     const bias_only = [_]Texel{ texel(50, 10, 0), texel(50, 90, 0) };
-    try testing.expectEqual(false, lenore.lutChannels(&bias_only).varies());
+    try testing.expectEqual(false, lenore.environment.lutChannels(&bias_only).varies());
 }
 
 test "a table of one texel cannot vary" {
     // A range needs two values. One texel gives a low equal to its high, which
     // is a constant table however plausible its colour.
     const single = [_]Texel{texel(128, 200, 64)};
-    const found = lenore.lutChannels(&single);
+    const found = lenore.environment.lutChannels(&single);
     try testing.expectEqual([2]u8{ 128, 128 }, found.scale);
     try testing.expectEqual(false, found.varies());
 }
@@ -61,7 +61,7 @@ test "a table of one texel cannot vary" {
 test "an empty table reports the range it cannot have" {
     // The scan starts from an inverted range, so nothing to measure leaves it
     // inverted rather than reading as a full one.
-    const found = lenore.lutChannels(&.{});
+    const found = lenore.environment.lutChannels(&.{});
     try testing.expectEqual([2]u8{ 255, 0 }, found.scale);
     try testing.expectEqual([2]u8{ 255, 0 }, found.bias);
     try testing.expectEqual(false, found.varies());
@@ -70,9 +70,9 @@ test "an empty table reports the range it cannot have" {
 test "the environment names three files and holds each under its own key" {
     // Three distinct keys. Two that collided would make the cache hand the same
     // image back for two of the maps, which draws a plausible picture.
-    try testing.expectEqual(@as(usize, 3), lenore.environment_keys.len);
-    for (lenore.environment_keys, 0..) |key, index| {
-        for (lenore.environment_keys[index + 1 ..]) |other| {
+    try testing.expectEqual(@as(usize, 3), lenore.environment.environment_keys.len);
+    for (lenore.environment.environment_keys, 0..) |key, index| {
+        for (lenore.environment.environment_keys[index + 1 ..]) |other| {
             try testing.expect(!std.mem.eql(u8, key, other));
         }
     }
@@ -102,7 +102,7 @@ test "a constant cube reduces to the same constant" {
     const source = try constantCube(allocator, 8, .{ 0.25, 0.5, 1.0, 2.0 });
     defer allocator.free(source);
 
-    const reduced = try lenore.reduceCube(allocator, source, 8, 2);
+    const reduced = try lenore.environment.reduceCube(allocator, source, 8, 2);
     defer allocator.free(reduced);
 
     try std.testing.expectEqual(@as(usize, 6 * 2 * 2 * 8), reduced.len);
@@ -125,7 +125,7 @@ test "a block averages into one texel" {
     for (values, 0..) |value, index|
         std.mem.writeInt(u16, source[index * 8 ..][0..2], @bitCast(value), .little);
 
-    const reduced = try lenore.reduceCube(allocator, source, 2, 1);
+    const reduced = try lenore.environment.reduceCube(allocator, source, 2, 1);
     defer allocator.free(reduced);
 
     try std.testing.expectEqual(@as(usize, 6 * 8), reduced.len);
@@ -148,7 +148,7 @@ test "rows and columns are not transposed" {
         }
     }
 
-    const reduced = try lenore.reduceCube(allocator, source, 4, 2);
+    const reduced = try lenore.environment.reduceCube(allocator, source, 4, 2);
     defer allocator.free(reduced);
 
     // The top row of the result comes from the top half and the bottom from the
@@ -166,11 +166,11 @@ test "an extent that does not divide is refused" {
 
     try std.testing.expectError(
         error.ExtentNotDivisible,
-        lenore.reduceCube(allocator, source, 6, 4),
+        lenore.environment.reduceCube(allocator, source, 6, 4),
     );
     try std.testing.expectError(
         error.ExtentNotDivisible,
-        lenore.reduceCube(allocator, source, 6, 0),
+        lenore.environment.reduceCube(allocator, source, 6, 0),
     );
 }
 
@@ -183,10 +183,10 @@ test "a payload that is not six square faces is refused" {
 
     try std.testing.expectError(
         error.FaceBytesMismatch,
-        lenore.reduceCube(allocator, source[0 .. source.len - 8], 4, 2),
+        lenore.environment.reduceCube(allocator, source[0 .. source.len - 8], 4, 2),
     );
     try std.testing.expectError(
         error.FaceBytesMismatch,
-        lenore.reduceCube(allocator, source, 8, 2),
+        lenore.environment.reduceCube(allocator, source, 8, 2),
     );
 }

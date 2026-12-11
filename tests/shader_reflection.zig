@@ -112,7 +112,7 @@ fn find(parameters: []const Reflection.Parameter, name: []const u8) ?Reflection.
 }
 
 fn reflectionFor(name: []const u8) []const u8 {
-    for (lenore.Shaders.all) |module| {
+    for (lenore.shaders.all) |module| {
         if (std.mem.eql(u8, module.name, name)) return module.reflection;
     }
     unreachable;
@@ -123,7 +123,7 @@ fn reflectionFor(name: []const u8) []const u8 {
 // from it, which is the one way this cannot be wrong.
 fn sceneVertexName(streams: res.VertexStreams) [*:0]const u8 {
     const index = gpu.renderer.sceneVariantIndex(gpu.renderer.sceneVariantFor(streams));
-    return lenore.Shaders.scene.vertex_entry[index];
+    return lenore.shaders.scene.vertex_entry[index];
 }
 
 // What a reflected type is made of, past however many vectors, matrices and
@@ -497,9 +497,9 @@ test "the post pass has one composite that reads the chain and one that cannot" 
     // parameters, not each entry point's use of them. What this holds is that
     // the pair the host selects between is really a pair.
     const parsed = try parse(arena.allocator(), reflectionFor("fullscreen"));
-    const plain = entryPoint(parsed, std.mem.span(lenore.Shaders.post.fragment_entry)) orelse
+    const plain = entryPoint(parsed, std.mem.span(lenore.shaders.post.fragment_entry)) orelse
         return error.EntryPointMissing;
-    const composite = entryPoint(parsed, std.mem.span(lenore.Shaders.post.bloom_fragment_entry)) orelse
+    const composite = entryPoint(parsed, std.mem.span(lenore.shaders.post.bloom_fragment_entry)) orelse
         return error.EntryPointMissing;
 
     try testing.expectEqualStrings("fragment", plain.stage);
@@ -696,7 +696,7 @@ test "the environment is three descriptors of the shapes the maps have" {
 // reads as the wrong material. The query is what removes the constant, so its
 // presence in the emitted words is the thing worth pinning.
 test "the prefiltered level count is queried from the descriptor" {
-    const words = lenore.Shaders.scene.spirv;
+    const words = lenore.shaders.scene.spirv;
     var queries: usize = 0;
     var index: usize = 5;
     while (index < words.len) {
@@ -713,7 +713,7 @@ test "the prefiltered level count is queried from the descriptor" {
 }
 
 test "scene blend specialization is a boolean defaulting to false at id zero" {
-    const words = lenore.Shaders.scene.spirv;
+    const words = lenore.shaders.scene.spirv;
     var constant: ?u32 = null;
     var index: usize = 5;
     while (index < words.len) : (index += words[index] >> 16) {
@@ -761,7 +761,7 @@ test "every entry point a module declares is in the module's words" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
 
-    for (lenore.Shaders.all) |module| {
+    for (lenore.shaders.all) |module| {
         var emitted: std.ArrayList([]const u8) = .empty;
         try entryPointNames(module.spirv, &emitted, arena.allocator());
 
@@ -781,7 +781,7 @@ test "every entry point a module declares is in the module's words" {
 }
 
 test "shaded scene fragments test depth before running lighting" {
-    const spirv = lenore.Shaders.scene.spirv;
+    const spirv = lenore.shaders.scene.spirv;
     for ([_][]const u8{ "fragmentMain", "colourFragmentMain" }) |name| {
         const id = try entryPointId(spirv, name, testing.allocator) orelse
             return error.EntryPointMissing;
@@ -801,7 +801,7 @@ test "every entry point the compiler reports is at the stage the host expects" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
 
-    for (lenore.Shaders.all) |module| {
+    for (lenore.shaders.all) |module| {
         const parsed = try parse(arena.allocator(), reflectionFor(module.name));
         for (module.entry_points) |declared| {
             const found = entryPoint(parsed, std.mem.span(declared.name)) orelse
@@ -920,7 +920,7 @@ test "the material index reaches the fragment stage flat" {
     // The two opaque motion fragments do not read a material, so the compiler
     // removes their unused input. Nothing else in this interface is flat.
     var locations: std.ArrayList(u32) = .empty;
-    try flatLocations(lenore.Shaders.scene.spirv, &locations, allocator);
+    try flatLocations(lenore.shaders.scene.spirv, &locations, allocator);
     try testing.expectEqual(parsed.entryPoints.len - 2, locations.items.len);
     for (locations.items) |location|
         try testing.expectEqual(material.binding.index, location);
@@ -1213,7 +1213,7 @@ test "a shadow caster declares exactly the attributes its vertex stage reads" {
     const allocator = arena.allocator();
 
     const parsed = try parse(allocator, reflectionFor("shadow"));
-    const shader = lenore.Shaders.shadow;
+    const shader = lenore.shaders.shadow;
 
     // An attribute the stage does not read is what the validation layer
     // reports as not consumed, and a location it reads that no attribute
@@ -1255,7 +1255,7 @@ test "the prepass dispatches over the workgroup the shader declares" {
     const parsed = try parse(arena.allocator(), reflectionFor("morph"));
     const entry = entryPoint(
         parsed,
-        std.mem.span(lenore.Shaders.morph.compute_entry),
+        std.mem.span(lenore.shaders.morph.compute_entry),
     ) orelse return error.MissingComputeEntryPoint;
 
     // Vulkan takes the workgroup size from the module, and the host divides the
@@ -1410,7 +1410,7 @@ test "the overlay writes two sources into one attachment" {
     const allocator = arena.allocator();
 
     var outputs: std.ArrayList([2]u32) = .empty;
-    try dualSourceOutputs(lenore.Shaders.ui.spirv, &outputs, allocator);
+    try dualSourceOutputs(lenore.shaders.ui.spirv, &outputs, allocator);
 
     // Exactly one output carries an index, and it is the second source of the
     // first attachment.
@@ -1421,7 +1421,7 @@ test "the overlay writes two sources into one attachment" {
     // unit for a second source.
     inline for (.{ "scene", "shadow", "sky", "bloom", "post", "morph" }) |name| {
         var others: std.ArrayList([2]u32) = .empty;
-        try dualSourceOutputs(@field(lenore.Shaders, name).spirv, &others, allocator);
+        try dualSourceOutputs(@field(lenore.shaders, name).spirv, &others, allocator);
         try testing.expectEqual(@as(usize, 0), others.items.len);
     }
 }
@@ -1543,7 +1543,7 @@ test "motion is sampled from the scene slot and keeps the shaded varying locatio
         }
     }
 
-    for (lenore.Shaders.scene.vertex_entry, 0..) |name, index| {
+    for (lenore.shaders.scene.vertex_entry, 0..) |name, index| {
         const entry = entryPoint(parsed, std.mem.span(name)) orelse return error.EntryPointMissing;
         const output = entry.result orelse return error.MissingVertexOutput;
         const motion = find(output.type.fields, "motion") orelse return error.MissingMotion;
@@ -1588,7 +1588,7 @@ test "atmosphere resources, parameter rows and push match the compute interface"
 }
 
 test "sky storage format is RGBA16F without unrequested formatless access" {
-    const words = lenore.Shaders.atmosphere.spirv;
+    const words = lenore.shaders.atmosphere.spirv;
     var cursor: usize = 5;
     var storage_images: usize = 0;
     while (cursor < words.len) : (cursor += words[cursor] >> 16) {
@@ -1660,7 +1660,7 @@ test "probe inspection readback matches the shader storage layout" {
     try expectMirrors(gpu.probe_light.ProbeCorner, corners.type.elementType orelse return error.NotAnArray);
     try testing.expectEqual(@as(u32, @sizeOf(gpu.probe_light.ProbeCorner)), corners.binding.elementStride);
     try testing.expectEqual(@as(u32, 8), corners.type.elementCount);
-    const entry = entryPoint(parsed, std.mem.span(lenore.Shaders.probe_light.inspect_entry)) orelse return error.EntryPointMissing;
+    const entry = entryPoint(parsed, std.mem.span(lenore.shaders.probe_light.inspect_entry)) orelse return error.EntryPointMissing;
     try testing.expectEqualStrings("compute", entry.stage);
     try testing.expectEqualSlices(u32, &.{ 1, 1, 1 }, entry.threadGroupSize);
     for (gpu.probe_light.inspect_bindings) |binding| {
@@ -1680,7 +1680,7 @@ test "probe ray readback matches the shader storage layout" {
     try testing.expectEqual(@as(u32, 3), output.binding.space);
     try testing.expectEqual(@as(u32, 0), output.binding.index);
     try testing.expectEqual(gpu.vk.DescriptorType.storage_buffer, try descriptorTypeOf(output));
-    const entry = entryPoint(parsed, std.mem.span(lenore.Shaders.probes.rays_entry)) orelse return error.EntryPointMissing;
+    const entry = entryPoint(parsed, std.mem.span(lenore.shaders.probes.rays_entry)) orelse return error.EntryPointMissing;
     try testing.expectEqualStrings("compute", entry.stage);
     try testing.expectEqualSlices(u32, &.{ 64, 1, 1 }, entry.threadGroupSize);
 }
@@ -1745,7 +1745,7 @@ test "screen shadows use the host push layout bindings and wave size" {
         } else try testing.expectEqual(binding.kind, try descriptorTypeOf(parameter));
     }
     try testing.expectEqualSlices(u32, &.{ 64, 1, 1 }, parsed.entryPoints[0].threadGroupSize);
-    const words = lenore.Shaders.screen_shadow.spirv;
+    const words = lenore.shaders.screen_shadow.spirv;
     var cursor: usize = 5;
     var storage_images: usize = 0;
     while (cursor < words.len) : (cursor += words[cursor] >> 16) {

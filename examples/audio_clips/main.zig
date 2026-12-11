@@ -5,7 +5,7 @@ const Audio = @import("lenore").Audio;
 const checking = @import("builtin").mode.runtimeSafety();
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 const rate = 48000;
-const Error = @import("lenore").AudioError || dsp.modal.Error || platform.AudioActiveError || std.Io.Cancelable || error{ AudioFailed, AudioTimeout, UnexpectedEvent };
+const Error = @import("lenore").audio.Error || dsp.modal.Error || platform.AudioActiveError || std.Io.Cancelable || error{ AudioFailed, AudioTimeout, UnexpectedEvent };
 
 fn checkDevice(audio: *Audio, clock: platform.Clock, deadline: u64) Error!void {
     const failure = audio.output.processFailure();
