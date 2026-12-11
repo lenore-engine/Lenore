@@ -100,7 +100,21 @@ pub fn build(b: *std.Build) void {
         b.addNamedLazyPath("application-rows", generated.getDirectory());
     }
     const include_path = shaderIncludePath(b, b.path("assets/shaders"), style, b.named_lazy_paths.get("application-rows"));
-    addShaders(b, engine, "assets/shaders", include_path);
+    // What slangc is run through where its dependency list needs rewriting.
+    // Published beside `style` so `addGameShaders` finds it.
+    if (b.graph.host.result.os.tag == .windows) {
+        const wrapper = b.addExecutable(.{
+            .name = "slang_depfile",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/slang_depfile.zig"),
+                .target = b.graph.host,
+                .optimize = .debug,
+            }),
+        });
+        b.addNamedLazyPath("slang-depfile", wrapper.getEmittedBin());
+    }
+    const slang_wrapper = b.named_lazy_paths.get("slang-depfile");
+    addShaders(b, engine, "assets/shaders", include_path, slang_wrapper);
     // Given the same arguments as `lenore_gpu` above, so both resolve one
     // `lenore-gpu` and the upscaler's types are the engine's.
     if (fsr_enabled) {
@@ -164,11 +178,6 @@ pub fn build(b: *std.Build) void {
     // never reaches the linker.
     const check_step = b.step("check", "Compile and link every example, the editor and the tests for -Dtarget");
 
-    // Examples that open an audio output, which the platform has on Linux only
-    // (`lenore-platform/src/audio.zig`). Left out of `check` elsewhere; the
-    // `examples` step still names them, and fails there.
-    const audio_examples = [_][]const u8{ "audio_clips", "audio_tone" };
-    const has_audio = target.result.os.tag == .linux;
     // The atmosphere diagnostic is a standalone source file by design.
     const atmosphere_check = b.addExecutable(.{ .name = "atmosphere_check", .root_module = b.createModule(.{
         .root_source_file = b.path("examples/atmosphere_check.zig"),
@@ -193,12 +202,12 @@ pub fn build(b: *std.Build) void {
         // to the engine's is one this cannot embed; the engine's defaults stay
         // where they are and an example that draws with them declares no
         // directory at all. The include path is the engine's, as a game's is.
-        addShaders(b, module, b.fmt("examples/{s}/shaders", .{name}), include_path);
+        addShaders(b, module, b.fmt("examples/{s}/shaders", .{name}), include_path, slang_wrapper);
 
         const example = b.addExecutable(.{ .name = name, .root_module = module });
         const install = b.addInstallArtifact(example, .{});
         examples_step.dependOn(&install.step);
-        if (has_audio or !isAmong(&audio_examples, name)) checkLinks(check_step, example);
+        checkLinks(check_step, example);
         // One example on its own, for when the change being looked at is in the
         // engine and building every other example is the cost of looking at it.
         b.step(name, b.fmt("Build the {s} example", .{name})).dependOn(&install.step);
@@ -340,7 +349,7 @@ fn moduleImports(owner: *std.Build) []const std.Build.Module.Import {
 // beside itself ahead of every `-I`.
 pub fn addGameShaders(b: *std.Build, module: *std.Build.Module, lenore: *std.Build.Dependency, dir_path: []const u8) void {
     const named = lenore.builder.named_lazy_paths;
-    addShaders(b, module, dir_path, shaderIncludePath(b, lenore.path("assets/shaders"), named.get("style"), named.get("application-rows")));
+    addShaders(b, module, dir_path, shaderIncludePath(b, lenore.path("assets/shaders"), named.get("style"), named.get("application-rows")), named.get("slang-depfile"));
 }
 
 // The directories a shader's `#include` searches after its own, first match
@@ -406,10 +415,12 @@ const spirv_profile = "spirv_1_6+spvImageGatherExtended";
 //
 // A shader includes a style file by name, and `include_path` decides whose it
 // gets (`shaderIncludePath`).
-fn addShaders(b: *std.Build, module: *std.Build.Module, dir_path: []const u8, include_path: []const std.Build.LazyPath) void {
+fn addShaders(b: *std.Build, module: *std.Build.Module, dir_path: []const u8, include_path: []const std.Build.LazyPath, wrapper: ?std.Build.LazyPath) void {
     for (filesIn(b, dir_path, ".slang")) |name| {
         const stem = name[0 .. name.len - ".slang".len];
-        const command = b.addSystemCommand(&.{
+        const command = std.Build.Step.Run.create(b, b.fmt("slangc {s}", .{stem}));
+        if (wrapper) |executable| command.addFileArg(executable);
+        command.addArgs(&.{
             "slangc",
             "-target",
             "spirv",
@@ -450,13 +461,6 @@ fn addShaders(b: *std.Build, module: *std.Build.Module, dir_path: []const u8, in
 
 fn zigFilesIn(b: *std.Build, dir_path: []const u8) [][]const u8 {
     return filesIn(b, dir_path, ".zig");
-}
-
-fn isAmong(names: []const []const u8, name: []const u8) bool {
-    for (names) |candidate| {
-        if (std.mem.eql(u8, candidate, name)) return true;
-    }
-    return false;
 }
 
 fn directoriesIn(b: *std.Build, dir_path: []const u8) [][]const u8 {

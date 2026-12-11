@@ -61,7 +61,7 @@ pub fn main() Error!void {
         .render = Tone.render,
         .context = &tone,
     }) catch |err| {
-        std.log.err("cannot open PipeWire audio output: {t}", .{err});
+        std.log.err("cannot open the audio output: {t}", .{err});
         return err;
     };
     defer output.close();
@@ -70,11 +70,11 @@ pub fn main() Error!void {
     while (!tone.done.load(.acquire)) {
         const failure = output.processFailure();
         if (output.state() == .failed or (failure != .none and failure != .time_query_failed)) {
-            std.log.err("PipeWire output failed: state={t}, process={t}", .{ output.state(), output.processFailure() });
+            std.log.err("audio output failed: state={t}, process={t}", .{ output.state(), output.processFailure() });
             return error.AudioFailed;
         }
         if (clock.now() >= deadline) {
-            std.log.err("PipeWire did not finish the tone within ten seconds", .{});
+            std.log.err("the audio output did not finish the tone within ten seconds", .{});
             return error.AudioTimeout;
         }
         try clock.sleepUntil(clock.now() + 20 * std.time.ns_per_ms);

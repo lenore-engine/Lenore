@@ -24,5 +24,5 @@
             .hash = "zmath-0.11.0-dev-G7WtzpIxAwBMYwVjSx2gyZ4eYpRcMKLQ5_7fxjHBcTor",
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "examples", "src", "LICENSE", "NOTICE.md", "AUTHORS" },
+    .paths = .{ "build.zig", "build.zig.zon", "examples", "src", "tools", "LICENSE", "NOTICE.md", "AUTHORS" },
 }
