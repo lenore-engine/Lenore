@@ -1,10 +1,12 @@
 const std = @import("std");
 const lenore = @import("lenore");
 
-// The platform has an audio output on Linux only (`lenore-platform/src/audio.zig`),
-// and naming `lenore.Audio` anywhere else is a compile error. Skipped there at
-// comptime, so the rest of each body is never analysed for such a target.
-const has_audio = @import("builtin").target.os.tag == .linux;
+// The platform has an audio output on Linux and Windows
+// (`lenore-platform/src/audio.zig`), and naming `lenore.Audio` anywhere else is
+// a compile error. Skipped there at comptime, so the rest of each body is never
+// analysed for such a target.
+const os = @import("builtin").target.os.tag;
+const has_audio = os == .linux or os == .windows;
 
 test "audio device surface is compiled without opening a device" {
     if (comptime !has_audio) return error.SkipZigTest;
