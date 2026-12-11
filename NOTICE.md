@@ -8,20 +8,32 @@ Named after Bürger's ballad *Lenore* (1773) by way of Poe's raven.
 
 ## Provenance
 
-Every line of engine code and every test in this repository and its submodules
-is written by hand. No machine-generated code is committed.
+Lenore is written with controlled AI assistance. Coding assistants (Claude,
+Codex) draft code; they do not decide it.
 
-This is a deliberate policy with a practical reason behind it, not only a
-stylistic one. Material produced without human authorship is treated as
-uncopyrightable in several jurisdictions — the United States Copyright Office
-declined registration for such material in its 2023 guidance, and *Thaler v.
-Perlmutter* (D.D.C. 2023, aff'd D.C. Cir. 2025) held human authorship to be a
-statutory requirement. A tree that mixes generated and written code therefore
-carries patches over which no copyright can be asserted, and a licence grant is
-only as sound as the copyright underneath it.
+What the maintainer does, and the assistants do not:
 
-Assistants are used in this project for specifications, review, documentation
-and tooling. They do not author engine code.
+- the architecture, the module boundaries and the rules each module is held to;
+- every design decision. An open question is left in the code as a `DECIDE:`
+  marker at the line it concerns, and only the maintainer closes it;
+- review of every change as a diff before it is committed, rewriting what the
+  maintainer disagrees with;
+- every commit. No assistant has commit or push access to any repository of
+  the project.
+
+Assistants also work on the things around the code: specifications, review,
+documentation and build tooling.
+
+This is stated because it bears on the licence. Material produced without human
+authorship is not protected by copyright in the United States: *Thaler v.
+Perlmutter* (D.C. Cir. 2025) held human authorship to be a statutory
+requirement, and the Copyright Office's report *Copyright and Artificial
+Intelligence, Part 2* (January 2025) protects the human selection, arrangement
+and modification of generated material but not the generated material as such.
+How far that reaches in a given file depends on the human contribution to it,
+and other jurisdictions answer differently. The project claims copyright in what
+the law gives it and no more; `LICENSE` grants what that copyright covers, and
+whatever lies outside it is free to use anyway.
 
 ## Trademark
 
@@ -49,6 +61,8 @@ Dependencies keep their own licences. Their terms are not affected by this file.
 | FreeType 2.14.3 | FreeType Licence, chosen over GPLv2 | glyph rasterisation, in `lenore-text` |
 | HarfBuzz 14.3.0 | "Old MIT", as its `COPYING` calls it | text shaping, in `lenore-text` |
 | bc7enc, Richard Geldreich, Jr. | MIT or public domain | BC7 encoding, vendored in `lenore-ktx` |
+| meshoptimizer 1.3 | MIT, © 2016–2026 Arseny Kapoulkine | mesh simplification for levels of detail, in `lenore-gltf` |
+| AMD FidelityFX SDK v1.1.4 | MIT, © Advanced Micro Devices, Inc. | FSR 3.1 upscaling, in `lenore-fsr`, built only with `-Dfsr` |
 
 vulkan-zig and zmath are fetched from forks under `lenore-engine`, each one
 commit over the upstream revision it pins, which builds it on Zig 0.17.0;
@@ -75,3 +89,7 @@ Bend Studio screen-space shadows: Copyright 2023 Sony Interactive Entertainment.
 are ports to Slang with Lenore resource bindings and bounded output writes.
 Licensed under Apache-2.0; see `LICENSE-APACHE-2.0`. The host dispatch builder
 in `lenore-scene` carries the same notice and licence in that module.
+
+Sky and atmosphere: Copyright (c) 2020 Epic Games, Inc., UnrealEngineSkyAtmosphere,
+MIT. `assets/shaders/include/atmosphere.slang` and the host side in `lenore-scene`
+are ports of it, and each carries the licence text.

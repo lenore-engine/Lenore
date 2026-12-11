@@ -6,7 +6,7 @@ const testing = std.testing;
 test "bytes cross in the order sent, wake the reader, and stop at the limit" {
     var threaded: std.Io.Threaded = .init_single_threaded;
     const io = threaded.io();
-    var pipe: lenore.Pipe = .{ .limit = 6 };
+    var pipe: lenore.link.Pipe = .{ .limit = 6 };
     defer pipe.deinit(testing.allocator);
     var event: std.Io.Event = .unset;
     pipe.wake = &event;
@@ -29,7 +29,7 @@ test "bytes cross in the order sent, wake the reader, and stop at the limit" {
 test "an empty send is a sent message and wakes nobody" {
     var threaded: std.Io.Threaded = .init_single_threaded;
     const io = threaded.io();
-    var pipe: lenore.Pipe = .{ .limit = 0 };
+    var pipe: lenore.link.Pipe = .{ .limit = 0 };
     defer pipe.deinit(testing.allocator);
     var event: std.Io.Event = .unset;
     pipe.wake = &event;

@@ -374,7 +374,7 @@ const Walker = struct {
         self: *Walker,
         engine: *lenore.Engine,
         stats: lenore.Engine.Stats,
-        report: lenore.FpsCounter.Report,
+        report: lenore.time.FpsCounter.Report,
     ) void {
         const phases = stats.phases;
         // The target extent belongs beside the rate. A compositor decides what a
@@ -445,7 +445,7 @@ fn repeatable(physical: platform.PhysicalKey) bool {
 }
 
 fn milliseconds(nanoseconds: u64) f64 {
-    return lenore.seconds(nanoseconds) * 1000.0;
+    return lenore.time.seconds(nanoseconds) * 1000.0;
 }
 
 pub fn main(process: std.process.Init.Minimal) !void {

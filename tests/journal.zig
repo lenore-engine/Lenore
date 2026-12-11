@@ -3,7 +3,7 @@ const lenore = @import("lenore");
 
 const testing = std.testing;
 
-const Journal = lenore.Journal;
+const Journal = lenore.journal.Journal;
 
 test "lines come back as they were recorded" {
     var journal: Journal = .{};
@@ -24,7 +24,7 @@ test "a journal written and parsed is the same journal" {
     // Two spaces inside the command survive, since the line is kept as written.
     try journal.record(testing.allocator, 0, "1 2 3 /fill ~ ~ ~  ~1 ~1 ~1 sand");
     try journal.record(testing.allocator, 40, "-5 0 4 /world cave");
-    const run: lenore.JournalRun = .{ .ticks = 97, .fingerprint = 0x00ab_cdef_0123_4567 };
+    const run: lenore.journal.Run = .{ .ticks = 97, .fingerprint = 0x00ab_cdef_0123_4567 };
 
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
@@ -60,7 +60,7 @@ test "a field holding a line break is refused" {
     defer journal.deinit(testing.allocator);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    const run: lenore.JournalRun = .{ .ticks = 0, .fingerprint = 0 };
+    const run: lenore.journal.Run = .{ .ticks = 0, .fingerprint = 0 };
 
     try testing.expectError(error.LineBreak, journal.write(&out.writer, "a\nb", "flat", run));
     try testing.expectError(error.LineBreak, journal.write(&out.writer, "test journal", "fl\nat", run));

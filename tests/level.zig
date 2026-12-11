@@ -11,7 +11,7 @@ const testing = std.testing;
 // point of it happening there.
 test "a directional lightmap must match the irradiance extent" {
     var level = lenore.Level.empty(testing.allocator);
-    const deps: lenore.LevelDeps = undefined;
+    const deps: lenore.level.Deps = undefined;
     try testing.expectError(error.LightmapExtentMismatch, level.uploadLightmap(
         deps,
         .{ "irradiance", "direction" },
@@ -52,7 +52,7 @@ test "a model with no materials is refused before the device is reached" {
 
     // Every dependency is undefined on purpose: the refusal precedes the clock,
     // the context and the caches, and that ordering is what is under test.
-    const deps: lenore.LevelDeps = undefined;
+    const deps: lenore.level.Deps = undefined;
     try testing.expectError(error.NoMaterials, lenore.Level.init(
         testing.allocator,
         deps,
@@ -100,7 +100,7 @@ test "a prop that animates is refused before the device is reached" {
 
     // As above: every dependency is undefined, and reaching any of them would
     // be the failure.
-    const deps: lenore.LevelDeps = undefined;
+    const deps: lenore.level.Deps = undefined;
     try testing.expectError(error.PropNotRigid, lenore.Level.init(
         testing.allocator,
         deps,

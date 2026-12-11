@@ -248,11 +248,22 @@ const DecodeQueue = struct {
         return windowWouldExceed(self.len, self.charged, size);
     }
 
+    // The decode inside the task gets `Io.failing`, not the pool. zignal splits
+    // one image into bands on the `Io` it is given (progressive JPEG, baseline
+    // JPEG with restart markers, and pixel conversion in `Image.convertInto`).
+    // Here the pool is already full of whole images, so bands only add hand-off
+    // work: measured with `validation_app` in ReleaseFast on 40 images of 211
+    // Mpix, bands cost 0.40 s more process CPU per load for no wall-time gain
+    // outside the run-to-run spread. On `Io.failing` every band runs inline on
+    // this thread (std/Io.zig, `noGroupAsync` sets no group token, so
+    // `Group.await` returns without calling the implementation). One image is
+    // then one thread's work, which is what keeps `Report.decode_ns` a sum of CPU
+    // time.
     fn spawn(self: *DecodeQueue, allocator: Allocator, index: usize, bytes: []const u8, size: u64) void {
         self.ring[(self.head + self.len) % self.ring.len] = .{
             .index = index,
             .charged = size,
-            .future = self.io.async(decodeSource, .{ self.io, allocator, self.clock, bytes }),
+            .future = self.io.async(decodeSource, .{ std.Io.failing, allocator, self.clock, bytes }),
         };
         self.len += 1;
         self.charged += size;

@@ -57,7 +57,7 @@ fn pointer(x: f32, y: f32, action: platform.KeyAction) platform.Event {
 
 test "a window event reaches the widget under it, and one the UI cannot name does not" {
     var slots: Slots = .{};
-    var host: lenore.UiHost = undefined;
+    var host: lenore.ui.Host = undefined;
     try host.init(testing.allocator, .{}, slots.storage(0), window, image);
     defer host.deinit(testing.allocator);
 
@@ -86,7 +86,7 @@ test "a window event reaches the widget under it, and one the UI cannot name doe
 
 test "the frame writes the slot it was handed" {
     var slots: Slots = .{};
-    var host: lenore.UiHost = undefined;
+    var host: lenore.ui.Host = undefined;
     try host.init(testing.allocator, .{}, slots.storage(0), window, image);
     defer host.deinit(testing.allocator);
 
@@ -112,13 +112,13 @@ test "the frame writes the slot it was handed" {
 
 test "a frame the caller failed in does not refuse the next one" {
     var slots: Slots = .{};
-    var host: lenore.UiHost = undefined;
+    var host: lenore.ui.Host = undefined;
     try host.init(testing.allocator, .{}, slots.storage(0), window, image);
     defer host.deinit(testing.allocator);
 
     // A capacity of one region, reached by the second: the failure a driver
     // meets when its UI outgrows what the engine was built with.
-    var small: lenore.UiHost = undefined;
+    var small: lenore.ui.Host = undefined;
     try small.init(testing.allocator, .{ .regions = 1 }, slots.storage(0), window, image);
     defer small.deinit(testing.allocator);
 
@@ -142,7 +142,7 @@ test "a frame the caller failed in does not refuse the next one" {
 
 test "a typed chunk reaches a focused widget with its bytes intact" {
     var slots: Slots = .{};
-    var host: lenore.UiHost = undefined;
+    var host: lenore.ui.Host = undefined;
     try host.init(testing.allocator, .{}, slots.storage(0), window, image);
     defer host.deinit(testing.allocator);
 

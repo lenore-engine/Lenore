@@ -450,7 +450,7 @@ const Harness = struct {
         };
         if (self.motion_reported) return;
 
-        const since = lenore.seconds(time.elapsed_ns - start.elapsed);
+        const since = lenore.time.seconds(time.elapsed_ns - start.elapsed);
         if (since <= self.motion_span * 0.25) return;
 
         const moved = matrixDrift(level.world.plan.matrices[probe], start.matrix);
@@ -481,7 +481,7 @@ const Harness = struct {
         };
         if (self.weight_reported) return;
 
-        const since = lenore.seconds(time.elapsed_ns - start.elapsed);
+        const since = lenore.time.seconds(time.elapsed_ns - start.elapsed);
         if (since <= self.weight_span * 0.25) return;
 
         var moved: f32 = 0;
@@ -570,7 +570,7 @@ pub fn main(process: std.process.Init.Minimal) !void {
     // Before the first read, so the parse phase is measured from a boundary
     // that no work has crossed.
     const clock: platform.Clock = .init(io);
-    var timer: lenore.PhaseTimer = .begin(clock);
+    var timer: lenore.time.PhaseTimer = .begin(clock);
 
     // initAllocator because on Windows there is no other. It outlives the
     // Arguments below, whose paths point into it.
@@ -662,14 +662,14 @@ pub fn main(process: std.process.Init.Minimal) !void {
     log.info(
         "load: parse {d:.3} s, verify {d:.3} s, device {d:.3} s, upload {d:.3} s, world {d:.3} s, environment {d:.3} s, prepare {d:.3} s, total {d:.3} s",
         .{
-            lenore.seconds(parse_ns),
-            lenore.seconds(verify_ns),
-            lenore.seconds(device_ns),
-            lenore.seconds(level.timings.upload_ns),
-            lenore.seconds(level.timings.world_ns),
-            lenore.seconds(level.timings.environment_ns),
-            lenore.seconds(prepare_ns),
-            lenore.seconds(timer.total()),
+            lenore.time.seconds(parse_ns),
+            lenore.time.seconds(verify_ns),
+            lenore.time.seconds(device_ns),
+            lenore.time.seconds(level.timings.upload_ns),
+            lenore.time.seconds(level.timings.world_ns),
+            lenore.time.seconds(level.timings.environment_ns),
+            lenore.time.seconds(prepare_ns),
+            lenore.time.seconds(timer.total()),
         },
     );
     log.info("staging: {d} block(s), {d} bytes resident, {d} stall(s)", .{
@@ -708,7 +708,7 @@ fn resolveLights(
     asset_lights: bool,
     out: *[gpu.uniforms.max_lights]gpu.uniforms.Light,
 ) ![]const gpu.uniforms.Light {
-    if (asset_lights and model.lights.len > 0) return lenore.packDocumentLights(model.lights, out);
+    if (asset_lights and model.lights.len > 0) return lenore.translate.packDocumentLights(model.lights, out);
 
     // Through the same constructor an asset's light takes, so the direction is
     // unit by the same code rather than by the constant being written
@@ -1517,8 +1517,8 @@ fn reportPlan(
 fn reportDecode(level: *lenore.Level) void {
     const report = &level.image_report;
     const megapixels = @as(f64, @floatFromInt(report.pixels)) / 1e6;
-    const cpu = lenore.seconds(report.decode_ns);
-    const wall = lenore.seconds(report.wall_ns);
+    const cpu = lenore.time.seconds(report.decode_ns);
+    const wall = lenore.time.seconds(report.wall_ns);
 
     for (report.records, 0..) |record, index| {
         if (record.decodes == 0) continue;
@@ -1548,7 +1548,7 @@ fn reportDecode(level: *lenore.Level) void {
     });
     log.info("decode: window peaked at {d:.1} MB of {d:.1} MB", .{
         @as(f64, @floatFromInt(report.peak_window_bytes)) / (1 << 20),
-        @as(f64, @floatFromInt(lenore.decode_window_bytes)) / (1 << 20),
+        @as(f64, @floatFromInt(lenore.images.decode_window_bytes)) / (1 << 20),
     });
 
     // Wall, not the pool's summed CPU: the question is how much of the phase
@@ -1556,7 +1556,7 @@ fn reportDecode(level: *lenore.Level) void {
     // in as soon as more than one thread decodes.
     log.info("load: decoding is {d:.3} s of the {d:.3} s upload phase", .{
         wall,
-        lenore.seconds(level.timings.upload_ns),
+        lenore.time.seconds(level.timings.upload_ns),
     });
 
     // The property the image-first order exists for. It is not a statement
