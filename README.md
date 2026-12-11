@@ -4,6 +4,10 @@ On an integrated GPU the processor and the graphics core are one chip. They shar
 
 Linux on Wayland is the one platform for now.
 
+![A Schwarzschild black hole with its accretion disk, rendered by the blackhole example](docs/blackhole.webp)
+
+*[`examples/blackhole`](examples/blackhole/main.zig): light bent around a Schwarzschild black hole, integrated per pixel in one fullscreen draw, 160 steps a ray, with the engine's bloom and tone mapping after it. 43 fps at 2561×1601 on the Radeon 780M, an integrated GPU.*
+
 This repository is the engine and the umbrella over its modules. Each module is a repository of its own and builds and tests from its own directory. What that buys is covered [below](#modules-as-a-build-fact).
 
 ---
