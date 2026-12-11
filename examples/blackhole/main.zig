@@ -19,77 +19,32 @@ const log = std.log.scoped(.blackhole);
 // The shader reads no descriptor set, so recording it costs a pipeline bind, a
 // push and three vertices, and nothing the scene bound can be disturbed.
 
-// Usage: run-blackhole [--tier=NAME] [--spin=-1|1]
-
-const usage =
-    \\usage: blackhole [--tier=interactive|standard|refined|still] [--spin=-1|1]
-    \\
-    \\  1..4          switch tier while running
-    \\  left drag     orbit; release to throw
-    \\  mouse wheel   smooth optical zoom toward the centre
-    \\  r             reverse the disk
-    \\  c             doppler colour on / off
-    \\  - / =         exposure down / up
-    \\  t / o         disk thickness / opacity
-    \\  d             cycle the debug picture
-    \\  escape        quit
+const help =
+    \\F1            settings
+    \\F3            debug page
+    \\left drag     orbit; release to throw
+    \\mouse wheel   smooth optical zoom toward the centre
+    \\escape        quit
 ;
 
-// What the integration is allowed to spend, and the only thing that separates
-// one tier from the next.
+// What the integration may spend: a budget of steps and the turn per step that
+// spends it. The two are not independent, since a finer turn wants more steps
+// to reach the same distance.
 //
-// The two numbers are not independent: the step count is a budget and the turn
-// per step is what spends it, so a finer turn wants more steps to reach the
-// same distance. The pairs below are chosen together.
-//
-// No frame time is claimed for any of them. What each costs on a given device
-// is what running it reports, and the tier names say what they are for rather
-// than what they achieve.
-const Tier = struct {
-    name: []const u8,
-    max_steps: u32,
-    max_turn: f32,
+// Every step turns through at most `max_turn`, so winding once costs at least
+// 2*pi/max_turn steps: 3.3 windings for this pair. That is a ceiling, not the
+// reach: steps inside the disk are cut to a fraction of its thickness, turn
+// through far less, and come out of the same budget. More steps change only
+// the rays that run out of them, which the `ending` debug picture draws blue.
+const max_steps: u32 = 160;
+const max_turn: f32 = 0.131;
+const windings: f32 = @as(f32, @floatFromInt(max_steps)) * max_turn / std.math.tau;
 
-    // A ceiling on how far a ray can wind, not the reach it has.
-    //
-    // Every step turns through at most `max_turn`, so winding once costs at
-    // least 2*pi/max_turn steps. It is only a ceiling because the steps taken
-    // inside the disk are cut to a fraction of its thickness and turn through
-    // far less than that, and they come out of the same budget: a ray crossing
-    // the disk at a shallow angle spends most of its steps there and winds less
-    // than this says. The photon ring is where the difference shows.
-    fn windings(self: Tier) f32 {
-        return @as(f32, @floatFromInt(self.max_steps)) * self.max_turn / std.math.tau;
-    }
-};
-
-// The budgets differ in reach and not only in accuracy, which the first set of
-// these did not: at 96/0.14, 320/0.045, 1200/0.012 and 6000/0.003 every tier
-// came out between 2.1 and 2.9 windings, so no tier let a ray wind far enough
-// to close the photon ring and the four differed in step size alone. The
-// program printed that itself through `windings`.
-const tiers = [_]Tier{
-    // A ceiling of three windings, and in practice about one once the disk has
-    // taken its share. Enough to bend a ray and carry it through the medium
-    // twice, which is the disk's own lensed image over and under the shadow.
-    .{ .name = "interactive", .max_steps = 160, .max_turn = 0.131 },
-    // Six and a half. The ring appears here, and the step is still coarse
-    // enough that its inner edge is where the integration error shows first.
-    .{ .name = "standard", .max_steps = 640, .max_turn = 0.065 },
-    // Twelve, at a step twice as fine as the tier above.
-    .{ .name = "refined", .max_steps = 2400, .max_turn = 0.031 },
-    // Twenty-four, and fine. For a still: the budget is past where more of it
-    // moves the picture, and what it buys is that nothing in the frame is
-    // limited by it.
-    .{ .name = "still", .max_steps = 12000, .max_turn = 0.0126 },
-};
-
-const default_tier = 1;
-
-// What each debug picture answers, in the order `d` cycles them. Named here so
-// the log says which one is on rather than a number.
-const debugNames = [_][]const u8{
-    "render",
+// The debug pictures, in the order the shader numbers them: the panel's names
+// and what the debug page says each one answers.
+const debug_names = [_][]const u8{ "render", "ending", "medium", "budget" };
+const debug_meanings = [debug_names.len][]const u8{
+    "the render",
     "ending: red captured, green escaped, blue out of budget",
     "samples taken inside the medium, against 64",
     "budget spent",
@@ -293,33 +248,39 @@ const max_fov_y: f32 = std.math.pi / 2.0;
 const zoom_response: f32 = 12;
 const zoom_snap: f32 = 1e-4;
 
+// Where the unshifted peak of the disk lands, in the units the tone operator
+// renders one as white, before the panel's stops. Below the bloom threshold
+// (`gpu.bloom.Settings`: one, full contribution at three), so what glows is
+// the approaching edge, which the Doppler shift brightens, and not the disk
+// as a whole.
+const default_exposure: f32 = 0.55;
+
+// The panel's ranges. Exposure is in stops around `default_exposure`, because
+// what the eye compares is a ratio and a linear slider would spend its length
+// on the bright end.
+const exposure_range: imui.SliderRange = .{ .min = -4, .max = 4, .step = 0.1 };
+const thickness_range: imui.SliderRange = .{ .min = 0.005, .max = 0.12, .step = 0.005 };
+const opacity_range: imui.SliderRange = .{ .min = 0, .max = 6, .step = 0.05 };
+
+const interface_font_points = 15;
+
 const Driver = struct {
     pub const hooks: lenore.Hooks(Driver) = .{
+        .ui_regions = onUiRegions,
         .event = onEvent,
         .update = onUpdate,
         .record = onRecord,
+        .ui_draw = onUiDraw,
     };
 
     effect: *const Effect,
-    tier: usize = default_tier,
-    spin: f32 = 1,
     orbit: lenore.OrbitCamera = .{},
 
     // Half-height of the requested projection at unit depth. Null means the
     // camera has reached it and no zoom work remains.
     zoom_target: ?f32 = null,
 
-    // Where the unshifted peak of the disk lands, in the units the tone
-    // operator renders one as white. Above one by design: the bloom chain
-    // thresholds at one and reaches full contribution at three, so a disk whose
-    // peak sits at one contributes almost nothing to the glow, and the beamed
-    // edge is what should be carrying it.
-    // Set so the beamed edge clips and the rest of the disk grades. The two
-    // edges differ by about twenty-five times at the profile's peak, which is
-    // the Doppler shift and is correct, so no exposure renders both ends inside
-    // the operator's range: this one puts the receding side low and lets the
-    // approaching side carry the glow.
-    exposure: f32 = 0.55,
+    exposure_stops: f32 = 0,
     star_intensity: f32 = 1.6,
 
     // How far the temperature swings. A fifth, because the band response is
@@ -327,14 +288,14 @@ const Driver = struct {
     // in brightness, and more would be noise rather than structure.
     turbulence: f32 = 0.2,
 
-    // The medium's own two numbers, on keys because they are what a run is for.
     thickness: f32 = disk_thickness,
     opacity: f32 = disk_opacity,
+    reversed: bool = false,
 
     // Whether the palette follows the shifted temperature. On, because the
     // colour split across the inner edge is the physical statement; off is the
-    // authored look, kept on a key because the two are worth comparing side by
-    // side and the difference is the whole point of the control.
+    // authored look, kept on the panel because the two are worth comparing
+    // side by side.
     doppler_colour: bool = true,
 
     // Accumulated from the frame deltas rather than read from the clock. The
@@ -343,70 +304,45 @@ const Driver = struct {
     // disk turns at.
     elapsed: f32 = 0,
 
-    // Which picture the fragment stage returns. Zero is the render.
-    debug: u32 = 0,
+    // Which picture the fragment stage returns, an index into `debug_names`.
+    debug: usize = 0,
 
-    // The last window this reported. The report's own numbers are not an
-    // identity, since two windows can measure the same duration.
-    reported_windows: u64 = 0,
+    panel: lenore.debug.Panel,
+    page_open: bool = false,
+    // Null where the system's monospace face did not open; the page then uses
+    // the interface font. Opened once at the starting output's scale, as the
+    // interface font is: `Fonts` never reclaims a face, so reopening on every
+    // scale change spends the face budget.
+    debug_font: ?lenore.FontId,
+    machine: lenore.debug.Machine,
 
-    pub fn onEvent(self: *Driver, engine: *lenore.Engine, event: platform.Event, _: bool) !void {
+    fn exposure(self: *const Driver) f32 {
+        return default_exposure * std.math.exp2(self.exposure_stops);
+    }
+
+    fn spin(self: *const Driver) f32 {
+        return if (self.reversed) -1 else 1;
+    }
+
+    pub fn onUiRegions(self: *Driver, engine: *lenore.Engine, _: *lenore.Level, ui: *imui.WidgetContext) !void {
+        try self.panel.regions(engine, ui, settings, self);
+    }
+
+    pub fn onEvent(self: *Driver, engine: *lenore.Engine, event: platform.Event, ui_consumed: bool) !void {
+        // After the UI's answer, so an escape that releases a focused control
+        // does not also quit.
+        if (ui_consumed) return;
         switch (event.payload) {
             .scroll => |scroll| if (scroll.line_delta[1] != 0)
                 self.queueZoom(engine, scroll.line_delta[1]),
-            .key => |key| switch (key.action) {
-                // A repeat changes only continuous controls. Toggles act once
-                // per physical press instead of flickering at the repeat rate.
-                .press => self.applyKey(engine, key.physical),
-                .repeat => switch (key.physical) {
-                    .equal, .minus => self.applyKey(engine, key.physical),
-                    else => {},
-                },
-                .release => {},
+            .key => |key| if (key.action == .press) switch (key.physical) {
+                .escape => engine.requestExit(),
+                .f1 => self.panel.toggle(),
+                .f3 => self.page_open = !self.page_open,
+                else => {},
             },
             else => {},
         }
-    }
-
-    fn applyKey(self: *Driver, engine: *lenore.Engine, key: platform.PhysicalKey) void {
-        switch (key) {
-            .digit_1, .digit_2, .digit_3, .digit_4 => {
-                self.tier = @backingInt(key) - @backingInt(platform.PhysicalKey.digit_1);
-                const chosen = tiers[self.tier];
-                log.info("tier {s}: {d} steps at {d:.3} rad, {d:.1} windings of budget", .{
-                    chosen.name, chosen.max_steps, chosen.max_turn, chosen.windings(),
-                });
-            },
-            .equal => self.setExposure(self.exposure * 1.15),
-            .minus => self.setExposure(self.exposure / 1.15),
-            .t => {
-                self.thickness = if (self.thickness > 0.09) 0.02 else self.thickness * 1.6;
-                log.info("disk half thickness {d:.3} of the radius", .{self.thickness});
-            },
-            .o => {
-                self.opacity = if (self.opacity > 4.0) 0.0 else @max(self.opacity * 2.0, 0.15);
-                log.info("disk opacity {d:.2}", .{self.opacity});
-            },
-            .d => {
-                self.debug = (self.debug + 1) % 4;
-                log.info("debug {d}: {s}", .{ self.debug, debugNames[self.debug] });
-            },
-            .r => {
-                self.spin = -self.spin;
-                log.info("disk reversed: spin {d}", .{self.spin});
-            },
-            .c => {
-                self.doppler_colour = !self.doppler_colour;
-                log.info("doppler colour {s}", .{if (self.doppler_colour) "on" else "off"});
-            },
-            .escape => engine.requestExit(),
-            else => {},
-        }
-    }
-
-    fn setExposure(self: *Driver, value: f32) void {
-        self.exposure = std.math.clamp(value, 0.05, 64);
-        log.info("exposure {d:.2}: the disk's peak against the operator's white", .{self.exposure});
     }
 
     fn queueZoom(self: *Driver, engine: *lenore.Engine, wheel_delta: f32) void {
@@ -456,7 +392,6 @@ const Driver = struct {
         const ratio = engine.aspect();
         const basis = try engine.camera.rayBasis(ratio);
         const eye = engine.camera.placement().position;
-        const chosen = tiers[self.tier];
 
         // Through the same conversion the engine's own camera block goes
         // through, and not around it.
@@ -482,20 +417,20 @@ const Driver = struct {
             .ray_up = framebuffer.ray_up,
             .ray_front = framebuffer.ray_front,
             .eye = .{ eye[0], eye[1], eye[2], 1 },
-            .max_steps = chosen.max_steps,
-            .max_turn = chosen.max_turn,
+            .max_steps = max_steps,
+            .max_turn = max_turn,
             .disk_inner = disk_inner,
             .disk_outer = disk_outer,
             .disk_temperature = disk_temperature,
-            .disk_spin = self.spin,
+            .disk_spin = self.spin(),
             .doppler_colour = @intFromBool(self.doppler_colour),
-            .exposure = self.exposure,
+            .exposure = self.exposure(),
             .star_intensity = self.star_intensity,
             .time = self.elapsed,
             .turbulence = self.turbulence,
             .disk_thickness = self.thickness,
             .disk_opacity = self.opacity,
-            .debug = self.debug,
+            .debug = @intCast(self.debug),
         });
     }
 
@@ -509,29 +444,67 @@ const Driver = struct {
         // after a stall.
         self.elapsed += time.delta;
         self.advanceZoom(engine, time.delta);
+    }
 
-        // Reported per closed window rather than per frame, and only when the
-        // window is one this has not seen: the report's own numbers are not an
-        // identity, since two windows can measure the same duration.
-        const stats = engine.stats();
-        if (stats.closed_windows == self.reported_windows) return;
-        self.reported_windows = stats.closed_windows;
-
-        const report = stats.fps orelse return;
-        // The chain's own counter, not the setting: what a look asked for and
-        // what was recorded are two different things, and this is the one that
-        // can be read from outside a frame. A glow that is not there is either
-        // a chain that never ran or a disk under the threshold, and these two
-        // numbers separate them.
-        log.info("{s}: {d:.1} fps, exposure {d:.2}, {d} bloom chains over {d} levels", .{
-            tiers[self.tier].name,
-            report.fps,
-            self.exposure,
-            (try engine.referenceRenderer()).bloomChains(),
-            (try engine.referenceRenderer()).bloomLevels(),
-        });
+    pub fn onUiDraw(self: *Driver, engine: *lenore.Engine, _: *lenore.Level, ui: *imui.WidgetContext) !void {
+        const font = self.debug_font orelse engine.interface_font;
+        if (self.page_open and font != null) {
+            var page: lenore.debug.Page = .begin(engine, ui, font.?, .{ .right_top = self.panel.bottom() });
+            try page.engineSections(&self.machine);
+            const renderer = try engine.referenceRenderer();
+            const readout: Readout = .{
+                .driver = self,
+                .camera = &engine.camera,
+                .bloom_chains = renderer.bloomChains(),
+                .bloom_levels = renderer.bloomLevels(),
+            };
+            try page.show(.right, lenore.debug.colours.orange, diskSection, &readout);
+        }
+        try self.panel.draw(engine, ui, settings, self);
     }
 };
+
+// The panel's rows, written once and walked by each of its passes.
+fn settings(rows: *lenore.debug.PanelRows, driver: *Driver) !void {
+    try rows.heading("Disk");
+    _ = try rows.slider("Half thickness, r", &driver.thickness, thickness_range, "{d:.3}");
+    _ = try rows.slider("Opacity", &driver.opacity, opacity_range, "{d:.2}");
+    _ = try rows.checkbox("Reversed", &driver.reversed);
+    try rows.heading("Picture");
+    _ = try rows.slider("Exposure, stops", &driver.exposure_stops, exposure_range, "{d:.1}");
+    _ = try rows.checkbox("Doppler colour", &driver.doppler_colour);
+    _ = try rows.choice("Debug", &debug_names, &driver.debug);
+}
+
+// What the debug page's disk section reads.
+const Readout = struct {
+    driver: *const Driver,
+    camera: *const @FieldType(lenore.Engine, "camera"),
+    // The chain's own counters, not the setting: what a look asked for and
+    // what was recorded are two different things. A glow that is not there is
+    // either a chain that never ran or a disk under the threshold, and these
+    // two numbers separate them.
+    bloom_chains: u64,
+    bloom_levels: u32,
+};
+
+fn diskSection(section: *lenore.debug.Section, readout: *const Readout) void {
+    const driver = readout.driver;
+    section.line().point("Eye", readout.camera.placement().position);
+    const view = section.line();
+    switch (readout.camera.projection) {
+        .perspective => |perspective| view.field("FOV", "{d:.2} deg", .{std.math.radiansToDegrees(perspective.fov_y)}),
+        .orthographic => view.field("FOV", "orthographic", .{}),
+    }
+    section.line().field("Budget", "{d} steps at {d:.3} rad, {d:.1} windings", .{ max_steps, max_turn, windings });
+    const disk = section.line();
+    disk.field("Disk", "r {d}..{d}", .{ disk_inner, disk_outer });
+    disk.field("Spin", "{d}", .{driver.spin()});
+    const picture = section.line();
+    picture.field("Exposure", "x{d:.2}", .{driver.exposure()});
+    picture.field("Bloom", "{d} chains over {d} levels", .{ readout.bloom_chains, readout.bloom_levels });
+    section.line().field("Picture", "{s}", .{debug_meanings[driver.debug]});
+}
 
 // A direction in the four lanes the shader's vector field has. The last one is
 // the alignment's padding and is read by nothing.
@@ -539,46 +512,14 @@ fn lane(direction: [3]f32) [4]f32 {
     return .{ direction[0], direction[1], direction[2], 0 };
 }
 
-fn tierByName(name: []const u8) ?usize {
-    for (tiers, 0..) |tier, index| {
-        if (std.mem.eql(u8, tier.name, name)) return index;
-    }
-    return null;
-}
-
 const checking = @import("builtin").mode.runtimeSafety();
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 
-pub fn main(process: std.process.Init.Minimal) !void {
+pub fn main() !void {
     const gpa = if (checking) debug_allocator.allocator() else std.heap.smp_allocator;
     defer if (checking) {
         _ = debug_allocator.deinit();
     };
-
-    var tier: usize = default_tier;
-    var spin: f32 = 1;
-    {
-        // initAllocator because on Windows there is no other. Nothing outlives
-        // the block: what the parse keeps is a tier index and a sign.
-        var iterator: std.process.Args.Iterator = try .initAllocator(process.args, gpa);
-        defer iterator.deinit();
-        _ = iterator.skip();
-        while (iterator.next()) |argument| {
-            if (std.mem.startsWith(u8, argument, "--tier=")) {
-                tier = tierByName(argument["--tier=".len..]) orelse {
-                    log.err("{s}", .{usage});
-                    return error.UnknownTier;
-                };
-            } else if (std.mem.eql(u8, argument, "--spin=-1")) {
-                spin = -1;
-            } else if (std.mem.eql(u8, argument, "--spin=1")) {
-                spin = 1;
-            } else {
-                log.err("{s}", .{usage});
-                return error.UnknownArgument;
-            }
-        }
-    }
 
     var engine: lenore.Engine = undefined;
     try engine.init(gpa, .{
@@ -588,6 +529,11 @@ pub fn main(process: std.process.Init.Minimal) !void {
         .frame_capacity = .{ .instances = 0, .joints = 0 },
         .morph_capacity = .{ .meshes = 0, .weights = 0 },
         .material_capacity = 0,
+        .interface_font = .{ .points = interface_font_points },
+        // 4096 quads, at four vertices and six indices each. The debug page
+        // draws every glyph twice, its shadow and its ink, and with the panel
+        // open the two do not fit in the pass's default of 2048.
+        .ui_capacity = .{ .vertices = 4 * 4096, .indices = 6 * 4096 },
     });
     defer engine.deinit();
 
@@ -607,13 +553,13 @@ pub fn main(process: std.process.Init.Minimal) !void {
     // `run` has drained by the time this runs, however it returned.
     defer effect.deinit();
 
-    var driver: Driver = .{ .effect = &effect, .tier = tier, .spin = spin };
-    log.info("{s}", .{usage});
-    log.info("tier {s}: {d} steps, {d:.1} windings of budget", .{
-        tiers[tier].name,
-        tiers[tier].max_steps,
-        tiers[tier].windings(),
-    });
+    var driver: Driver = .{
+        .effect = &effect,
+        .panel = .init(&engine, .right),
+        .debug_font = try lenore.debug.openFont(&engine, engine.io, engine.fontPixels(lenore.debug.font_points)),
+        .machine = .init(engine.context.properties),
+    };
+    log.info("{s}", .{help});
 
     // The orbit first, so a throw has moved the camera before the driver's own
     // update reads it.

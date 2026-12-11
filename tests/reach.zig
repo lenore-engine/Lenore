@@ -85,6 +85,33 @@ test "the device-facing surface is compiled" {
     _ = &lenore.debug.Page.begin;
     _ = &lenore.debug.Page.engineSections;
     _ = &lenore.debug.openFont;
+    _ = &lenore.debug.Panel.init;
+    _ = &panelRegions;
+    _ = &panelDraw;
+}
+
+// `Panel.regions` and `Panel.draw` are generic over the rows, and `_ = &` on a
+// generic function analyses no body. These instantiate them with every kind of
+// row.
+const PanelSettings = struct {
+    on: bool = false,
+    amount: f32 = 0,
+    picked: usize = 0,
+};
+
+fn panelRows(rows: *lenore.debug.PanelRows, settings: *PanelSettings) !void {
+    try rows.heading("heading");
+    _ = try rows.checkbox("checkbox", &settings.on);
+    _ = try rows.slider("slider", &settings.amount, .{ .min = 0, .max = 1, .step = 0.1 }, "{d:.1}");
+    _ = try rows.choice("choice", &.{ "one", "two" }, &settings.picked);
+}
+
+fn panelRegions(panel: *lenore.debug.Panel, engine: *lenore.Engine, ui: *imui.WidgetContext, settings: *PanelSettings) !void {
+    try panel.regions(engine, ui, panelRows, settings);
+}
+
+fn panelDraw(panel: *const lenore.debug.Panel, engine: *lenore.Engine, ui: *imui.WidgetContext, settings: *PanelSettings) !void {
+    try panel.draw(engine, ui, panelRows, settings);
 }
 
 test "the two-dimensional surface is compiled" {
