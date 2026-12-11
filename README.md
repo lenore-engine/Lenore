@@ -2,7 +2,7 @@
 
 On an integrated GPU the processor and the graphics core are one chip. They share one memory bus and one power budget, so a copy the CPU makes is bandwidth the GPU does not get, and a wakeup the CPU spends is heat the GPU cannot. Most engines are designed for a discrete card and scaled down to this case. Lenore starts from it. It is a Vulkan 1.3 engine in Zig 0.17, built for integrated GPUs first, with RADV on an RDNA3 iGPU as the reference target and energy as the first priority, ahead of peak frame rate.
 
-Linux on Wayland is the one platform for now.
+Linux on Wayland is the supported platform. A Win32 backend is in progress: on Windows the engine already draws, under validation, and plays audio through WASAPI.
 
 ![A Schwarzschild black hole with its accretion disk, rendered by the blackhole example](docs/blackhole.webp)
 
@@ -97,7 +97,7 @@ Capacities are declared up front. `frame_capacity` and `material_capacity` size 
 | [`lenore-gpu`](lenore-gpu) | everything that talks to Vulkan: device, swapchain, GPU resources, descriptor layouts, the renderer and its passes |
 | [`lenore-scene`](lenore-scene) | CPU-side scene state and the per-frame math over it: camera, transforms, culling, picking, shadow fit, light descriptions, exposure |
 | [`lenore-resources`](lenore-resources) | the neutral vocabulary two modules share without naming each other: interchange vertex, bounds, material description, sampler configuration, skeletons, clips, the 2D draw list |
-| [`lenore-platform`](lenore-platform) | window, input, clock and system font lookup, on native Wayland; no graphics API |
+| [`lenore-platform`](lenore-platform) | window, input, clock, audio output and system font lookup, on native Wayland, with Win32 in progress; no graphics API |
 | [`lenore-imui`](lenore-imui) | immediate-mode UI: regions, event routing, drawing into the `lenore-resources` draw list |
 | [`lenore-gltf`](lenore-gltf) | glTF 2.0 parsing into `lenore-resources` values; no device |
 | [`lenore-text`](lenore-text) | text shaping and glyph rasterisation over FreeType and HarfBuzz |
@@ -118,7 +118,7 @@ The engine itself (`src/`) owns composition and policy: the frame loop, pacing, 
 
 ## Quick start
 
-Needs Zig 0.17.1 and `slangc` on `PATH`; the shaders in `assets/shaders/` are written in Slang and compiled by the build. A program links `libwayland-client` and `libxkbcommon`, and opens `libvulkan.so.1` and `libfontconfig.so.1` when it starts, and `libpipewire-0.3.so.0` when it opens audio output. It needs a Vulkan 1.3 driver; without fontconfig it runs with no system font and no interface text.
+Needs Zig 0.17.1 and `slangc` on `PATH`; the shaders in `assets/shaders/` are written in Slang and compiled by the build. A program links `libwayland-client` and `libxkbcommon`, and opens `libvulkan.so.1` and `libfontconfig.so.1` when it starts, and `libpipewire-0.3.so.0` when it opens audio output. It needs a Vulkan 1.3 driver; without fontconfig it runs with no system font and no interface text. On Windows it opens `vulkan-1.dll` and links only system libraries.
 
 ```sh
 git clone --recursive <this repository>
@@ -143,7 +143,7 @@ The shipping configuration is `--release=fast`. To build without network, lay th
 | `ui_panel` | the overlay on the device, with no scene |
 | `ui_scene` | a widget panel over a model |
 | `ui_code_editor` | a text-editing area with shaping, scrolling and shortcuts |
-| `blackhole` | a fullscreen effect recorded inside the main pass |
+| `blackhole` | a fullscreen effect recorded inside the main pass, tuned from a settings panel |
 | `audio_tone` | `lenore-platform` alone: a 440 Hz tone rendered straight into the audio output's callback |
 | `audio_clips` | `lenore-audio`: one clip played as five panned voices through the mixer |
 | `corpus_walker` | a viewer over a directory of glTF assets |
@@ -166,6 +166,8 @@ Run any of them with `zig build run-<name>`. Those that take a file say so when 
 | `gpu_timing`, `metering` | per-pass timings and the frame's light |
 
 The cameras are components (`lenore.OrbitCamera`, `lenore.FlyCamera`) built on blocks a custom controller can use directly (`lenore.MouseLook`, `lenore.MoveKeys`).
+
+Debug tools are under `lenore.debug`, driven from an application's own UI hooks: a console, an overlay with a frame graph, a page of coloured text over the scene, a settings panel whose rows one `fill` function writes for both UI passes, a report of the machine, and `FrameLog`. `examples/blackhole` uses the panel and the page.
 
 ---
 
