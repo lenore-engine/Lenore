@@ -3,7 +3,16 @@
 // dispatches it when the sun moves and blits the mips after it; the transport
 // itself is `include/atmosphere.slang`.
 
+[[vk::binding(0, 0)]]
+Sampler2D transmittance_lut;
+
+[[vk::binding(1, 0)]]
+Sampler2D multiple_lut;
+
 #include "include/atmosphere.slang"
+
+[[vk::binding(2, 0)]]
+StructuredBuffer<Atmosphere> model;
 
 // Level zero's six faces as an array, written once per texel. The format is
 // stated rather than left to the image, so the device needs no support for

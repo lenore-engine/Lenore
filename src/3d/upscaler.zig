@@ -97,10 +97,11 @@ pub const State = if (fsr_available) struct {
     // takes the frame.
     //
     // The states are what the passes around it leave and expect, stated here
-    // beside the call rather than inferred: the main pass and the prepass hand
-    // colour and motion to the fragment stage and depth to fragment and
-    // compute (`gpu.main_pass.endBarriers`, `gpu.motion.endBarrier`); bloom,
-    // the meter and the post pass read the picture from fragment and compute.
+    // beside the call rather than inferred: the main pass hands colour,
+    // motion and coverage to the fragment stage and depth to fragment and
+    // compute (`gpu.main_pass.endBarriers`, `gpu.motion.endBarrier`,
+    // `gpu.reactive.endBarrier`); bloom, the meter and the post pass read the
+    // picture from fragment and compute.
     pub fn record(self: *@This(), commands: gpu.vk.CommandBuffer, renderer: *const gpu.Renderer, frame: Frame) !bool {
         const upscaler = self.upscaler orelse return false;
         const perspective = switch (frame.projection) {
@@ -130,6 +131,7 @@ pub const State = if (fsr_available) struct {
         const colour = input(images.colour, .{ .color_bit = true }, fragment_read);
         const depth = input(images.depth, .{ .depth_bit = true }, any_read);
         const motion = input(images.motion, .{ .color_bit = true }, fragment_read);
+        const reactive = input(images.reactive, .{ .color_bit = true }, fragment_read);
         const output: fsr.External = .{
             .image = images.resolved.image,
             .sampled_view = images.resolved.view,
@@ -147,6 +149,7 @@ pub const State = if (fsr_available) struct {
             .colour = &colour,
             .depth = &depth,
             .motion = &motion,
+            .reactive = &reactive,
             .output = &output,
         }, .{
             .render = render,

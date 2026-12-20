@@ -99,15 +99,24 @@ pub const FrameZeroOverhead = struct {
 // frames. The reference frame's sun cascades and local layers, and frame
 // zero's sun and overhead maps; the frame records the bakes, this says which.
 pub const Shadows = struct {
-    // Configuration from `Options`, fixed for the engine's life.
+    // Initial configuration from `Options`.
     cascade_widths: [scene.max_sun_cascades - 1]f32,
     cascade_count: u32,
+    cascade_bake: [scene.max_sun_cascades]scene.SunCascadeBakeMode,
+    app_casters_moved: bool = false,
 
     sun: ?Sun = null,
-    // Set when the maps no longer describe what the scene casts: a level was
-    // installed, or a setting the bake reads changed. Every cascade is baked
-    // again, one per frame, and nothing is faded across it.
+    // The last caster box and whether the caller supplied a fit since the
+    // frame last chose its view. Automatic refits reuse the box.
+    sun_box: ?res.Aabb = null,
+    sun_refitted: bool = false,
+    // Set on level reset, on a bias or normal offset edit, or when a shadow
+    // hook aborts recording. Cached cascades bake again one per frame
+    // and drop their fades. Every-frame cascades still bake in the next
+    // frame with shadows enabled, with no fade and outside the cached budget.
     dirty: bool = true,
+    bias_clamp_texels: f32 = (scene.SunShadowSettings{}).bias_clamp_texels,
+    normal_offset_texels: f32 = (scene.SunShadowSettings{}).normal_offset_texels,
     // What the previous frame decided, so the off-to-on edge is detectable. A
     // level or a look can change between any two frames.
     were_on: bool = false,
@@ -129,14 +138,17 @@ pub const Shadows = struct {
     frame_zero: FrameZeroShadow = .{},
     overhead: FrameZeroOverhead = .{},
 
-    pub fn init(cascade_widths: [scene.max_sun_cascades - 1]f32, cascade_count: u32) Shadows {
-        return .{ .cascade_widths = cascade_widths, .cascade_count = cascade_count };
+    pub fn init(cascade_widths: [scene.max_sun_cascades - 1]f32, cascade_count: u32, cascade_bake: [scene.max_sun_cascades]scene.SunCascadeBakeMode) Shadows {
+        return .{ .cascade_widths = cascade_widths, .cascade_count = cascade_count, .cascade_bake = cascade_bake };
     }
 
     // A level was installed or released: every fit described that level's
     // casters and lights. The counters and the configuration stay.
     pub fn reset(self: *Shadows) void {
         self.sun = null;
+        self.sun_box = null;
+        self.sun_refitted = false;
+        self.app_casters_moved = false;
         self.dirty = true;
         self.local_layer_count = 0;
         self.local_dirty = true;
@@ -155,6 +167,7 @@ pub const Shadows = struct {
         box: res.Aabb,
         view: scene.SunCascadeView,
     ) void {
+        self.sun_box = box;
         // The first directional light, so the index carried to the device and
         // the direction the fits were built from name the same entry rather
         // than two that agree by order.
@@ -166,6 +179,7 @@ pub const Shadows = struct {
             sun.cascades.refitView(box, towardLight(light), view, .{
                 .widths = self.cascade_widths,
                 .count = self.cascade_count,
+                .bake = self.cascade_bake,
                 .fine_size = renderer.shadowMapSize(),
                 .coarse_size = renderer.shadowCoarseMapSize(),
             }) catch |err| {
@@ -182,6 +196,39 @@ pub const Shadows = struct {
         self.sun = null;
     }
 
+    // Consumes the caller's refit for this frame. Check both the fitted and
+    // requested modes so a refit can switch into or out of every-frame baking.
+    pub fn takeSunRefitBox(self: *Shadows) ?res.Aabb {
+        const refitted = self.sun_refitted;
+        self.sun_refitted = false;
+        if (refitted) return null;
+        const box = self.sun_box orelse return null;
+        const count = if (self.sun) |*sun| count: {
+            for (sun.cascades.active()) |*cascade| {
+                if (cascade.bake == .every_frame) return box;
+            }
+            break :count sun.cascades.count;
+        } else if (self.cascade_count == 0) scene.max_sun_cascades else self.cascade_count;
+        for (self.cascade_bake[0..@min(count, scene.max_sun_cascades)]) |mode| {
+            if (mode == .every_frame) return box;
+        }
+        return null;
+    }
+
+    // Recording was abandoned after planning named layers that may never
+    // have been written. Keep the latest fits to bake, and withdraw every
+    // published layer while the renderer clears the arrays again.
+    pub fn abandonSunBake(self: *Shadows) void {
+        self.dirty = true;
+        if (self.sun == null) return;
+        const sun = &self.sun.?;
+        for (sun.cascades.cascades[0..sun.cascades.count]) |*cascade| {
+            cascade.target = cascade.target orelse cascade.shown;
+            cascade.shown = null;
+            cascade.previous = null;
+        }
+    }
+
     // Toward the fitted sun, from its entry in `lights`; null with no sun.
     pub fn sunToward(self: *const Shadows, lights: []const gpu.uniforms.Light) ?res.Vec3 {
         const sun = self.sun orelse return null;
@@ -190,18 +237,24 @@ pub const Shadows = struct {
 
     // The sun block for this frame: every cascade baked so far, nearest
     // first, each with its newer and older map and their lookup shifts toward
-    // the sun. A cascade not yet baked ends the list; no sun is `.off`.
-    pub fn sunBlock(self: *const Shadows, settings: scene.SunShadowSettings, lights: []const gpu.uniforms.Light) gpu.uniforms.SunShadow {
+    // the sun. Waiting cascades have no layer to sample; no sun is `.off`.
+    pub fn sunBlock(self: *const Shadows, settings: scene.SunShadowSettings, lights: []const gpu.uniforms.Light, frame: u64) gpu.uniforms.SunShadow {
         const sun = if (self.sun) |*sun| sun else return .off;
         const toward = towardLight(lights[sun.index]);
         var block = gpu.uniforms.SunShadow.off;
         block.strength = settings.clampedStrength();
         block.source_tangent = settings.sourceTangent();
+        block.least_filter_texels = settings.clampedLeastFilterTexels();
+        block.least_filter_taps = settings.clampedLeastFilterTaps();
+        block.temporal_spin = @intFromBool(settings.temporal_spin);
+        block.revector_texels = settings.clampedRevectorTexels();
+        block.frame = @truncate(frame);
         block.light = sun.index;
-        for (sun.cascades.active(), 0..) |*cascade, index| {
-            const shown = cascade.shown orelse break;
+        for (sun.cascades.active()) |*cascade| {
+            const shown = cascade.shown orelse continue;
+            const index = block.count;
             const previous = cascade.previous orelse shown;
-            const newer = shown.parallax(toward);
+            const newer: [2]f32 = if (cascade.bake == .every_frame) .{ 0, 0 } else shown.parallax(toward);
             const older: [2]f32 = if (cascade.previous) |fit| fit.parallax(toward) else .{ 0, 0 };
             block.view_projections[index] = gpu.mat4(shown.view_proj);
             block.previous_view_projections[index] = gpu.mat4(previous.view_proj);
@@ -213,53 +266,73 @@ pub const Shadows = struct {
             block.texels[index] = shown.texel_world_size / shown.lateral_span;
             block.normal_offsets[index] = settings.normalOffsetWorld(&shown);
             block.depth_ratios[index] = shown.depth_span / shown.lateral_span;
-            block.count = @intCast(index + 1);
+            block.count += 1;
         }
         return block;
     }
 
-    // The sun bake this frame records, if any. `candidate` is the cascade the
-    // plan ordered its casters for; it is baked if it waits for a bake, and no
-    // other cascade is this frame. The caller passes the frame's settings
-    // rather than a stored look, so the decision and the block the shader
-    // tests come from the same reading. Counts what it serves.
-    pub fn sunBake(
+    // The sun bakes the frame records. The frame chooses the cached candidate
+    // before ordering its caster runs; this decides whether it needs a bake
+    // and serves at most that one. Every-frame cascades each bake with all
+    // casters whenever shadows are on, outside the cached budget. The caller
+    // passes the frame's settings rather than a stored look, so the decision
+    // and the block the shader tests come from the same reading. Counts each
+    // bake it serves in either mode.
+    pub fn sunBakes(
         self: *Shadows,
         settings: scene.SunShadowSettings,
         casters_move: bool,
         candidate: ?u32,
-    ) ?gpu.renderer.SunBake {
+        bakes: *[scene.max_sun_cascades]gpu.renderer.SunBake,
+    ) []const gpu.renderer.SunBake {
+        const bias = settings.clampedBiasTexels();
+        if (self.bias_clamp_texels != bias or
+            @as(u32, @bitCast(self.normal_offset_texels)) != @as(u32, @bitCast(settings.normal_offset_texels)))
+        {
+            self.dirty = true;
+            self.bias_clamp_texels = bias;
+            self.normal_offset_texels = settings.normal_offset_texels;
+        }
         const request: ShadowBakeRequest = .{
             .shadows_on = settings.enabled and self.sun != null,
             .were_on = self.were_on,
             .map_stale = self.dirty,
-            .casters_move = casters_move,
+            .casters_move = casters_move or self.app_casters_moved,
         };
+        self.app_casters_moved = false;
         self.were_on = request.shadows_on;
-        if (!request.shadows_on) return null;
+        if (!request.shadows_on) return bakes[0..0];
         const sun = &self.sun.?;
-        // Anything but the sun's turn or the camera's walk changed what the
-        // maps hold, so every cascade is baked again and none fades.
         if (request.decide() == .rebake) sun.cascades.invalidate();
         self.dirty = false;
 
-        const index = candidate orelse return null;
-        const cascade = &sun.cascades.cascades[index];
-        const fit = cascade.target orelse return null;
-        const bake: gpu.renderer.SunBake = .{
-            .image = switch (cascade.image) {
-                .fine => .fine,
-                .coarse => .coarse,
-            },
-            .layer = cascade.bakeLayer(),
-            .view_projection = gpu.mat4(fit.view_proj),
-            .bias_clamp = settings.biasClampDepth(&fit),
-        };
-        const reason = cascade.reason;
-        _ = sun.cascades.serve(index);
-        self.cascade_bakes[index] += 1;
-        self.bake_reasons.getPtr(reason).* += 1;
-        return bake;
+        var count: usize = 0;
+        for (0..sun.cascades.count) |i| {
+            const index: u32 = @intCast(i);
+            const cascade = &sun.cascades.cascades[index];
+            const every_frame = cascade.bake == .every_frame;
+            if (!every_frame and candidate != index) continue;
+            const fit = cascade.target orelse (if (every_frame) cascade.shown else null) orelse continue;
+            bakes[count] = .{
+                .image = switch (cascade.image) {
+                    .fine => .fine,
+                    .coarse => .coarse,
+                },
+                .layer = cascade.bakeLayer(),
+                .pass = .{
+                    .cascade = @intCast(index),
+                    .view_projection = gpu.mat4(fit.view_proj),
+                    .bias_clamp = settings.biasClampDepth(&fit),
+                },
+                .all_casters = every_frame,
+            };
+            const reason = cascade.reason;
+            if (every_frame) sun.cascades.baked(index) else _ = sun.cascades.serve(index);
+            self.cascade_bakes[index] += 1;
+            self.bake_reasons.getPtr(reason).* += 1;
+            count += 1;
+        }
+        return bakes[0..count];
     }
 
     // Gives local shadow layers to the lights at `casting`, which index

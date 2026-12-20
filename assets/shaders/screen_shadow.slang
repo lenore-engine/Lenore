@@ -11,12 +11,18 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Ported to Slang for Lenore and changed.
+// Ported to Slang for Lenore with specialization constants for the march.
 
 #define WAVE_SIZE 64
-#define SAMPLE_COUNT 60
-#define HARD_SHADOW_SAMPLES 4
-#define FADE_OUT_SAMPLES 8
+[SpecializationConstant]
+[vk::constant_id(0)]
+const int SAMPLE_COUNT = 60;
+[SpecializationConstant]
+[vk::constant_id(1)]
+const int HARD_SHADOW_SAMPLES = 4;
+[SpecializationConstant]
+[vk::constant_id(2)]
+const int FADE_OUT_SAMPLES = 8;
 #include "include/bend_sss.slang"
 
 struct ScreenShadowPushConstants

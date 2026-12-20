@@ -3,6 +3,7 @@ const gpu = @import("lenore-gpu");
 const imui = @import("lenore-imui");
 const lenore = @import("lenore");
 const platform = @import("lenore-platform");
+const scene = @import("lenore-scene");
 
 const testing = std.testing;
 
@@ -24,6 +25,7 @@ const Full = struct {
         .resize = resize,
         .update = update,
         .compute = compute,
+        .shadow = shadow,
         .record = record,
         .depth = depth,
         .ui_draw = uiDraw,
@@ -34,6 +36,7 @@ const Full = struct {
     fn resize(_: *Full, _: *lenore.Engine, _: platform.Extent2D) !void {}
     fn update(_: *Full, _: *lenore.Engine, _: *lenore.Level, _: lenore.FrameTime) !void {}
     fn compute(_: *Full, _: *lenore.Engine, _: *lenore.Level, _: gpu.vk.CommandBuffer) !void {}
+    fn shadow(_: *Full, _: *lenore.Engine, _: *lenore.Level, _: gpu.vk.CommandBuffer, _: lenore.SunCasterPass) !void {}
     fn record(_: *Full, _: *lenore.Engine, _: *lenore.Level, _: gpu.vk.CommandBuffer) !void {}
     fn depth(_: *Full, _: *lenore.Engine, _: *lenore.Level, _: gpu.vk.CommandBuffer) !void {}
     fn uiDraw(_: *Full, _: *lenore.Engine, _: *lenore.Level, _: *imui.WidgetContext) !void {}
@@ -76,6 +79,58 @@ test "the device phase is independently destructible" {
 
 fn bake(request: lenore.shadow.ShadowBakeRequest) gpu.renderer.ShadowBake {
     return request.decide();
+}
+
+test "every-frame sun refits reuse the last box unless the caller refitted" {
+    var shadows = lenore.shadow.Shadows.init(.{ 24, 128, 1024 }, 2, @splat(.cached));
+    shadows.cascade_bake[0] = .every_frame;
+    try testing.expect(shadows.takeSunRefitBox() == null);
+
+    const box: @TypeOf(shadows.sun_box.?) = .{ .min = .{ -32, -32, -32 }, .max = .{ 32, 32, 32 } };
+    shadows.sun_box = box;
+    shadows.sun = .{ .index = 0, .cascades = .{} };
+    shadows.sun.?.cascades.count = 2;
+    shadows.sun_refitted = true;
+    try testing.expect(shadows.takeSunRefitBox() == null);
+    try testing.expectEqualDeep(box, shadows.takeSunRefitBox().?);
+    try testing.expectEqualDeep(box, shadows.takeSunRefitBox().?);
+
+    shadows.cascade_bake = @splat(.cached);
+    shadows.sun.?.cascades.cascades[0].bake = .every_frame;
+    try testing.expectEqualDeep(box, shadows.takeSunRefitBox().?);
+    shadows.sun.?.cascades.cascades[0].bake = .cached;
+    shadows.cascade_bake[2] = .every_frame;
+    try testing.expect(shadows.takeSunRefitBox() == null);
+
+    shadows.cascade_bake[0] = .every_frame;
+    shadows.reset();
+    try testing.expect(shadows.takeSunRefitBox() == null);
+}
+
+test "abandoning a shadow bake withdraws published layers and keeps their fits" {
+    var shadows = lenore.shadow.Shadows.init(.{ 24, 128, 1024 }, 2, @splat(.cached));
+    shadows.sun = .{ .index = 0, .cascades = .{} };
+    const cascades = &shadows.sun.?.cascades;
+    try cascades.refitView(.{ .min = .{ -32, -32, -32 }, .max = .{ 32, 32, 32 } }, .{ 0, 1, 0 }, .{
+        .eye = .{ 0, 0, 0 },
+        .forward = .{ 0, 0, 0 },
+        .spread = 1,
+    }, .{ .count = 2, .fine_size = 512, .coarse_size = 512 });
+    const cascade = &cascades.cascades[0];
+    cascades.baked(0);
+    const fit = cascade.shown.?;
+    cascade.target = fit;
+    cascades.baked(0);
+    try testing.expect(cascade.previous != null);
+
+    shadows.dirty = false;
+    shadows.abandonSunBake();
+    try testing.expect(shadows.dirty);
+    try testing.expect(cascade.shown == null);
+    try testing.expect(cascade.previous == null);
+    try testing.expectEqualDeep(fit, cascade.target.?);
+    cascades.baked(0);
+    try testing.expectEqual(@as(f32, 1), cascade.share());
 }
 
 test "shadows switched off never re-record the map" {
@@ -132,6 +187,77 @@ test "animated casters re-record under a sun that has not moved" {
         .map_stale = false,
         .casters_move = true,
     }));
+}
+
+test "the application sun block names the every-frame bake without parallax" {
+    const modes: [scene.max_sun_cascades]scene.SunCascadeBakeMode = .{ .cached, .cached, .every_frame, .cached };
+    var engine: lenore.Engine = undefined;
+    engine.shadows = .init(.{ 24, 128, 1024 }, scene.max_sun_cascades, modes);
+    engine.sunCastersMoved();
+    try testing.expect(!engine.shadows.app_casters_moved);
+    engine.shadows.sun = .{ .index = 0, .cascades = .{} };
+    const sun = &engine.shadows.sun.?;
+    try sun.cascades.refit(.{
+        .min = .{ -100, -2, -100 },
+        .max = .{ 100, 4, 100 },
+    }, .{ 1, 1, 0 }, .{ 0, 0, 0 }, .{ .bake = modes, .fine_size = 512, .coarse_size = 512 });
+    const lights = [_]gpu.uniforms.Light{.directional(.{ 1, 1, 1 }, 1, .{ -1, -0.5, 0 })};
+    const settings: scene.SunShadowSettings = .{ .enabled = true };
+    var storage: [scene.max_sun_cascades]gpu.renderer.SunBake = undefined;
+    const bakes = engine.shadows.sunBakes(settings, false, sun.cascades.candidate(), &storage);
+    try testing.expectEqual(@as(usize, 2), bakes.len);
+    try testing.expect(!bakes[0].all_casters);
+    try testing.expect(bakes[1].all_casters);
+    try testing.expectEqual(@as(u32, 2), bakes[1].pass.cascade);
+
+    // One cached cascade still waits for its first bake.
+    const block = engine.shadows.sunBlock(settings, &lights, 42);
+    try testing.expectEqual(@as(f32, 1), block.least_filter_texels);
+    try testing.expectEqual(@as(u32, 4), block.least_filter_taps);
+    try testing.expectEqual(@as(u32, 0), block.temporal_spin);
+    try testing.expectEqual(@as(u32, 0), block.revector_texels);
+    try testing.expectEqual(@as(u32, 42), block.frame);
+    try testing.expectEqual(@as(u32, 2), block.count);
+    try testing.expectEqual(bakes[1].layer, block.layers[1]);
+    try testing.expectEqual(block.layers[1], block.previous_layers[1]);
+    try testing.expectEqual(bakes[1].pass.view_projection, block.view_projections[1]);
+    try testing.expectEqual(block.view_projections[1], block.previous_view_projections[1]);
+    try testing.expectEqual(@as([4]f32, @splat(0)), block.parallax[1]);
+    try testing.expectEqual(@as(f32, 1), block.shares[1]);
+
+    // When the cached queue is empty, the movement latch makes a cached
+    // bake due as well as the every-frame bake.
+    _ = engine.shadows.sunBakes(settings, false, sun.cascades.candidate(), &storage);
+    try testing.expectEqual(@as(usize, 1), engine.shadows.sunBakes(settings, false, sun.cascades.candidate(), &storage).len);
+
+    var changed = settings;
+    changed.least_filter_texels = 12;
+    changed.least_filter_taps = 0;
+    changed.temporal_spin = true;
+    changed.revector_texels = 200;
+    const filtered = engine.shadows.sunBlock(changed, &lights, (@as(u64, 1) << 32) + 43);
+    try testing.expectEqual(@as(f32, 8), filtered.least_filter_texels);
+    try testing.expectEqual(@as(u32, 1), filtered.least_filter_taps);
+    try testing.expectEqual(@as(u32, 1), filtered.temporal_spin);
+    try testing.expectEqual(@as(u32, 128), filtered.revector_texels);
+    try testing.expectEqual(@as(u32, 43), filtered.frame);
+    try testing.expectEqual(@as(usize, 1), engine.shadows.sunBakes(changed, false, sun.cascades.candidate(), &storage).len);
+
+    changed.bias_clamp_texels = 2;
+    const biased = engine.shadows.sunBakes(changed, false, sun.cascades.candidate(), &storage);
+    try testing.expectEqual(@as(usize, 2), biased.len);
+    const fit = &sun.cascades.cascades[biased[0].pass.cascade].shown.?;
+    try testing.expectEqual(changed.biasClampDepth(fit), biased[0].pass.bias_clamp);
+    _ = engine.shadows.sunBakes(changed, false, sun.cascades.candidate(), &storage);
+    try testing.expectEqual(@as(usize, 1), engine.shadows.sunBakes(changed, false, sun.cascades.candidate(), &storage).len);
+
+    changed.normal_offset_texels = 3;
+    try testing.expectEqual(@as(usize, 2), engine.shadows.sunBakes(changed, false, sun.cascades.candidate(), &storage).len);
+    _ = engine.shadows.sunBakes(changed, false, sun.cascades.candidate(), &storage);
+    try testing.expectEqual(@as(usize, 1), engine.shadows.sunBakes(changed, false, sun.cascades.candidate(), &storage).len);
+    engine.sunCastersMoved();
+    try testing.expectEqual(@as(usize, 2), engine.shadows.sunBakes(changed, false, sun.cascades.candidate(), &storage).len);
+    try testing.expect(!engine.shadows.app_casters_moved);
 }
 
 // The render scale's arithmetic, which decides how many pixels every pass

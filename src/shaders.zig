@@ -67,6 +67,8 @@ pub const post: gpu.post.Shader = .{
     .bloom_fragment_entry = "bloomFragmentMain",
 };
 
+const motion_debug = gpu.spirvWords(@embedFile("motion_debug"));
+
 // The bloom chain over a two-dimensional application's picture: the post
 // pass's words and vertex stage, with a fragment stage that adds the chain to
 // display colour and keeps the picture's coverage.
@@ -207,6 +209,7 @@ pub const renderer: gpu.renderer.Shaders = .{
     .sky = sky,
     .post = post,
     .bloom = bloom,
+    .motion_debug_spirv = motion_debug,
     .shadow = shadow,
     .ao = ao,
     .screen_shadow = screen_shadow,
@@ -286,6 +289,15 @@ pub const all = [_]Module{
             .{ .name = post.fragment_entry, .stage = .fragment },
             .{ .name = post.bloom_fragment_entry, .stage = .fragment },
             .{ .name = overlay_glow.fragment_entry, .stage = .fragment },
+        },
+    },
+    .{
+        .name = "motion_debug",
+        .spirv = motion_debug,
+        .reflection = @embedFile("motion_debug_reflection"),
+        .entry_points = &.{
+            .{ .name = "vertexMain", .stage = .vertex },
+            .{ .name = "fragmentMain", .stage = .fragment },
         },
     },
     .{

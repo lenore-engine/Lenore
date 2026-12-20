@@ -23,6 +23,7 @@
 const std = @import("std");
 const imui = @import("lenore-imui");
 const res = @import("lenore-resources");
+const scene = @import("lenore-scene");
 
 const engine_module = @import("../engine.zig");
 const font_module = @import("../text/fonts.zig");
@@ -259,6 +260,63 @@ pub const Rows = struct {
                 return moved;
             },
         }
+    }
+
+    // Opt-in look controls for a reference renderer's screen-shadow pass.
+    // The row count stays fixed across input routing and drawing.
+    pub fn screenShadows(self: *Rows, settings: *scene.ScreenShadowSettings) !void {
+        try self.heading("Screen shadows");
+        _ = try self.checkbox("Enabled", &settings.enabled);
+        var override = settings.toward != null;
+        var direction_changed = try self.checkbox("Use custom direction", &override);
+        var direction = settings.toward orelse [3]f32{ 0, 1, 0 };
+        const largest = @max(1, @abs(direction[0]), @abs(direction[1]), @abs(direction[2]));
+        inline for (.{ "Toward X", "Toward Y", "Toward Z" }, 0..) |name, axis| {
+            direction[axis] = if (std.math.isFinite(direction[axis])) direction[axis] / largest else 0;
+            const moved = try self.finiteSlider(name, &direction[axis], .{ .min = -1, .max = 1 }, "{d:.3}");
+            direction_changed = direction_changed or moved;
+        }
+        if (direction_changed) settings.toward = if (override) direction else null;
+        if (try self.sampleSlider("Samples", &settings.samples, 1, 1024)) {
+            settings.hard_samples = @min(settings.hard_samples, settings.samples);
+            settings.fade_samples = @min(settings.fade_samples, settings.samples);
+        }
+        const limit = std.math.clamp(settings.samples, 1, 1024);
+        _ = try self.sampleSlider("Hard samples", &settings.hard_samples, 0, limit);
+        _ = try self.sampleSlider("Fade samples", &settings.fade_samples, 0, limit);
+        _ = try self.finiteSlider("Strength", &settings.strength, .{ .min = 0, .max = 1, .step = 0.01 }, "{d:.2}");
+        _ = try self.finiteSlider("Thickness", &settings.surface_thickness, .{ .min = 0.0001, .max = 0.1, .step = 0.0001 }, "{d:.4}");
+        _ = try self.finiteSlider("Bilinear threshold", &settings.bilinear_threshold, .{ .min = 0, .max = 0.2, .step = 0.001 }, "{d:.3}");
+        _ = try self.finiteSlider("Contrast", &settings.contrast, .{ .min = 1, .max = 16, .step = 0.1 }, "{d:.1}");
+        _ = try self.checkbox("Ignore edges", &settings.ignore_edges);
+    }
+
+    pub fn sunShadow(self: *Rows, settings: *scene.SunShadowSettings) !void {
+        try self.heading("Sun shadows");
+        _ = try self.checkbox("Enabled", &settings.enabled);
+        _ = try self.finiteSlider("Strength", &settings.strength, .{ .min = 0, .max = 1, .step = 0.01 }, "{d:.2}");
+        _ = try self.finiteSlider("Normal offset texels", &settings.normal_offset_texels, .{ .min = 0, .max = 8, .step = 0.05 }, "{d:.2}");
+        _ = try self.finiteSlider("Bias clamp texels", &settings.bias_clamp_texels, .{ .min = 0.05, .max = 8, .step = 0.05 }, "{d:.2}");
+        _ = try self.finiteSlider("Source degrees", &settings.source_degrees, .{ .min = 0, .max = 5, .step = 0.01 }, "{d:.2}");
+        _ = try self.finiteSlider("Least filter texels", &settings.least_filter_texels, .{ .min = 0.5, .max = 8, .step = 0.05 }, "{d:.2}");
+        _ = try self.sampleSlider("Least filter taps", &settings.least_filter_taps, 1, 16);
+        _ = try self.checkbox("Temporal spin", &settings.temporal_spin);
+        _ = try self.sampleSlider("Revector texels", &settings.revector_texels, 0, 128);
+    }
+
+    fn finiteSlider(self: *Rows, name: []const u8, value: *f32, range: imui.SliderRange, comptime reading: []const u8) !bool {
+        var shown = if (std.math.isFinite(value.*)) value.* else range.min;
+        if (!try self.slider(name, &shown, range, reading)) return false;
+        value.* = shown;
+        return true;
+    }
+
+    fn sampleSlider(self: *Rows, name: []const u8, value: *u32, minimum: u32, maximum: u32) !bool {
+        var count: f32 = @floatFromInt(value.*);
+        if (!try self.slider(name, &count, .{ .min = @floatFromInt(minimum), .max = @floatFromInt(maximum), .step = 1 }, "{d:.0}")) return false;
+        const previous = value.*;
+        value.* = @intFromFloat(count);
+        return value.* != previous;
     }
 
     // A row of buttons, one per name, the selected one filled. True on the

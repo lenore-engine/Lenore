@@ -193,13 +193,21 @@ pub const Console = struct {
             };
 
             // A key while the console is open. Enter and escape act on a press
-            // only; Tab and the arrows on its repeats too.
-            pub fn press(context: Context, console: *Console, event: platform.KeyEvent) void {
+            // only; Tab, the arrows and Ctrl+V on its repeats too.
+            pub fn press(context: Context, console: *Console, window: *platform.Window, event: platform.KeyEvent) void {
                 if (event.action == .release) return;
                 switch (event.physical) {
                     .enter, .numpad_enter => if (event.action == .press) submit(context, console),
                     .escape => if (event.action == .press) console.hide(),
                     .tab => console.complete(syntax, event.modifiers.shift),
+                    .v => if (event.modifiers.control) {
+                        var buffer: [line_capacity]u8 = undefined;
+                        const text = window.clipboardText(&buffer) catch |err| switch (err) {
+                            error.ClipboardUnavailable => return,
+                            error.ClipboardTooLarge => return console.reply(true, "clipboard text exceeds {d} bytes", .{line_capacity}),
+                        };
+                        console.paste(text);
+                    },
                     else => console.press(event.physical),
                 }
             }
@@ -426,6 +434,31 @@ pub const Console = struct {
         self.open = false;
         self.cycle_selected = null;
         self.recalled = 0;
+    }
+
+    pub fn paste(self: *Console, text: []const u8) void {
+        var buffer: [line_capacity]u8 = undefined;
+        var len: usize = 0;
+        var rest = text;
+        while (rest.len > 0) {
+            const size = std.unicode.utf8ByteSequenceLength(rest[0]) catch return;
+            if (size > rest.len) return;
+            const bytes = rest[0..size];
+            const codepoint = std.unicode.utf8Decode(bytes) catch return;
+            const cleaned: []const u8 = switch (codepoint) {
+                '\r', '\n', 0x85, 0x2028, 0x2029 => break,
+                0...9, 11...12, 14...31, 0x7f...0x84, 0x86...0x9f => " ",
+                else => bytes,
+            };
+            if (cleaned.len > buffer.len - len) return;
+            @memcpy(buffer[len..][0..cleaned.len], cleaned);
+            len += cleaned.len;
+            rest = rest[size..];
+        }
+        if (imui.applyEdits(&self.buffer, &self.state, &.{.{ .insert = buffer[0..len] }}, true) catch return) {
+            self.cycle_selected = null;
+            self.recalled = 0;
+        }
     }
 
     // A key pressed while the console is open, after the UI has seen it.

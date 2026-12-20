@@ -268,6 +268,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    addShaders(b, unit_tests.root_module, "examples/sun_shadow_app/shaders", include_path, slang_wrapper);
     // The font the suite opens. Ahem's metrics are defined rather than
     // designed, which is what makes an expected advance or coverage exact, and
     // it is already `lenore-text`'s test asset. Named where it lies instead of

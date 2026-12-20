@@ -15,6 +15,10 @@ const lenore = @import("lenore");
 test "the device-facing surface is compiled" {
     _ = &lenore.Engine.init;
     _ = &lenore.Engine.setRenderScale;
+    _ = &lenore.Engine.shiftOrigin;
+    _ = &lenore.Engine.temporalFrame;
+    _ = &lenore.Engine.temporalLayout;
+    _ = &lenore.Engine.temporalSet;
     _ = &lenore.Engine.stats;
     _ = &lenore.Engine.deinit;
     _ = &lenore.Engine.install;
@@ -86,6 +90,10 @@ test "the device-facing surface is compiled" {
     _ = &lenore.debug.Page.engineSections;
     _ = &lenore.debug.openFont;
     _ = &lenore.debug.Panel.init;
+    _ = &lenore.debug.PanelRows.screenShadows;
+    _ = &lenore.debug.PanelRows.sunShadow;
+    _ = &lenore.Engine.depthPrepassFormats;
+    _ = &lenore.Engine.screenShadowView;
     _ = &panelRegions;
     _ = &panelDraw;
 }
@@ -136,4 +144,14 @@ test "the two-dimensional surface is compiled" {
     };
     var surface: lenore.Surface2D = undefined;
     _ = @TypeOf(surface.frame({}, Draw.draw));
+}
+
+test "application sun shadows compile through the engine API" {
+    _ = &lenore.Engine.sunCastersMoved;
+    _ = &lenore.Engine.recastSun;
+    _ = &lenore.Engine.setSunCascadeBakeModes;
+    _ = &lenore.Engine.sunShadowFormats;
+    _ = &lenore.Engine.sunShadowSetLayout;
+    _ = &lenore.Engine.sunShadowSet;
+    _ = &lenore.Engine.sunShadowBlock;
 }

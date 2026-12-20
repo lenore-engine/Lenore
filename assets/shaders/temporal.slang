@@ -14,7 +14,8 @@
 //   of what is in front; where the whole 3x3 is background, which the depth
 //   prepass leaves without motion, where the camera's turn last frame put it;
 // - the two blended, the new frame weighing more where one of its samples
-//   lands near the pixel's centre.
+//   lands near the pixel's centre, and more again where the frame's draws
+//   marked the history as not to be trusted (`reactive.zig`).
 //
 // Everything is gathered with each colour divided by one plus its luma and
 // undone at the end, so a single very bright texel counts no more than white
@@ -51,6 +52,9 @@ ConstantBuffer<TemporalPushConstants> temporal;
 // Last frame's resolved picture at the output resolution, through a linear
 // sampler for the bicubic read below.
 [[vk::binding(3, 0)]] Sampler2D history;
+// How far the history may be trusted, 0 fully and 1 not at all, at the render
+// resolution like the first three.
+[[vk::binding(4, 0)]] Sampler2D reactive_map;
 
 struct Varying
 {
@@ -196,6 +200,7 @@ Resolved fragmentMain(Varying varying)
 
     float3 gathered = float3(0.0, 0.0, 0.0);
     float gathered_weight = 0.0;
+    float reactive = 0.0;
     float3 first_moment = float3(0.0, 0.0, 0.0);
     float3 second_moment = float3(0.0, 0.0, 0.0);
     float3 darkest = float3(1.0e9, 1.0e9, 1.0e9);
@@ -212,6 +217,9 @@ Resolved fragmentMain(Varying varying)
             const float w = wx[x + 1] * wy[y + 1];
             gathered += colour * w;
             gathered_weight += w;
+            // Reconstructed like the colour, so a marked layer's edge takes
+            // the history back in as gradually as its colour fades out.
+            reactive += reactive_map.Load(int3(texel, 0)).r * w;
 
             const float3 ycocg = toYCoCg(colour);
             first_moment += ycocg;
@@ -231,6 +239,7 @@ Resolved fragmentMain(Varying varying)
     }
 
     const float3 now = gathered / gathered_weight;
+    reactive /= gathered_weight;
     float2 history_uv;
     bool behind = false;
     // The depth clear is the far plane, and the background is drawn there.
@@ -265,7 +274,11 @@ Resolved fragmentMain(Varying varying)
         // The spline can undershoot below zero next to a bright texel.
         const float3 before = compress(max(sampleHistory(history_uv), float3(0.0, 0.0, 0.0)));
         const float3 kept = fromYCoCg(clipToBox(toYCoCg(before), low, high));
-        result = lerp(kept, now, temporal.blend * nearest_weight);
+        // At full coverage the frame is taken alone. FSR reads the same
+        // input with the same meaning but not the same effect: it dilates
+        // the mask by a pixel and lets the history recover over frames.
+        const float weight = lerp(temporal.blend * nearest_weight, 1.0, reactive);
+        result = lerp(kept, now, weight);
     }
 
     const float4 picture = float4(expand(result), 1.0);

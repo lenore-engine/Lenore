@@ -20,6 +20,7 @@
 pub const Engine = engine.Engine;
 pub const EngineOptions = engine.Options;
 pub const Hooks = engine.Hooks;
+pub const SunCasterPass = engine.SunCasterPass;
 pub const Level = level.Level;
 pub const World = world.World;
 pub const Look = look.Look;

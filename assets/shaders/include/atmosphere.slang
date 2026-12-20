@@ -51,14 +51,10 @@ struct Atmosphere
     float4 airglow;    // bottom and top shell radii, scattered field
 };
 
-[[vk::binding(0, 0)]]
-Sampler2D transmittance_lut;
-
-[[vk::binding(1, 0)]]
-Sampler2D multiple_lut;
-
-[[vk::binding(2, 0)]]
-StructuredBuffer<Atmosphere> model;
+// The including module declares the two tables, `Sampler2D transmittance_lut`
+// and `Sampler2D multiple_lut`, before including this, at bindings of its own
+// choosing: the transport takes no descriptor slots, so a module with other
+// bindings can use it.
 
 static const float pi = 3.141592653589793;
 
@@ -151,6 +147,9 @@ Medium medium(Atmosphere a, float3 p)
 // modelled: the ground it lights, so the ground term stays the sun's.
 float3 airglow(Atmosphere a, float3 d)
 {
+    // Modelled from below the shell only: the host's `airglowRadiance`
+    // refuses a viewer in or above it, and the cube shows none there.
+    if (a.radii.x + a.samples.z >= a.airglow.x) return float3(0.0);
     const float3 p = float3(0.0, a.samples.z, 0.0);
     if (sphere(a, p, d, a.radii.x) >= 0.0) return float3(0.0);
     const float path = sphere(a, p, d, a.airglow.y) - sphere(a, p, d, a.airglow.x);
@@ -158,18 +157,51 @@ float3 airglow(Atmosphere a, float3 d)
     return path / (a.airglow.y - a.airglow.x) * passed + (1.0 - passed) * a.airglow.z;
 }
 
+struct Scattering
+{
+    float3 luminance;
+    // What survives of light along the ray over the stretch marched: from
+    // the ground where the ray meets it, else from the atmosphere's far side.
+    float3 transmittance;
+};
+
 // IntegrateScatteredLuminance as SkyViewLutPS calls it, for a sun of unit
 // irradiance above the atmosphere: a variable count of samples spaced as the
 // square of their index, Cornette-Shanks Mie and Rayleigh phases, multiple
 // scattering from its table, the earth's shadow, and the sunlit ground where
-// the ray ends on it. No sun disc.
-float3 integrate(Atmosphere a, float3 d, float3 sun)
+// the ray ends on it. No sun disc. A viewer above the atmosphere sees it from
+// where the ray enters, as RenderSkyRayMarching.hlsl does after
+// MoveToTopAtmosphere; a ray that misses it sees nothing and loses nothing.
+Scattering scatter(Atmosphere a, float3 d, float3 sun)
 {
-    const float3 p = float3(0.0, a.samples.z, 0.0);
+    Scattering result;
+    result.luminance = float3(0.0, 0.0, 0.0);
+    result.transmittance = float3(1.0, 1.0, 1.0);
+
+    // MoveToTopAtmosphere, RenderSkyCommon.hlsl: start where the ray enters
+    // the top, lowered by PLANET_RADIUS_OFFSET along the entry's own up, as
+    // the host's `integrate` does. The air is the same in every direction,
+    // so the frame turns until the entry lies on +y and the start is set at
+    // that height exactly: a move of thousands of kilometres in f32 lands
+    // metres off, past the 10 m, and a start above the top marches nothing.
+    float3 p = float3(0.0, a.samples.z, 0.0);
+    if (a.samples.z > a.radii.y - a.radii.x)
+    {
+        const float entry = sphere(a, p, d, a.radii.y);
+        if (entry < 0.0) return result;
+        const float3 up = normalize(p + d * entry + float3(0.0, a.radii.x, 0.0));
+        const float3 helper = abs(up.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+        const float3 x = normalize(cross(helper, up));
+        const float3 z = cross(x, up);
+        d = float3(dot(d, x), dot(d, up), dot(d, z));
+        sun = float3(dot(sun, x), dot(sun, up), dot(sun, z));
+        p = float3(0.0, a.radii.y - a.radii.x - 0.01, 0.0);
+    }
+
     const float bottom = sphere(a, p, d, a.radii.x);
     const float top = sphere(a, p, d, a.radii.y);
     const float end = bottom >= 0.0 ? min(bottom, top) : top;
-    if (end <= 0.0) return float3(0.0, 0.0, 0.0);
+    if (end <= 0.0) return result;
 
     const float count = lerp(a.samples.x, a.samples.y, saturate(end * 0.01));
     const float count_floor = floor(count);
@@ -217,6 +249,7 @@ float3 integrate(Atmosphere a, float3 d, float3 sun)
         luminance += throughput * source * weight;
         throughput *= segment;
     }
+    result.transmittance = throughput;
 
     // The reference adds the ground only for its multiple-scattering table;
     // here the sky has it too, or below the horizon it is black.
@@ -227,7 +260,13 @@ float3 integrate(Atmosphere a, float3 d, float3 sun)
         const float mu = dot(sun, up);
         luminance += sampleTransmittance(a, height(a, point), mu) * throughput * (saturate(mu) / pi) * a.ground.rgb;
     }
-    return luminance;
+    result.luminance = luminance;
+    return result;
+}
+
+float3 integrate(Atmosphere a, float3 d, float3 sun)
+{
+    return scatter(a, d, sun).luminance;
 }
 
 // `atmosphere.cubeDirection`: Vulkan specification, Cube Map Face Selection

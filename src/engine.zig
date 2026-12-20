@@ -143,6 +143,8 @@ const frames_in_flight = 2;
 //
 // Every hook returns `anyerror!void`, and `run` returns the first error a hook
 // returns.
+pub const SunCasterPass = gpu.renderer.SunCasterPass;
+
 pub fn Hooks(comptime Component: type) type {
     return struct {
         // Every interactive area the frame has, in painter's order. Called
@@ -165,8 +167,18 @@ pub fn Hooks(comptime Component: type) type {
         // Before any rendering opens. Compute work ends with its own dependency
         // from storage writes to the stage that consumes them.
         compute: ?fn (*Component, *Engine, *Level, gpu.vk.CommandBuffer) anyerror!void = null,
-        // Inside the main pass, after the scene and before it closes. See the
-        // call site for what may be recorded there and what may not.
+        // Reference renderer only. Record graphics draws after the engine's camera
+        // prepass draws. Write depth to the depth attachment and motion to colour
+        // location 0. Use .solid and depthPrepassFormats() for the prepass
+        // formats and strict reversed depth compare (.greater).
+        prepass: ?fn (*Component, *Engine, *Level, gpu.vk.CommandBuffer) anyerror!void = null,
+        // Reference renderer sun bakes, after the level casters. Use .solid,
+        // gpu.shadow.depth_direction and gpu.shadow.depth_bias. The pass sets
+        // the dynamic bias, viewport and scissor.
+        shadow: ?fn (*Component, *Engine, *Level, gpu.vk.CommandBuffer, SunCasterPass) anyerror!void = null,
+        // Inside the main pass, after the scene and before it closes. Fragment
+        // shaders may sample screenShadowView() here on the reference renderer.
+        // See the call site for the rendering constraints.
         record: ?fn (*Component, *Engine, *Level, gpu.vk.CommandBuffer) anyerror!void = null,
         // After the main pass closes, with its depth stored and readable by
         // compute in `gpu.main_pass.sampled_layout`. Dispatches only, and they
@@ -311,6 +323,12 @@ pub const Options = struct {
     sun_cascade_widths: [scene.max_sun_cascades - 1]f32 = .{ 24, 128, 1024 },
     // The most cascades kept; see `SunCascadeSettings.count`.
     sun_cascade_count: u32 = scene.max_sun_cascades,
+    // Cached cascades reuse their maps, share one bake per frame, and fade
+    // between fits. Every-frame cascades follow the view automatically and
+    // each bake from this frame's casters, with no fade or parallax shift,
+    // outside that one-bake budget. Call refitSun when the caster box or
+    // the light changes.
+    sun_cascade_bake: [scene.max_sun_cascades]scene.SunCascadeBakeMode = @splat(.cached),
 
     // The local lights' shadow layers: their extent, square, and how many. A
     // spot takes one layer and a point light six. Zero layers is no local
@@ -451,6 +469,7 @@ pub const Engine = struct {
     // loop below drives, and the texture cache and the morph prepass both hand
     // their device resources to it.
     retirement: gpu.retirement.ResourceRetirement,
+    rejected_screen_shadow_samples: ?gpu.screen_shadow.Samples = null,
     textures: gpu.TextureCache,
     samplers: gpu.sampler.SamplerCache,
     morph_pass: gpu.morph.MorphPass,
@@ -490,9 +509,20 @@ pub const Engine = struct {
     // This frame's sub-pixel offset in the framebuffer's device coordinates,
     // which the camera block and the occlusion pass both carry.
     frame_jitter: [2]f32,
+    // The last submitted frame's, for `temporal_frame`.
+    previous_frame_jitter: [2]f32,
+    // How far the application moved the origin since the last submitted
+    // frame (`shiftOrigin`), summed until a frame is built from it.
+    origin_shift: [3]f64,
+    // What `temporalFrame` returns, built with the frame's camera before the
+    // compute and record hooks run.
+    temporal_frame: gpu.uniforms.TemporalFrame,
     look: Look,
     // Every shadow map's fit and the state its bake is decided from.
     shadows: shadow.Shadows,
+    // The sun uniform for this frame, built after planning the bakes and
+    // shared by the scene uniform and application readers of sunShadowBlock.
+    sun_shadow_block: gpu.uniforms.SunShadow,
 
     indirect: indirect.Indirect,
 
@@ -684,7 +714,8 @@ pub const Engine = struct {
                 return error.InvalidPixelArt;
         }
 
-        self.shadows = .init(options.sun_cascade_widths, options.sun_cascade_count);
+        self.shadows = .init(options.sun_cascade_widths, options.sun_cascade_count, options.sun_cascade_bake);
+        self.sun_shadow_block = .off;
         self.renderer_options = .{
             .frame_renderer = options.frame_renderer,
             .render_scale = options.render_scale,
@@ -919,6 +950,9 @@ pub const Engine = struct {
         self.previous_view_projection = null;
         self.previous_cloud_offset = .{ 0, 0 };
         self.frame_jitter = .{ 0, 0 };
+        self.previous_frame_jitter = .{ 0, 0 };
+        self.origin_shift = @splat(0);
+        self.temporal_frame = std.mem.zeroes(gpu.uniforms.TemporalFrame);
         self.camera = .{
             .anchor = .{ .orbit = .{ .target = @splat(0), .distance = 0.01 } },
             .yaw = -std.math.pi / 4.0,
@@ -1081,8 +1115,14 @@ pub const Engine = struct {
     // acquired until their replacements are in place. The same holds for
     // every texture setter below.
     pub fn setAtmosphere(self: *Engine, atmosphere: scene.Atmosphere, tables: *const scene.Tables) !void {
+        try self.setAtmosphereSeenFrom(atmosphere, tables, scene.planet_radius_offset);
+    }
+
+    // As `setAtmosphere`, for a viewer `altitude_km` above the ground, the
+    // top of the atmosphere and beyond included.
+    pub fn setAtmosphereSeenFrom(self: *Engine, atmosphere: scene.Atmosphere, tables: *const scene.Tables, altitude_km: f32) !void {
         const renderer = try self.referenceRenderer();
-        try self.sky.setAtmosphere(self.skyDevice(), renderer, atmosphere, tables);
+        try self.sky.setAtmosphere(self.skyDevice(), renderer, atmosphere, tables, altitude_km);
         self.look.background = .environment;
     }
 
@@ -1286,17 +1326,19 @@ pub const Engine = struct {
         gpu.retirement.retireOrDestroy(&self.retirement, self.allocator, resource);
     }
 
-    // Re-fits the shadow map to the first directional light in the block.
+    // Fits cascades to the first directional light in the light block.
     //
-    // Cheap enough to call whenever the sun or the camera may have moved. A
-    // cascade whose fit still lines up is kept: it is given a new one only
-    // once the sun has turned past `scene.sun_resample_degrees` since its bake
-    // or the camera has walked a quarter of its square, so a nudge of either
-    // costs nothing.
+    // For cached cascades this is cheap enough to call whenever the sun or
+    // the camera may have moved. With the same box, a cascade keeps its fit
+    // until the sun turns past `scene.sun_resample_degrees` or the eye walks
+    // a quarter of its square, so a nudge of either costs no bake.
+    // Every-frame cascades follow the view by themselves, using the last box
+    // supplied here when the frame needs its own refit. Call this when the
+    // caster box or the light changes.
     //
     // `box` holds everything that casts, props included: the cascades reach
-    // back toward the sun to its edge, and the last one covers the sphere
-    // around it. `at` is the eye: the near squares are centred ahead of it
+    // back toward the sun to its edge, and an uncapped last cascade covers
+    // the sphere around it. `at` is the eye: the squares are centred ahead of it
     // along the camera's view, on the slice of it each can hold; the
     // camera's position as a rule.
     //
@@ -1304,14 +1346,37 @@ pub const Engine = struct {
     // the shading with no fit and no bake at all. Only the maps need this.
     pub fn refitSun(self: *Engine, box: res.Aabb, at: res.Vec3) !void {
         const renderer = try self.referenceRenderer();
-        // The camera's look, for squares centred on what it sees; the eye
-        // alone when the camera has no valid projection.
-        const view: scene.SunCascadeView = if (self.camera.rayBasis(self.aspect())) |basis| .{
+        self.shadows.refitSun(renderer, self.look.lights, box, self.sunCascadeView(at));
+        self.shadows.sun_refitted = true;
+    }
+
+    // The camera's look, for squares centred on what it sees. Use the eye
+    // alone when the camera has no valid projection.
+    fn sunCascadeView(self: *const Engine, at: res.Vec3) scene.SunCascadeView {
+        return if (self.camera.rayBasis(self.aspect())) |basis| .{
             .eye = at,
             .forward = basis.front,
             .spread = @sqrt(@reduce(.Add, basis.right * basis.right) + @reduce(.Add, basis.up * basis.up)),
         } else |_| .{ .eye = at, .forward = .{ 0, 0, 0 }, .spread = 1 };
-        self.shadows.refitSun(renderer, self.look.lights, box, view);
+    }
+
+    // Applies the modes on the next refit. With a retained caster box and
+    // an active cascade in every-frame mode, either fitted or requested,
+    // the frame refits automatically if the caller has not already refitted
+    // since the previous frame. Set the modes before calling refitSun to
+    // apply them in that call.
+    pub fn setSunCascadeBakeModes(self: *Engine, modes: [scene.max_sun_cascades]scene.SunCascadeBakeMode) void {
+        self.shadows.cascade_bake = modes;
+    }
+
+    // Call before the frame plans its bakes, normally in update.
+    pub fn sunCastersMoved(self: *Engine) void {
+        if (self.shadows.sun != null) self.shadows.app_casters_moved = true;
+    }
+
+    // Changes inside the box wait for each cached cascade's recast interval.
+    pub fn recastSun(self: *Engine, box: res.Aabb) void {
+        if (self.shadows.sun) |*sun| sun.cascades.recast(box);
     }
 
     // `lights` is the array `look.lights` is a view of (`shadow.Shadows.refitLocal`).
@@ -1353,7 +1418,7 @@ pub const Engine = struct {
     // Reference-only APIs return ReferenceFrameOnly before any work when this
     // owner is absent. This also guards application access to reference targets
     // without a frame-zero equivalent (motion, bloom, temporal, scene extras).
-    pub fn referenceRenderer(self: *Engine) !*gpu.Renderer {
+    pub fn referenceRenderer(self: *Engine) error{ReferenceFrameOnly}!*gpu.Renderer {
         return if (self.renderer) |*renderer| renderer else error.ReferenceFrameOnly;
     }
 
@@ -1369,12 +1434,49 @@ pub const Engine = struct {
         return &self.renderer.?.depth;
     }
 
+    // Reference renderer only. The view is available after initRenderer and
+    // replaced on resize. Sample from the fragment stage of the main pass.
+    // When the pass is off the result reads white.
+    pub fn screenShadowView(self: *const Engine) error{ReferenceFrameOnly}!struct { view: gpu.vk.ImageView, layout: gpu.vk.ImageLayout } {
+        const renderer = if (self.renderer) |*renderer| renderer else return error.ReferenceFrameOnly;
+        return .{ .view = renderer.screen_shadows.result.view, .layout = gpu.main_pass.sampled_layout };
+    }
+
+    // Depth only, forward compare and dynamic bias. See the shadow hook.
+    pub fn sunShadowFormats(self: *const Engine) error{ReferenceFrameOnly}!gpu.pipeline.Formats {
+        const renderer = if (self.renderer) |*renderer| renderer else return error.ReferenceFrameOnly;
+        return .{ .depth = renderer.shadows.map.format };
+    }
+
+    pub fn sunShadowSetLayout(self: *const Engine) error{ReferenceFrameOnly}!gpu.vk.DescriptorSetLayout {
+        const renderer = if (self.renderer) |*renderer| renderer else return error.ReferenceFrameOnly;
+        return renderer.shadows.descriptorSetLayout();
+    }
+
+    // Shared across frame slots. Sample from the main pass fragment stage.
+    pub fn sunShadowSet(self: *const Engine) error{ReferenceFrameOnly}!gpu.vk.DescriptorSet {
+        const renderer = if (self.renderer) |*renderer| renderer else return error.ReferenceFrameOnly;
+        return renderer.shadows.descriptorSet();
+    }
+
+    // The block written for this frame, available during recording.
+    pub fn sunShadowBlock(self: *const Engine) error{ReferenceFrameOnly}!gpu.uniforms.SunShadow {
+        if (self.renderer == null) return error.ReferenceFrameOnly;
+        return self.sun_shadow_block;
+    }
+
+    pub fn depthPrepassFormats(self: *const Engine) error{ReferenceFrameOnly}!gpu.pipeline.Formats {
+        const renderer = if (self.renderer) |*renderer| renderer else return error.ReferenceFrameOnly;
+        return gpu.Renderer.depthPrepassFormats(renderer.depth.format);
+    }
+
     pub fn targetExtent(self: *const Engine) gpu.vk.Extent2D {
         const colour = self.colourTarget();
         return .{ .width = colour.width, .height = colour.height };
     }
 
     pub fn mainPassFormats(self: *const Engine) gpu.pipeline.Formats {
+        if (self.renderer) |*renderer| return renderer.mainPassFormats();
         return .{ .colour = self.colourTarget().format, .depth = self.depthTarget().format };
     }
 
@@ -1462,6 +1564,35 @@ pub const Engine = struct {
         const scale: f32 = @floatFromInt(pixelGrid(self.swapchain.currentExtent(), art).scale);
         if (zoom != 0 and !(zoom >= scale and std.math.isFinite(zoom))) return error.InvalidRenderScale;
         self.renderer_options.pixel_zoom = zoom;
+    }
+
+    // For a camera anchored at an origin the application moves with it, as a
+    // large world keeps its coordinates small: `delta` is the new origin less
+    // the old one, in the units the camera is in, found by the application in
+    // whatever precision its own positions carry. Called any number of times
+    // between two frames, the shifts add. Only the temporal frame reads it:
+    // the camera block, and with it the engine's own meshes, is unchanged.
+    pub fn shiftOrigin(self: *Engine, delta: [3]f64) void {
+        for (&self.origin_shift, delta) |*total, part| total.* += part;
+    }
+
+    // The frame's cameras for an application pipeline that jitters its own
+    // samples and writes its own motion (`include/temporal.slang`). Valid from
+    // the compute hook to the end of the frame's hooks.
+    pub fn temporalFrame(self: *const Engine) gpu.uniforms.TemporalFrame {
+        return self.temporal_frame;
+    }
+
+    // Binding 0 is a vertex and fragment uniform buffer. The layout lives
+    // from reference renderer initialization through engine teardown.
+    pub fn temporalLayout(self: *Engine) error{ReferenceFrameOnly}!gpu.vk.DescriptorSetLayout {
+        return (try self.referenceRenderer()).temporalLayout();
+    }
+
+    // Bind the current frame slot's set with no dynamic offsets in the record
+    // hook. The engine fills the slot before the frame's compute hook.
+    pub fn temporalSet(self: *Engine, frame_index: usize) (error{ReferenceFrameOnly} || gpu.renderer.FrameError)!gpu.vk.DescriptorSet {
+        return (try self.referenceRenderer()).temporalSet(frame_index);
     }
 
     // A camera cut: the next frame's resolve takes that frame alone, and the
@@ -1657,6 +1788,12 @@ pub const Engine = struct {
             // the latency this placement exists to remove.
             try callHooks(components, "update", .{ self, level, time });
             self.metrics.record(.update, phase.split());
+            if (self.renderer) |*renderer| {
+                if (self.shadows.takeSunRefitBox()) |box| {
+                    const view = self.sunCascadeView(self.camera.placement().position);
+                    self.shadows.refitSun(renderer, self.look.lights, box, view);
+                }
+            }
             // After the update, which may have refitted the sun and started a
             // fade, so the frame of the bake shows the older map whole.
             if (self.frame3d != null) {
@@ -1695,6 +1832,7 @@ pub const Engine = struct {
             const bake_candidate: ?u32 = if (self.shadows.sun) |*sun| sun.cascades.candidate() else null;
             const caster_box: ?zm.Mat = if (self.shadows.sun) |*sun| box: {
                 const cascade = &sun.cascades.cascades[bake_candidate.?];
+                if (cascade.bake != .cached) break :box null;
                 const fit = cascade.target orelse cascade.shown orelse break :box null;
                 break :box fit.view_proj;
             } else null;
@@ -1778,10 +1916,45 @@ pub const Engine = struct {
                 .ray_up = lane(ray_basis.up),
                 .ray_front = lane(ray_basis.front),
             }), self.frame_jitter);
+            self.temporal_frame = .{
+                .view_projection = gpu.uniforms.vulkanClip(gpu.mat4(view_projection)),
+                .previous_view_projection = gpu.uniforms.vulkanClip(gpu.uniforms.shiftOrigin(
+                    gpu.mat4(self.previous_view_projection orelse view_projection),
+                    self.origin_shift,
+                )),
+                .jitter = self.frame_jitter ++ self.previous_frame_jitter,
+                .extent = .{ @floatFromInt(render_extent.width), @floatFromInt(render_extent.height) },
+                .history_valid = @intFromBool(self.previous_view_projection != null),
+            };
+            // waitForGpu above waited for this slot's fence, so its previous
+            // GPU readers have finished before the mapped write.
+            if (self.renderer) |*renderer|
+                try renderer.writeTemporalFrame(self.frame_index, self.temporal_frame);
 
-            // Before the sun block is filled, because a bake that is not the
-            // sun's move drops the older map, and the block names it.
-            var sun_bake: ?gpu.renderer.SunBake = null;
+            const screen_shadow = shadow: {
+                const renderer = if (self.renderer) |*renderer| renderer else break :shadow null;
+                const shadow_frame = look.screenShadowFrame(
+                    self.shadows.sunToward(look.lights),
+                    zmatOf(frame_camera.block.view_projection),
+                    .{ @intCast(renderer.depth.width), @intCast(renderer.depth.height) },
+                ) orelse break :shadow null;
+                // Retry a rejected variant after the requested sample counts change.
+                if (self.rejected_screen_shadow_samples) |rejected| {
+                    if (std.meta.eql(rejected, shadow_frame.samples)) break :shadow null;
+                    self.rejected_screen_shadow_samples = null;
+                }
+                renderer.screen_shadows.prepare(shadow_frame.samples, &self.retirement) catch |err| {
+                    self.rejected_screen_shadow_samples = shadow_frame.samples;
+                    log.warn("screen shadows disabled for samples {d}/{d}/{d} (march/hard/fade): {t}", .{
+                        shadow_frame.samples.march, shadow_frame.samples.hard, shadow_frame.samples.fade, err,
+                    });
+                    break :shadow null;
+                };
+                break :shadow shadow_frame;
+            };
+
+            var bake_storage: [scene.max_sun_cascades]gpu.renderer.SunBake = undefined;
+            var sun_bakes: []const gpu.renderer.SunBake = &.{};
             var zero_fit: ?scene.SunShadowFit = null;
             var overhead_fit: ?scene.SunShadowFit = null;
             var shadow_moving = false;
@@ -1839,7 +2012,11 @@ pub const Engine = struct {
                     },
                 });
             } else {
-                sun_bake = self.shadows.sunBake(look.sun_shadow, level.world.castersMove(), bake_candidate);
+                // Plan the bakes before filling the sun block. The plan can
+                // drop an older map and publish the layers this frame writes,
+                // and the block has to name the layers the lookup can read.
+                sun_bakes = self.shadows.sunBakes(look.sun_shadow, level.world.castersMove(), bake_candidate, &bake_storage);
+                self.sun_shadow_block = self.shadows.sunBlock(look.sun_shadow, look.lights, time.index);
                 try self.renderer.?.update(self.frame_index, .{
                     .camera = frame_camera,
                     .models = state.instances,
@@ -1850,7 +2027,7 @@ pub const Engine = struct {
                     // Off unless a directional light was found and fitted. The
                     // block's strength is what the shader tests, so an absent sun is
                     // one value rather than a branch on both sides.
-                    .sun_shadow = self.shadows.sunBlock(look.sun_shadow, look.lights),
+                    .sun_shadow = self.sun_shadow_block,
                     .local_shadow = look.local_shadow,
                     .shadow_view_projections = self.shadows.localMatrices(),
                     // With the sky installed the environment cube holds it, so the
@@ -1860,7 +2037,16 @@ pub const Engine = struct {
                     // put the default share back and count the sky twice.
                     .ambient = look.frameAmbient(self.renderer.?.atmosphere != null),
                     .probe_grid = self.indirect.grid,
-                    .debug = .{ .view = look.debug_view, .probe_test = look.probe_test },
+                    .debug = .{
+                        .view = look.debug_view,
+                        .probe_test = look.probe_test,
+                        .screen_shadow_strength = if (look.screen_shadows.toward != null)
+                            0
+                        else if (screen_shadow != null)
+                            look.screen_shadows.strength
+                        else
+                            1,
+                    },
                     .halo = look.halo,
                     .clouds = look.frameClouds(time.index),
                     .high_clouds = look.high_clouds,
@@ -1872,6 +2058,10 @@ pub const Engine = struct {
             self.metrics.record(.rings, phase.split());
 
             const commands = try frame.beginCommands(&self.context);
+            // A clear recorded by an abandoned frame never reached the image.
+            errdefer if (self.renderer) |*renderer| {
+                renderer.screen_shadow_cleared = false;
+            };
             // Before anything is recorded into the frame and outside any
             // rendering, which is where a query pool may be reset. Every slot
             // this frame will write is cleared here, so a pass it skips leaves
@@ -2012,7 +2202,30 @@ pub const Engine = struct {
                 // The bake first, because it opens a rendering of its own and the
                 // map it writes is sampled by every fragment the main pass shades.
                 self.mark(commands, .shadow, .begin);
-                self.renderer.?.recordShadowBake(commands, sun_bake, frame_plan);
+                const CasterHooks = struct {
+                    components: @TypeOf(components),
+                    engine: *Engine,
+                    level: *Level,
+
+                    fn record(context: *const anyopaque, buffer: gpu.vk.CommandBuffer, pass: SunCasterPass) anyerror!void {
+                        const hooks: *const @This() = @ptrCast(@alignCast(context));
+                        try callHooks(hooks.components, "shadow", .{ hooks.engine, hooks.level, buffer, pass });
+                    }
+                };
+                const caster_hooks: CasterHooks = .{ .components = components, .engine = self, .level = level };
+                const has_shadow_hook = comptime hooks: {
+                    for (@typeInfo(@TypeOf(components)).@"struct".field_types) |Pointer| {
+                        if (@typeInfo(Pointer).pointer.child.hooks.shadow != null) break :hooks true;
+                    }
+                    break :hooks false;
+                };
+                self.renderer.?.recordShadowBake(commands, sun_bakes, frame_plan, if (has_shadow_hook) .{
+                    .context = &caster_hooks,
+                    .record = CasterHooks.record,
+                } else null) catch |err| {
+                    self.shadows.abandonSunBake();
+                    return err;
+                };
                 // Every frame, for the renderer's first-frame transition; off, or
                 // with nothing given a layer, it passes no layers and records
                 // nothing after that, and the lookup reads nothing either.
@@ -2028,17 +2241,14 @@ pub const Engine = struct {
                 self.mark(commands, .depth, .begin);
                 self.renderer.?.beginDepthPrepass(commands);
                 self.renderer.?.recordDepthPrepass(commands, frame_plan);
+                try callHooks(components, "prepass", .{ self, level, commands });
                 self.renderer.?.endDepthPrepass(commands);
                 self.mark(commands, .depth, .end);
 
                 // Between the prepass and the shaded pass: the stored depth is
                 // complete there and not yet loaded again.
                 self.mark(commands, .screen_shadow, .begin);
-                self.renderer.?.recordScreenShadow(commands, look.screenShadowFrame(
-                    self.shadows.sunToward(look.lights),
-                    zmatOf(frame_camera.block.view_projection),
-                    .{ @intCast(self.renderer.?.depth.width), @intCast(self.renderer.?.depth.height) },
-                ));
+                self.renderer.?.recordScreenShadow(commands, screen_shadow);
                 self.mark(commands, .screen_shadow, .end);
                 const occlusion = if (self.camera.projectionMatrix(ratio)) |projection|
                     look.occlusionFrame(projection, self.renderExtent().height, self.frame_jitter)
@@ -2093,6 +2303,10 @@ pub const Engine = struct {
                 // A component that names no `record` hook costs nothing here.
                 try callHooks(components, "record", .{ self, level, commands });
                 self.renderer.?.endMain(commands);
+                // Charge the optional HDR overwrite to main, since it sets
+                // the picture that the stages after main consume.
+                if (look.debug_view == .motion)
+                    self.renderer.?.recordMotionDebug(commands);
                 self.mark(commands, .main, .end);
 
                 // What the frame drew, as depth, for compute that reads it.
@@ -2170,6 +2384,8 @@ pub const Engine = struct {
             });
             if (indirect_finished) self.indirect.completion = self.frame_index;
             self.previous_view_projection = view_projection;
+            self.previous_frame_jitter = self.frame_jitter;
+            self.origin_shift = @splat(0);
             self.metrics.record(.submit, phase.split());
 
             // Held rather than unwrapped, so that the last two splits and the

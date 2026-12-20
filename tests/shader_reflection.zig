@@ -65,6 +65,7 @@ const Reflection = struct {
         // both resources and take different descriptor types.
         baseShape: []const u8 = "",
         array: bool = false,
+        combined: bool = false,
         access: []const u8 = "",
         fields: []const Parameter = &.{},
         sizes: []const Size = &.{},
@@ -299,6 +300,12 @@ test "the lights block is what the shaders read, field by field" {
         try expectMirrors(gpu.uniforms.Lights, contents);
         const local = find(contents.fields, "local_shadow") orelse return error.MissingLocalShadow;
         try expectMirrors(gpu.uniforms.LocalShadow, &local.type);
+        const debug = find(contents.fields, "debug") orelse return error.MissingDebug;
+        try testing.expectEqualStrings("vector", debug.type.kind);
+        try testing.expectEqual(@as(u32, 4), debug.type.elementCount);
+        try testing.expectEqualStrings("uint32", try scalarTypeOf(&debug.type));
+        // The shader reads the float bits from the third lane of debug.
+        try testing.expectEqual(2 * @sizeOf(u32), @offsetOf(gpu.uniforms.Debug, "screen_shadow_strength"));
         const ambient = find(contents.fields, "ambient") orelse return error.MissingAmbient;
         try expectMirrors(gpu.uniforms.Ambient, &ambient.type);
         const stars = find(contents.fields, "stars") orelse return error.MissingStars;
@@ -316,16 +323,59 @@ test "the lights block is what the shaders read, field by field" {
     }
 }
 
-// The main pass reads the sun's matrix out of this block. The bake no longer
-// does: it rasterizes through the matrix pushed for it, which the renderer
-// takes from the same fit.
-test "the sun shadow block is what the main pass reads, field by field" {
+test "the scene and application sun lookup match the host block and map bindings" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
 
-    const scene = try parse(arena.allocator(), reflectionFor("scene"));
-    const in_scene = find(scene.parameters, "sun_shadow") orelse return error.MissingSunShadowBlock;
-    try expectMirrors(gpu.uniforms.SunShadow, try block(in_scene));
+    const cases = .{
+        .{ reflectionFor("scene"), @as(u32, 4), @as(u32, gpu.renderer.shadow_set_index) },
+        .{ @embedFile("sun_shadow_app_reflection"), @as(u32, 1), @as(u32, 1) },
+    };
+    const maps = .{
+        .{ "sun_shadow_map", 0 },
+        .{ "sun_depths", 3 },
+        .{ "sun_coarse_map", 4 },
+        .{ "sun_coarse_depths", 5 },
+        .{ "sun_bounds", 6 },
+        .{ "sun_coarse_bounds", 7 },
+    };
+    inline for (cases) |case| {
+        const parsed = try parse(arena.allocator(), case[0]);
+        const sun = find(parsed.parameters, "sun_shadow") orelse return error.MissingSunShadowBlock;
+        try testing.expectEqual(@as(u32, 0), sun.binding.space);
+        try testing.expectEqual(case[1], sun.binding.index);
+        try testing.expectEqual(gpu.vk.DescriptorType.uniform_buffer, try descriptorTypeOf(sun));
+        const contents = try block(sun);
+        try expectMirrors(gpu.uniforms.SunShadow, contents);
+        try testing.expectEqual(@as(u32, 736), try uniformSize(contents));
+        inline for (maps) |map| {
+            const parameter = find(parsed.parameters, map[0]) orelse return error.MissingSunShadowMap;
+            const binding = gpu.shadow.bindings[map[1]];
+            try testing.expectEqual(case[2], parameter.binding.space);
+            try testing.expectEqual(binding.slot, parameter.binding.index);
+            try testing.expectEqual(binding.kind, try descriptorTypeOf(parameter));
+        }
+        if (case[2] == 1) {
+            const frame = find(parsed.parameters, "frame") orelse return error.MissingFrameBlock;
+            try testing.expectEqual(@as(u32, 0), frame.binding.space);
+            try testing.expectEqual(@as(u32, 0), frame.binding.index);
+            try testing.expectEqual(gpu.vk.DescriptorType.uniform_buffer, try descriptorTypeOf(frame));
+            const frame_block = try block(frame);
+            const temporal = find(frame_block.fields, "temporal") orelse return error.MissingTemporalBlock;
+            try testing.expectEqual(@as(u32, 0), temporal.binding.offset);
+            try expectMirrors(gpu.uniforms.TemporalFrame, &temporal.type);
+            const toward = find(frame_block.fields, "toward") orelse return error.MissingSunDirection;
+            try testing.expectEqual(@as(u32, @sizeOf(gpu.uniforms.TemporalFrame)), toward.binding.offset);
+            try testing.expectEqual(@as(u32, @sizeOf([4]f32)), toward.binding.size);
+            try testing.expectEqual(toward.binding.offset + toward.binding.size, try uniformSize(frame_block));
+
+            const caster = find(parsed.parameters, "sun_caster") orelse return error.MissingSunCasterPush;
+            try testing.expectEqualStrings("pushConstantBuffer", caster.binding.kind);
+            const CasterPush = extern struct { view_projection: gpu.Mat4 };
+            try expectMirrors(CasterPush, try block(caster));
+            try testing.expectEqual(@as(u32, @sizeOf(CasterPush)), try uniformSize(try block(caster)));
+        }
+    }
 }
 
 // The bake reads the instance ring the main pass reads, at the same slot in the
@@ -1459,7 +1509,7 @@ test "the occlusion pass reads what the host pushes and binds" {
     }
 }
 
-// The temporal resolve's push block and its four bindings against the host's
+// The temporal resolve's push block and its five bindings against the host's
 // mirror and table.
 test "the temporal resolve reads what the host pushes and binds" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1516,14 +1566,18 @@ test "the probe update reads what the host pushes and binds" {
     }
 }
 
-test "motion is sampled from the scene slot and keeps the shaded varying locations" {
+test "motion is sampled in its own pass and keeps the shaded varying locations" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const parsed = try parse(arena.allocator(), reflectionFor("scene"));
-    const result = find(parsed.parameters, "motion_vectors") orelse return error.MissingMotionResult;
-    try testing.expectEqual(@as(u32, gpu.renderer.scene_set_index), result.binding.space);
-    try testing.expectEqual(gpu.motion.scene_bindings[0].slot, result.binding.index);
-    try testing.expectEqual(gpu.motion.scene_bindings[0].kind, try descriptorTypeOf(result));
+    try testing.expect(find(parsed.parameters, "motion_vectors") == null);
+    const debug = try parse(arena.allocator(), reflectionFor("motion_debug"));
+    const result = find(debug.parameters, "motion_vectors") orelse return error.MissingMotionResult;
+    try testing.expectEqual(@as(u32, 0), result.binding.space);
+    try testing.expectEqual(@as(u32, 0), result.binding.index);
+    try testing.expectEqualStrings("resource", result.type.kind);
+    try testing.expectEqualStrings("texture2D", result.type.baseShape);
+    try testing.expect(!result.type.combined);
 
     for ([_][]const u8{ "motionFragmentMain", "maskFragmentMain", "colourMotionFragmentMain", "colourMaskFragmentMain" }, 0..) |name, axis| {
         const entry = entryPoint(parsed, name) orelse return error.EntryPointMissing;
@@ -1728,7 +1782,7 @@ test "cloud shadow map uses the scene sampler and the frame light selection" {
     try testing.expectEqual(binding.kind, try descriptorTypeOf(parameter));
 }
 
-test "screen shadows use the host push layout bindings and wave size" {
+test "screen shadows use the host push layout, bindings, wave size and sample constants" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const parsed = try parse(arena.allocator(), reflectionFor("screen_shadow"));
@@ -1748,8 +1802,19 @@ test "screen shadows use the host push layout bindings and wave size" {
     const words = lenore.shaders.screen_shadow.spirv;
     var cursor: usize = 5;
     var storage_images: usize = 0;
+    const constants = gpu.screen_shadow.sample_constants;
+    var spec_targets: [constants.len]u32 = @splat(0);
     while (cursor < words.len) : (cursor += words[cursor] >> 16) {
         const opcode = words[cursor] & 0xffff;
+        // SPIR-V grammar, OpDecorate with the SpecId decoration.
+        if (opcode == op_decorate and words[cursor] >> 16 == 4 and words[cursor + 2] == 1) {
+            const id = words[cursor + 3];
+            const index = for (constants, 0..) |constant, index| {
+                if (constant.constant_id == id) break index;
+            } else return error.UnexpectedScreenShadowSpecId;
+            try testing.expectEqual(@as(u32, 0), spec_targets[index]);
+            spec_targets[index] = words[cursor + 1];
+        }
         // Storage images carry a concrete R8 format, with no formatless access.
         if (opcode == 17) try testing.expect(words[cursor + 1] != 55 and words[cursor + 1] != 56);
         if (opcode == 25 and words[cursor + 7] == 2) {
@@ -1758,9 +1823,81 @@ test "screen shadows use the host push layout bindings and wave size" {
         }
     }
     try testing.expectEqual(@as(usize, 1), storage_images);
+    for (spec_targets) |target| try testing.expect(target != 0);
+    const defaults: gpu.screen_shadow.Samples = .{};
+    const scene_defaults: @FieldType(lenore.Look, "screen_shadows") = .{};
+    const expected_defaults = [constants.len]u32{ scene_defaults.samples, scene_defaults.hard_samples, scene_defaults.fade_samples };
+    try testing.expectEqual(expected_defaults, [constants.len]u32{ defaults.march, defaults.hard, defaults.fade });
+    var found: [constants.len]bool = @splat(false);
+    cursor = 5;
+    while (cursor < words.len) : (cursor += words[cursor] >> 16) {
+        // SPIR-V grammar, OpSpecConstant with a single 32-bit literal.
+        if (words[cursor] & 0xffff != 50) continue;
+        for (spec_targets, expected_defaults, &found) |target, expected, *seen| {
+            if (words[cursor + 2] != target) continue;
+            try testing.expectEqual(expected, words[cursor + 3]);
+            seen.* = true;
+        }
+    }
+    for (found) |seen| try testing.expect(seen);
+    try expectScreenShadowArrayLengths(arena.allocator(), words, spec_targets[0]);
     const scene = try parse(arena.allocator(), reflectionFor("scene"));
     const result = find(scene.parameters, "screen_shadow") orelse return error.MissingScreenShadowResult;
     try testing.expectEqual(gpu.renderer.scene_set_index, result.binding.space);
     try testing.expectEqual(gpu.screen_shadow.scene_bindings[0].slot, result.binding.index);
     try testing.expectEqual(gpu.screen_shadow.scene_bindings[0].kind, try descriptorTypeOf(result));
+}
+
+fn expectScreenShadowArrayLengths(allocator: std.mem.Allocator, words: []const u32, march_id: u32) !void {
+    const Kind = enum { other, march_expression, array, specialized_array, array_pointer, specialized_array_pointer };
+    const kinds = try allocator.alloc(Kind, words[3]);
+    defer allocator.free(kinds);
+    @memset(kinds, .other);
+
+    var workgroup_arrays: usize = 0;
+    var function_arrays: usize = 0;
+    var cursor: usize = 5;
+    while (cursor < words.len) {
+        const word_count = words[cursor] >> 16;
+        const operands = words[cursor + 1 .. cursor + word_count];
+        switch (words[cursor] & 0xffff) {
+            // SPIR-V grammar, OpSpecConstantOp. The integer arithmetic used for
+            // these lengths (IAdd, IMul, SDiv) takes IDs for both operands.
+            52 => switch (operands[2]) {
+                128, 132, 135 => {
+                    for (operands[3..]) |id| {
+                        if (id == march_id or kinds[id] == .march_expression) {
+                            kinds[operands[1]] = .march_expression;
+                            break;
+                        }
+                    }
+                },
+                else => {},
+            },
+            // OpTypeArray: result ID, element type, length ID.
+            28 => kinds[operands[0]] = if (kinds[operands[2]] == .march_expression) .specialized_array else .array,
+            // OpTypePointer: result ID, storage class, pointee type.
+            32 => switch (kinds[operands[2]]) {
+                .array => kinds[operands[0]] = .array_pointer,
+                .specialized_array => kinds[operands[0]] = .specialized_array_pointer,
+                else => {},
+            },
+            // OpVariable: result type, result ID, storage class (Workgroup or Function).
+            59 => {
+                const kind = kinds[operands[0]];
+                if (kind == .array_pointer or kind == .specialized_array_pointer) {
+                    switch (operands[2]) {
+                        4 => workgroup_arrays += 1,
+                        7 => function_arrays += 1,
+                        else => return error.UnexpectedScreenShadowArrayStorage,
+                    }
+                    try testing.expectEqual(Kind.specialized_array_pointer, kind);
+                }
+            },
+            else => {},
+        }
+        cursor += word_count;
+    }
+    try testing.expectEqual(@as(usize, 1), workgroup_arrays);
+    try testing.expectEqual(@as(usize, 4), function_arrays);
 }

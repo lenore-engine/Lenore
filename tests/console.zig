@@ -1,5 +1,6 @@
 const std = @import("std");
 const lenore = @import("lenore");
+const platform = @import("lenore-platform");
 
 const testing = std.testing;
 
@@ -18,6 +19,59 @@ test "a console opens with its prefix typed and the caret after it" {
 
     console.hide();
     try testing.expect(!console.open);
+}
+
+test "paste inserts at the caret and ends completion and history recall" {
+    var console: lenore.Console = .{ .font = 0 };
+    console.show("/ab");
+    console.state.caret = 2;
+    console.state.anchor = 2;
+    console.cycle_selected = 0;
+    console.recalled = 1;
+
+    console.paste("é");
+
+    try testing.expectEqualStrings("/aéb", console.line());
+    try testing.expectEqual(@as(usize, 4), console.state.caret);
+    try testing.expectEqual(console.state.caret, console.state.anchor);
+    try testing.expectEqual(@as(?usize, null), console.cycle_selected);
+    try testing.expectEqual(@as(usize, 0), console.recalled);
+}
+
+test "paste replaces the selection with the first line and maps controls to spaces" {
+    var console: lenore.Console = .{ .font = 0 };
+    for ([_][]const u8{ "\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}" }) |line_break| {
+        console.show("/old tail");
+        console.state.caret = 1;
+        console.state.anchor = 4;
+        var buffer: [32]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "new\targ\x16x{s}\xffignored", .{line_break});
+
+        console.paste(text);
+
+        try testing.expectEqualStrings("/new arg x tail", console.line());
+        try testing.expectEqual(@as(usize, 10), console.state.caret);
+        try testing.expectEqual(console.state.caret, console.state.anchor);
+    }
+}
+
+test "paste refuses an insertion that exceeds the line capacity or contains invalid UTF-8" {
+    var console: lenore.Console = .{ .font = 0 };
+    const full: [console.buffer.len]u8 = @splat('a');
+    console.show(full[0 .. full.len - 1]);
+
+    console.paste("é");
+    try testing.expectEqualStrings(full[0 .. full.len - 1], console.line());
+    console.paste("\xff");
+    try testing.expectEqualStrings(full[0 .. full.len - 1], console.line());
+    console.paste("a");
+    try testing.expectEqualStrings(&full, console.line());
+    console.paste("b");
+    try testing.expectEqualStrings(&full, console.line());
+
+    console.state.anchor -= 1;
+    console.paste("b");
+    try testing.expectEqualStrings(full[0 .. full.len - 1] ++ "b", console.line());
 }
 
 test "a prefix and a reply longer than their buffers are cut, not refused" {
@@ -198,16 +252,17 @@ test "submission keeps a bounded history and recall returns to an empty line" {
 test "Tab cycles the saved prefix forwards and backwards and show resets it" {
     var console: Console = .{ .font = 0 };
     var context: Context = .{};
+    var window: platform.Window = undefined;
     console.show("/pi");
-    Registry.press(&context, &console, .{ .physical = .tab, .action = .release });
+    Registry.press(&context, &console, &window, .{ .physical = .tab, .action = .release });
     try testing.expectEqualStrings("/pi", console.line());
-    Registry.press(&context, &console, .{ .physical = .tab, .action = .press });
+    Registry.press(&context, &console, &window, .{ .physical = .tab, .action = .press });
     try testing.expectEqualStrings("/ping", console.line());
-    Registry.press(&context, &console, .{ .physical = .tab, .action = .repeat });
+    Registry.press(&context, &console, &window, .{ .physical = .tab, .action = .repeat });
     try testing.expectEqualStrings("/pick", console.line());
     console.complete(Registry.syntax, false);
     try testing.expectEqualStrings("/ping", console.line());
-    Registry.press(&context, &console, .{ .physical = .tab, .action = .press, .modifiers = .{ .shift = true } });
+    Registry.press(&context, &console, &window, .{ .physical = .tab, .action = .press, .modifiers = .{ .shift = true } });
     try testing.expectEqualStrings("/pick", console.line());
     try testing.expectEqual(console.state.len, console.state.caret);
     console.show("time set n");
@@ -217,15 +272,15 @@ test "Tab cycles the saved prefix forwards and backwards and show resets it" {
     try testing.expectEqualStrings("time set noon", console.line());
     console.press(.arrow_up);
     try testing.expectEqual(@as(?usize, null), console.cycle_selected);
-    Registry.press(&context, &console, .{ .physical = .escape, .action = .repeat });
+    Registry.press(&context, &console, &window, .{ .physical = .escape, .action = .repeat });
     try testing.expect(console.open);
     console.show("ping");
-    Registry.press(&context, &console, .{ .physical = .enter, .action = .repeat });
+    Registry.press(&context, &console, &window, .{ .physical = .enter, .action = .repeat });
     try testing.expectEqual(@as(usize, 0), context.calls);
-    Registry.press(&context, &console, .{ .physical = .numpad_enter, .action = .press });
+    Registry.press(&context, &console, &window, .{ .physical = .numpad_enter, .action = .press });
     try testing.expectEqual(@as(usize, 1), context.calls);
-    Registry.press(&context, &console, .{ .physical = .arrow_up, .action = .repeat });
+    Registry.press(&context, &console, &window, .{ .physical = .arrow_up, .action = .repeat });
     try testing.expectEqualStrings("ping", console.line());
-    Registry.press(&context, &console, .{ .physical = .escape, .action = .press });
+    Registry.press(&context, &console, &window, .{ .physical = .escape, .action = .press });
     try testing.expect(!console.open);
 }

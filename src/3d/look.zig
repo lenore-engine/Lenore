@@ -224,23 +224,29 @@ pub const Look = struct {
         };
     }
 
-    // Screen-space sun visibility from the prepass camera, or null when no
-    // shadowed sun or usable settings are present. `view_projection` is the
+    // Screen-space light visibility from the prepass camera, or null when no
+    // usable light direction or settings are present. `view_projection` is the
     // prepass's device matrix, jitter included, and `depth_size` the depth
     // target it wrote.
     pub fn screenShadowFrame(self: *const Look, toward_sun: ?res.Vec3, view_projection: zm.Mat, depth_size: [2]i32) ?gpu.screen_shadow.Frame {
         const settings = self.screen_shadows;
-        if (!settings.enabled or !(settings.surface_thickness > 0) or
-            !std.math.isFinite(settings.surface_thickness) or
-            !(settings.bilinear_threshold >= 0) or !std.math.isFinite(settings.bilinear_threshold) or
-            !(settings.contrast >= 1) or !std.math.isFinite(settings.contrast)) return null;
-        const toward = toward_sun orelse return null;
+        if (!settings.enabled or !settings.valid()) return null;
+        const toward = if (settings.toward) |direction| override: {
+            if (!std.math.isFinite(direction[0]) or !std.math.isFinite(direction[1]) or
+                !std.math.isFinite(direction[2])) return null;
+            const largest = @max(@abs(direction[0]), @abs(direction[1]), @abs(direction[2]));
+            if (largest == 0) return null;
+            const scaled = [3]f32{ direction[0] / largest, direction[1] / largest, direction[2] / largest };
+            const length = @sqrt(scaled[0] * scaled[0] + scaled[1] * scaled[1] + scaled[2] * scaled[2]);
+            break :override [3]f32{ scaled[0] / length, scaled[1] / length, scaled[2] / length };
+        } else toward_sun orelse return null;
         const projected = zm.mul(zm.f32x4(toward[0], toward[1], toward[2], 0), view_projection);
         // Bend takes clip Y up, so undo only the Vulkan Y flip, after the
         // projection.
         const light = [4]f32{ projected[0], -projected[1], projected[2], projected[3] };
         const list = scene.screen_shadow.buildDispatchList(light, depth_size, .{ 0, 0 }, depth_size);
         var frame: gpu.screen_shadow.Frame = .{
+            .samples = .{ .march = settings.samples, .hard = settings.hard_samples, .fade = settings.fade_samples },
             .light_coordinate = list.light_coordinate,
             .dispatches = undefined,
             .count = list.count,

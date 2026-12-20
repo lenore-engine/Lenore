@@ -104,9 +104,13 @@ pub const Sky = struct {
     //
     // RGBA32F for the tables, which keeps the host's f32 values whole; the
     // alpha is unused. The cube is RGBA16F and the split-sum table RG16F.
-    pub fn setAtmosphere(self: *Sky, device: Device, renderer: *gpu.Renderer, atmosphere: scene.Atmosphere, tables: *const scene.Tables) !void {
+    //
+    // `viewer_km` is the altitude the sky is seen from, above the atmosphere
+    // too, where the cube shows it from outside.
+    pub fn setAtmosphere(self: *Sky, device: Device, renderer: *gpu.Renderer, atmosphere: scene.Atmosphere, tables: *const scene.Tables, viewer_km: f32) !void {
         if (renderer.atmosphere_shader == null) return error.AtmosphereDisabled;
         try atmosphere.validate();
+        if (!std.math.isFinite(viewer_km) or viewer_km < 0) return error.InvalidAltitude;
         try device.context.waitIdle();
         const bank = self.tables.next();
         const keys = self.tables.keys[bank];
@@ -149,7 +153,7 @@ pub const Sky = struct {
 
         var environment = try gpu.environment.Environment.neutral(device.textures);
         environment.lut = brdf.?;
-        try renderer.setAtmosphere(atmosphereParameters(atmosphere), transmittance, multiple, environment);
+        try renderer.setAtmosphere(atmosphereParameters(atmosphere, viewer_km), transmittance, multiple, environment);
 
         self.tables.commit(device.textures, bank);
         self.brdf = brdf;
@@ -340,10 +344,9 @@ pub fn readCube(device: Device, renderer: *gpu.Renderer, output: [][4]f16) !void
 }
 
 // `gpu.atmosphere.Parameters`' rows, in the order its comment lists them.
-// The viewer stands at the reference's offset above the ground, taken as the
-// f32 difference of the two radii, which is the altitude the host's march
-// starts from too.
-fn atmosphereParameters(a: scene.Atmosphere) gpu.atmosphere.Parameters {
+// The viewer's altitude is taken as the f32 difference of the two radii,
+// which is the altitude the host's march starts from too.
+pub fn atmosphereParameters(a: scene.Atmosphere, viewer_km: f32) gpu.atmosphere.Parameters {
     return .{ .rows = .{
         .{ a.bottom_radius, a.top_radius, a.rayleigh_scale_height, a.mie_scale_height },
         .{ a.rayleigh_scattering[0], a.rayleigh_scattering[1], a.rayleigh_scattering[2], 0 },
@@ -352,7 +355,7 @@ fn atmosphereParameters(a: scene.Atmosphere) gpu.atmosphere.Parameters {
         .{ a.ozone_absorption[0], a.ozone_absorption[1], a.ozone_absorption[2], 0 },
         .{ a.ozone_layer_width, a.ozone_linear_0, a.ozone_constant_0, a.ozone_linear_1 },
         .{ a.ozone_constant_1, a.aerosol, a.ozone, a.mie_g },
-        .{ a.sky_samples_min, a.sky_samples_max, (a.bottom_radius + scene.planet_radius_offset) - a.bottom_radius, 0 },
+        .{ a.sky_samples_min, a.sky_samples_max, (a.bottom_radius + viewer_km) - a.bottom_radius, 0 },
         .{ a.ground_albedo[0], a.ground_albedo[1], a.ground_albedo[2], 0 },
         .{ a.bottom_radius + a.airglow_bottom, a.bottom_radius + a.airglow_top, a.airglow_field, 0 },
     } };

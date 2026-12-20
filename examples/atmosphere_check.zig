@@ -1,5 +1,7 @@
 // The device's sky against the host's: renders the atmosphere cube for five
-// heights of the sun, reads level zero back, and compares texels in chosen
+// heights of the sun from the ground and one from 20 000 km up, where the
+// march starts at the top of the atmosphere, reads level zero back, and
+// compares texels in chosen
 // directions and on a grid over every face with `scene.skyRadiance` along
 // each texel's exact direction. It proves the shader's port of the march, the
 // cube's face convention and the units at once, which no host test can.
@@ -54,13 +56,17 @@ fn compare(
     zenith: [3]f32,
     moon: [3]f32,
     moon_top: f32,
+    viewer: f32,
     index: usize,
     label: []const u8,
 ) !f32 {
     const d = try direction(index);
-    const unit = try scene.skyRadiance(tables, a, scene.planet_radius_offset, d, sun);
-    const lunar = try scene.skyRadiance(tables, a, scene.planet_radius_offset, d, moon);
-    const glow = try scene.airglowRadiance(tables, a, scene.planet_radius_offset, d, zenith);
+    const unit = try scene.skyRadiance(tables, a, viewer, d, sun);
+    const lunar = try scene.skyRadiance(tables, a, viewer, d, moon);
+    // The airglow takes a viewer inside the atmosphere; the orbit case runs
+    // with none.
+    const dark = zenith[0] == 0 and zenith[1] == 0 and zenith[2] == 0;
+    const glow: [3]f32 = if (dark) .{ 0, 0, 0 } else try scene.airglowRadiance(tables, a, viewer, d, zenith);
     var expected: [3]f32 = undefined;
     var actual: [3]f32 = undefined;
     var relative: f32 = 0;
@@ -124,12 +130,40 @@ pub fn main() !void {
             .{ .name = "45 degrees up", .d = .{ 0, 0.70710678, 0.70710678 } },
             .{ .name = "below horizon", .d = .{ 0, -0.5, 0.8660254 } },
         };
-        for (targets) |target| maximum = @max(maximum, try compare(tables, a, pixels, sun, top, zenith, moon, moon_top, try nearest(target.d), target.name));
+        for (targets) |target| maximum = @max(maximum, try compare(tables, a, pixels, sun, top, zenith, moon, moon_top, scene.planet_radius_offset, try nearest(target.d), target.name));
         // All faces and corners test signs that a zenith/horizon-only check
         // would miss. Read exactly the stored level-zero texels, without a
         // cube sampler or filtering hiding a face convention error.
         for (0..6) |face| for ([_]usize{ 0, 64, 127 }) |y| for ([_]usize{ 0, 64, 127 }) |x| {
-            maximum = @max(maximum, try compare(tables, a, pixels, sun, top, zenith, moon, moon_top, face * side * side + y * side + x, "face grid"));
+            maximum = @max(maximum, try compare(tables, a, pixels, sun, top, zenith, moon, moon_top, scene.planet_radius_offset, face * side * side + y * side + x, "face grid"));
+        };
+    }
+
+    // From orbit: straight down through the air to the ground, the limb
+    // grazed 30 km up, and space beside it.
+    {
+        const orbit: f32 = 20000;
+        const top: f32 = 10000;
+        const angle: f32 = 30.0 * std.math.pi / 180.0;
+        const sun = [3]f32{ 0, @sin(angle), @cos(angle) };
+        const none: [3]f32 = .{ 0, 0, 0 };
+        try engine.setAtmosphereSeenFrom(a, tables, orbit);
+        try engine.relightMoon(sun, 0);
+        try engine.setAirglow(none);
+        try engine.relightSky(sun, top);
+        try engine.readSkyCube(pixels);
+        std.debug.print("from {d} km up, sun elevation 30 degrees\n", .{orbit});
+        const grazing = (a.bottom_radius + 30) / (a.bottom_radius + orbit);
+        const below = @sqrt(1 - grazing * grazing);
+        const targets = [_]struct { name: []const u8, d: [3]f32 }{
+            .{ .name = "nadir", .d = .{ 0, -1, 0 } },
+            .{ .name = "limb toward", .d = .{ 0, -below, grazing } },
+            .{ .name = "limb away", .d = .{ 0, -below, -grazing } },
+            .{ .name = "space", .d = .{ 0, 1, 0 } },
+        };
+        for (targets) |target| maximum = @max(maximum, try compare(tables, a, pixels, sun, top, none, sun, 0, orbit, try nearest(target.d), target.name));
+        for (0..6) |face| for ([_]usize{ 0, 64, 127 }) |y| for ([_]usize{ 0, 64, 127 }) |x| {
+            maximum = @max(maximum, try compare(tables, a, pixels, sun, top, none, sun, 0, orbit, face * side * side + y * side + x, "orbit grid"));
         };
     }
     std.debug.print("max relative error={d:.5}; tolerance={d:.5}\n", .{ maximum, tolerance });

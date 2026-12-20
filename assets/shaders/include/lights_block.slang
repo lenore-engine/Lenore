@@ -151,7 +151,8 @@ struct LightsUbo
     // Where the probes stand; `enabled` zero is no field.
     ProbeGridParams probe_grid;
     // Mirrors `uniforms.Debug`: x is the `DebugView`, zero the shaded frame;
-    // y the temporary `probe_test` bits.
+    // y is the temporary `probe_test` bits. The engine packs the sun's
+    // screen-space visibility blend per frame as float bits in z. w is padding.
     uint4 debug;
     Halo halo;
     Clouds clouds;
