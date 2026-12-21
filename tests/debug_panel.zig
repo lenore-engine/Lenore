@@ -55,3 +55,13 @@ test "choices split the control and a checkbox is square at its start" {
     try testing.expectEqual(box.height, box.width);
     try testing.expectEqual(control.x, box.x);
 }
+
+test "tabs split the whole row, caption included" {
+    const layout: Layout = .of(.{ 1280, 720 }, 18, 1, .left, 400);
+    const row = layout.whole(0);
+    const first = layout.tab(0, 0, 3);
+    const last = layout.tab(0, 2, 3);
+    try testing.expectEqual(row.x, first.x);
+    try testing.expectApproxEqAbs(row.x + row.width, last.x + last.width, 0.001);
+    try testing.expectEqual(row.height, first.height);
+}

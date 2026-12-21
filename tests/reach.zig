@@ -112,6 +112,7 @@ fn panelRows(rows: *lenore.debug.PanelRows, settings: *PanelSettings) !void {
     _ = try rows.checkbox("checkbox", &settings.on);
     _ = try rows.slider("slider", &settings.amount, .{ .min = 0, .max = 1, .step = 0.1 }, "{d:.1}");
     _ = try rows.choice("choice", &.{ "one", "two" }, &settings.picked);
+    try rows.tabs(&.{ "one", "two" }, &settings.picked);
 }
 
 fn panelRegions(panel: *lenore.debug.Panel, engine: *lenore.Engine, ui: *imui.WidgetContext, settings: *PanelSettings) !void {

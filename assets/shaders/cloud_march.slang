@@ -36,6 +36,7 @@ struct CameraUbo
 // The environment, for the sky over the layer and the air in front of it.
 [[vk::binding(2, 1)]] SamplerCube ggx_environment;
 
+#include "include/math.slang"
 #include "include/lights_block.slang"
 
 #include "include/clouds.slang"
@@ -104,8 +105,6 @@ bool skyInBlock(int2 corner)
     }
     return false;
 }
-
-static const float pi = 3.14159265358979;
 
 // How many steps the view ray takes through the shell, and toward the sun
 // from each sample in a cloud, is the layer's (`Clouds.steps`, `least_steps`,

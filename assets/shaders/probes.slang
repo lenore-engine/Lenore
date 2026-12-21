@@ -14,6 +14,7 @@
 // workgroup reads a probe another is in the middle of rewriting. The host
 // swaps the pair between updates.
 
+#include "include/math.slang"
 #include "include/lights.slang"
 #include "include/probe_field.slang"
 
@@ -67,7 +68,6 @@ float4 probeCoefficient(uint slot)
 [[vk::binding(6, 0)]] RWStructuredBuffer<float2> next_moments;
 
 static const uint rays_per_probe = 64;
-static const float pi = 3.14159265359;
 static const float golden_angle = 2.39996322973;
 
 // How far off a surface a shadow ray starts, in metres. The geometry is
@@ -229,7 +229,7 @@ ProbeRay traceProbeRay(ProbeGridParams grid, float3 origin, float3 direction)
         result.escaped = 1;
     }
 
-    const float luminance = dot(result.radiance, float3(0.2126, 0.7152, 0.0722));
+    const float luminance = dot(result.radiance, luma_weights);
     if (luminance > update.max_ray_radiance)
         result.radiance *= update.max_ray_radiance / luminance;
     return result;

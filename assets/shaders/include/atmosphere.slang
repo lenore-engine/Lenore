@@ -1,4 +1,7 @@
 #pragma once
+
+#include "math.slang"
+
 // The atmosphere's transport, device side: a port of `lenore-scene`'s
 // atmosphere (Hillaire, "A Scalable and Production Ready Sky and Atmosphere
 // Rendering Technique", EGSR 2020), itself a port of Epic's reference,
@@ -55,8 +58,6 @@ struct Atmosphere
 // and `Sampler2D multiple_lut`, before including this, at bindings of its own
 // choosing: the transport takes no descriptor slots, so a module with other
 // bindings can use it.
-
-static const float pi = 3.141592653589793;
 
 // Altitude above the bottom sphere: |p + bottom| - bottom, written so the two
 // large terms cancel exactly.

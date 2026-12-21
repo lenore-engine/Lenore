@@ -33,6 +33,7 @@ struct CameraUbo
     float4 jitter;
 };
 
+#include "include/math.slang"
 #include "include/lights_block.slang"
 
 // The indirect-light probe field, written by probes.slang and read by
@@ -632,7 +633,7 @@ float localVisibility(Light light, float3 world_position, float3 geometric_norma
     // world width of one texel at that distance.
     const float receiver = clip.w;
     const float texel_world = light.shadow_texel_slope * receiver;
-    const float spin = shadowNoise(pixel) * 6.28318530718;
+    const float spin = shadowNoise(pixel) * tau;
 
     // A caster at distance b from the light shades the point if it lies in the
     // cone from the point to the light's disk, whose radius there is
@@ -678,8 +679,6 @@ float localVisibility(Light light, float3 world_position, float3 geometric_norma
     visible /= float(soft_taps);
     return 1.0 - (1.0 - visible) * strength;
 }
-
-static const float pi = 3.14159265;
 
 // Mirrors the bits of `material_storage.texture_present` used by this pass.
 // Base colour has no bit: a material without one is bound to white.
@@ -882,7 +881,6 @@ float3 surroundingIrradiance(float3 position, float3 normal, float3 to_eye, floa
 {
     const float3 open = ambientIrradiance(normal, extra);
     if (lights.probe_grid.enabled == 0) return open;
-    const float pi = 3.14159265358979;
     return sampleProbeField(lights.probe_grid, position, normal, to_eye, open * pi) * (1.0 / pi);
 }
 
@@ -951,7 +949,6 @@ ProbeLookup probeLightAt(float2 pixel, float3 position)
         along = probe_light_along.Load(int3(nearest_texel, 0));
         weight_sum = 1.0;
     }
-    const float pi = 3.14159265358979;
     ProbeLookup lookup;
     lookup.irradiance = irradiance.rgb * (pi / weight_sum);
     lookup.visible = irradiance.a / weight_sum;
@@ -1017,7 +1014,6 @@ float3 imageBasedLight(
         // share is near one and the environment stays sharp; in a closed
         // room it is near zero and the room reflects itself, blurred to the
         // probes' second-order harmonics.
-        const float pi = 3.14159265358979;
         const float3 open = ambientIrradiance(normal, extra);
         const float3 open_along = ambientIrradiance(reflection);
         const ProbeLookup lookup = screen
@@ -1038,7 +1034,7 @@ float3 imageBasedLight(
     // this patch of surface and stored. The cache holds irradiance, and what
     // leaves a diffuse surface is that over pi, which is the convention the
     // environment's prefiltered map already arrives in.
-    const float3 stored = lightmap.Sample(uv1).rgb * (1.0 / 3.14159265358979);
+    const float3 stored = lightmap.Sample(uv1).rgb * (1.0 / pi);
     const float3 diffuse = (irradiance + stored) * base;
     const float3 metal = iblFresnel(base, roughness, n_dot_v, f_ab) * specular;
     const float3 dielectric = lerp(
@@ -1236,7 +1232,7 @@ float4 shade(Varying varying, float4 vertex_colour, bool front_facing)
         if (light.kind == 0 && index == sun_shadow.light)
         {
             cloud = cloudLight(varying.world_position, -light.direction);
-            extra += light.colour * (light.intensity * cloud.y * max(-light.direction.y, 0.0) / 3.14159265358979);
+            extra += light.colour * (light.intensity * cloud.y * max(-light.direction.y, 0.0) / pi);
         }
         if (outsideClip(light, varying.world_position)) continue;
 
@@ -1286,7 +1282,7 @@ float4 shade(Varying varying, float4 vertex_colour, bool front_facing)
                 varying.world_position,
                 geometric_normal,
                 varying.position.xy,
-                light.intensity * attenuation * lambert * dot(light.colour, float3(0.2126, 0.7152, 0.0722)));
+                light.intensity * attenuation * lambert * dot(light.colour, luma_weights));
 
         const float3 reflected = brdf(base, metallic, alpha, normal, to_light, to_eye);
         radiance += reflected * light.colour * (light.intensity * attenuation * lambert);

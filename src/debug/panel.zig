@@ -177,10 +177,19 @@ pub const Layout = struct {
 
     // Choice `choice_index` of `count`, side by side across the control.
     pub fn choice(self: Layout, index: u32, choice_index: usize, count: usize) imui.LogicalRect {
-        var rect = self.control(index);
+        return across(self.control(index), choice_index, count);
+    }
+
+    // Tab `tab_index` of `count`, side by side across the whole row.
+    pub fn tab(self: Layout, index: u32, tab_index: usize, count: usize) imui.LogicalRect {
+        return across(self.whole(index), tab_index, count);
+    }
+
+    fn across(row: imui.LogicalRect, part: usize, count: usize) imui.LogicalRect {
+        var rect = row;
         const n: f32 = @floatFromInt(count);
         const each = @max(0, (rect.width - row_gap * (n - 1)) / n);
-        rect.x += @as(f32, @floatFromInt(choice_index)) * (each + row_gap);
+        rect.x += @as(f32, @floatFromInt(part)) * (each + row_gap);
         rect.width = each;
         return rect;
     }
@@ -197,6 +206,9 @@ pub const Rows = struct {
     layout: Layout,
     scale: imui.ScaleFactor,
     next: u32 = 0,
+    // A tab pressed while drawing, applied once every row is drawn: the rows
+    // after it were registered for the tab selected before the press.
+    pressed: ?struct { selected: *usize, tab: usize } = null,
 
     fn take(self: *Rows) u32 {
         const index = self.next;
@@ -349,6 +361,33 @@ pub const Rows = struct {
             },
         }
     }
+
+    // A row of buttons across the whole width, one per name, the selected
+    // one filled. What the caller writes below it may depend on `selected`.
+    // A press moves `selected` after this frame's rows are drawn, so the new
+    // tab's rows appear on the next frame. One press is kept per frame.
+    pub fn tabs(self: *Rows, comptime names: []const []const u8, selected: *usize) !void {
+        comptime std.debug.assert(names.len > 0 and names.len <= max_choices);
+        const index = self.take();
+        switch (self.phase) {
+            .counting => {},
+            .registering => {
+                for (0..names.len) |i| {
+                    try self.ui.register(key(index, i), try self.rect(self.layout.tab(index, i, names.len)), .{ .focusable = true });
+                }
+            },
+            .drawing => {
+                for (names, 0..) |name, i| {
+                    const logical = self.layout.tab(index, i, names.len);
+                    const fill = if (selected.* == i) palette.chosen else palette.control;
+                    if (try self.ui.button(key(index, i), try self.rect(logical), buttonStyle(fill), true) and selected.* != i) {
+                        self.pressed = .{ .selected = selected, .tab = i };
+                    }
+                    try self.label(logical, choice_style, name);
+                }
+            },
+        }
+    }
 };
 
 pub const Panel = struct {
@@ -418,6 +457,7 @@ pub const Panel = struct {
         try ui.pushClip(plate);
         defer ui.popClip();
         try fill(&rows, context);
+        if (rows.pressed) |pressed| pressed.selected.* = pressed.tab;
     }
 
     // Counts the rows and lays them out, and returns the pen for `phase`.

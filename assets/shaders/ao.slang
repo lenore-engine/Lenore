@@ -36,6 +36,8 @@
 // raw estimate, and `blurMain` runs once along X into a second image and once
 // along Y back into the first.
 
+#include "include/math.slang"
+
 // Mirrors `ao.PushConstants`. Both fragment entry points read it whole.
 struct AoPushConstants
 {
@@ -176,7 +178,6 @@ float tapDistance(float2 uv, float pixels, int2 base, int levels)
 
 static const uint slice_count = 2;
 static const uint steps_per_side = 3;
-static const float pi = 3.14159265359;
 // XeGTAO.h's default falloff range; the rest of the radius has full weight.
 static const float falloff_share = 0.615;
 
@@ -237,7 +238,7 @@ float4 occlusionMain(Varying varying) : SV_Target
 
         // Start at the normal's tangent horizons. Falloff blends each sample's
         // cosine back to this low horizon, as in XeGTAO, before taking the max.
-        const float2 low_horizon = float2(cos(n + pi * 0.5), cos(n - pi * 0.5));
+        const float2 low_horizon = float2(cos(n + half_pi), cos(n - half_pi));
         float2 horizon = low_horizon;
         for (uint step = 0; step < steps_per_side; ++step)
         {

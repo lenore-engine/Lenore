@@ -1,3 +1,4 @@
+#include "include/math.slang"
 #include "include/stars.slang"
 // The background: the environment the scene lights itself from, drawn wherever
 // no opaque surface stands.
@@ -58,8 +59,6 @@ struct CameraUbo
 [[vk::binding(16, 1)]] Sampler2D cloud_layer;
 
 [[vk::binding(22, 1)]] Sampler2D moon_map;
-
-static const float pi = 3.14159265358979;
 
 // The sine of the sun's angular radius, 0.267 degrees, which is the disc every
 // directional light is drawn as. A light has no size of its own, so they all
@@ -148,7 +147,7 @@ float4 fragmentMain(Varying varying) : SV_Target
         // relative optical air mass for apparent elevation above the horizon.
         const float m = 1.0 / (sin(h) + 0.50572 * pow(h * (180.0 / pi) + 6.07995, -1.6364));
         const float3 T = pow(saturate(field.zenith_transmittance), m);
-        const float2 uv = float2(frac(atan2(s.y, s.x) / (2.0 * pi)),
+        const float2 uv = float2(frac(atan2(s.y, s.x) / tau),
             0.5 - asin(clamp(s.z, -1.0, 1.0)) / pi);
         float3 stars = field.map_gain * star_map.SampleLevel(uv, 0.0).rgb * T;
         const uint cell = starCellOf(s, field.cells_per_face);
@@ -163,7 +162,7 @@ float4 fragmentMain(Varying varying) : SV_Target
             const float sine = length(cross(s, star.direction));
             const float a = atan2(sine, dot(s, star.direction));
             stars += min(field.gain * star.flux * exp(-a * a / (2.0 * sigma * sigma))
-                / (2.0 * pi * sigma * sigma) * T, hdr_largest);
+                / (tau * sigma * sigma) * T, hdr_largest);
         }
         sky += min(stars, hdr_largest);
     }
@@ -235,7 +234,7 @@ float4 fragmentMain(Varying varying) : SV_Target
             glow_sum += bright * (moon_glow_near * exp(-apart / moon_glow_near_degrees)
                 + moon_glow_far * exp(-apart / moon_glow_far_degrees));
         }
-        const float3 white = dot(moon.radiance, float3(0.2126, 0.7152, 0.0722)).xxx;
+        const float3 white = dot(moon.radiance, luma_weights).xxx;
         const float3 glow = min(white * (glow_sum / 17.0), hdr_largest);
         const float edge = max(fwidth(off), 1.0e-7);
         const float coverage = dot(direction, c) > 0.0
@@ -253,7 +252,7 @@ float4 fragmentMain(Varying varying) : SV_Target
             const float3 east = cross(c, up);
             const float longitude = atan2(dot(n, east), dot(n, f));
             const float latitude = asin(clamp(dot(n, up), -1.0, 1.0));
-            const float2 uv = float2(0.5 + longitude / (2.0 * pi), 0.5 - latitude / pi);
+            const float2 uv = float2(0.5 + longitude / tau, 0.5 - latitude / pi);
             // The map is a stretched mosaic, its range tens of times the
             // Moon's: maria and highlands differ by about two in albedo, so
             // its contrast about the mean is cut to `moon_contrast`.
@@ -272,7 +271,7 @@ float4 fragmentMain(Varying varying) : SV_Target
             // exposure. Whiter than its light, as the eye and the camera see
             // it, not the warm tint its reflectance gives the ground.
             const float3 shaded = moon.radiance * albedo * lit;
-            const float3 L = min(lerp(dot(shaded, float3(0.2126, 0.7152, 0.0722)).xxx, shaded, 0.3), hdr_largest);
+            const float3 L = min(lerp(dot(shaded, luma_weights).xxx, shaded, 0.3), hdr_largest);
             // The moon hides what lies behind it (the stars, the Milky Way),
             // not the air in front of it: `air` is the atmosphere's own light
             // along the view, which stays over the disc. Replacing it all made

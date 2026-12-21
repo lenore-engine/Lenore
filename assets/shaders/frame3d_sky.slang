@@ -1,11 +1,10 @@
+#include "include/math.slang"
 #include "include/frame3d.slang"
 
 // Set 1, the background's own (`sky.zig`).
 [[vk::binding(0, 1)]] SamplerCube star_sky;
 [[vk::binding(1, 1)]] Sampler2D moon_map;
 [[vk::binding(2, 1)]] Sampler3D moon_glow;
-
-static const float pi = 3.14159265358979;
 
 // The night sky below is `sky.slang`'s, with the stars and the moon's glow
 // baked (`lenore-scene` `star_sky`, `moon_glow`).
@@ -76,7 +75,7 @@ float3 moonGlow(float3 ray, float3 c, float3 radiance)
     // Texel centres: the bake's first and last samples are the axes' ends.
     const float3 size = float3(128.0, 32.0, 32.0);
     const float3 uvw = (at * (size - 1.0) + 0.5) / size;
-    const float3 white = dot(radiance, float3(0.2126, 0.7152, 0.0722)).xxx;
+    const float3 white = dot(radiance, luma_weights).xxx;
     return min(white * moon_glow.SampleLevel(uvw, 0.0).r, hdr_largest);
 }
 
@@ -93,13 +92,13 @@ float3 moonDisc(float3 ray, float3 c, float r, float3 north)
     const float3 east = cross(c, north);
     const float longitude = atan2(dot(n, east), dot(n, f));
     const float latitude = asin(clamp(dot(n, north), -1.0, 1.0));
-    const float2 uv = float2(0.5 + longitude / (2.0 * pi), 0.5 - latitude / pi);
+    const float2 uv = float2(0.5 + longitude / tau, 0.5 - latitude / pi);
     const float albedo = lerp(1.0, moon_map.SampleLevel(uv, 0.0).r / max(light.moon_north.w, 1.0e-7), moon_contrast);
     const float mu0 = max(dot(n, light.sun_toward.xyz), 0.0);
     const float mu = max(dot(n, f), 1.0e-4);
     const float lit = 2.0 * mu0 / (mu0 + mu) + light.moon_toward.w;
     const float3 shaded = light.moon_disc.rgb * albedo * lit;
-    return min(lerp(dot(shaded, float3(0.2126, 0.7152, 0.0722)).xxx, shaded, 0.3), hdr_largest);
+    return min(lerp(dot(shaded, luma_weights).xxx, shaded, 0.3), hdr_largest);
 }
 
 [shader("fragment")]

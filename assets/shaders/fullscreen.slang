@@ -1,4 +1,5 @@
 #include "include/fullscreen.slang"
+#include "include/tonemap.slang"
 
 // The HDR scene target, written by the main pass and read here.
 [[vk::binding(0, 0)]]
@@ -21,6 +22,16 @@ struct OverlayTape
     float tear;
 };
 
+// `overlay_glow.Block`: the tape, then the overlay composite's dark rows, one
+// in every `scanline_period` pixels, each kept to `1 - scanline_depth` of its
+// light. A period below two draws none.
+struct OverlayBlock
+{
+    OverlayTape tape;
+    float scanline_period;
+    float scanline_depth;
+};
+
 struct PostPushConstants
 {
     float exposure;
@@ -30,31 +41,26 @@ struct PostPushConstants
     // a window admitting one level fewer does not dim the glow.
     float bloom;
 
-    // The overlay composite's dark rows, one in every `scanline_period`
-    // pixels, each kept to `1 - scanline_depth` of its light. A period below
-    // two draws none. Zero on every other entry point, which reads neither.
-    float scanline_period;
-    float scanline_depth;
+    // `post.Tone`: 0 PBR Neutral, 1 ACES. Read by the two present entry points.
+    uint tone;
+    float reserved;
 
-    // The overlay composite's tape. At offset 16, where an application's
+    // The overlay composite's block. At offset 16, where an application's
     // bytes start (`post.application_offset`); every other entry point leaves
     // them to the application and does not read them.
-    OverlayTape tape;
+    OverlayBlock overlay;
 };
 
 [[vk::push_constant]]
 ConstantBuffer<PostPushConstants> post;
 
-// KhronosGroup/ToneMapping, PBR_Neutral specification.
+// KhronosGroup/ToneMapping, PBR_Neutral specification, with the toe taken
+// per channel (`post.toneMap` says why).
 float3 toneMapPbrNeutral(float3 colour)
 {
-    const float start_compression = 0.8 - 0.04;
-    const float darkest = min(colour.r, min(colour.g, colour.b));
-    const float offset = darkest < 0.08
-        ? darkest - 6.25 * darkest * darkest
-        : 0.04;
-    colour -= offset;
+    colour = select(colour < 0.08, 6.25 * colour * colour, colour - 0.04);
 
+    const float start_compression = 0.8 - 0.04;
     const float peak = max(colour.r, max(colour.g, colour.b));
     if (peak < start_compression)
         return colour;
@@ -68,38 +74,13 @@ float3 toneMapPbrNeutral(float3 colour)
     return lerp(colour, float3(compressed_peak), desaturation);
 }
 
-// Linear light to what the display shows.
-//
-// Khronos Data Format Specification v1.3, section 13.3.2 "sRGB EOTF^-1": below
-// the threshold the linear value is scaled by 12.92, above it the root is taken
-// and the offset applied.
-//
-// It is here rather than in the attachment's format, and that is what makes the
-// overlay composite the way a UI expects. Blending against an `_SRGB`
-// attachment happens in linear light by specification, which spreads a glyph's
-// half-covered edge much further up the display's scale than half. The target
-// therefore carries no transfer function and this is the only place the picture
-// is encoded.
-float encodeChannel(float linear_value)
-{
-    return linear_value <= 0.0031308
-        ? linear_value * 12.92
-        : 1.055 * pow(linear_value, 1.0 / 2.4) - 0.055;
-}
-
-float3 encodeSrgb(float3 linear_value)
-{
-    return float3(
-        encodeChannel(linear_value.x),
-        encodeChannel(linear_value.y),
-        encodeChannel(linear_value.z));
-}
-
 // The operator's input is non-negative linear radiance, so the clamp is where
 // the two entry points below meet rather than something either repeats.
 float4 present(float3 radiance)
 {
-    return float4(encodeSrgb(toneMapPbrNeutral(max(radiance, 0.0))), 1.0);
+    const float3 exposed = max(radiance, 0.0);
+    const float3 mapped = post.tone == 1 ? aces(exposed) : toneMapPbrNeutral(exposed);
+    return float4(encodeSrgb(mapped), 1.0);
 }
 
 [shader("fragment")]
@@ -136,10 +117,10 @@ float4 bloomFragmentMain(Varying varying) : SV_Target
 // dark row of a panel is darker and not more transparent.
 float scanline(float y)
 {
-    if (post.scanline_period < 2.0)
+    if (post.overlay.scanline_period < 2.0)
         return 1.0;
-    const float row = fmod(floor(y), post.scanline_period);
-    return row >= post.scanline_period - 1.0 ? 1.0 - post.scanline_depth : 1.0;
+    const float row = fmod(floor(y), post.overlay.scanline_period);
+    return row >= post.overlay.scanline_period - 1.0 ? 1.0 - post.overlay.scanline_depth : 1.0;
 }
 
 // The bloom chain laid over a two-dimensional application's picture, which is
@@ -158,7 +139,7 @@ float scanline(float y)
 [shader("fragment")]
 float4 overlayFragmentMain(Varying varying) : SV_Target
 {
-    if (post.tape.curve > 0.0 || post.tape.chroma > 0.0 || post.tape.noise > 0.0 || post.tape.tear > 0.0)
+    if (post.overlay.tape.curve > 0.0 || post.overlay.tape.chroma > 0.0 || post.overlay.tape.noise > 0.0 || post.overlay.tape.tear > 0.0)
         return played(varying);
     const float4 picture = scene.Sample(varying.uv);
     const float3 glow = bloom_chain.Sample(varying.uv).rgb * post.bloom;
@@ -200,17 +181,17 @@ float torn(float y, float time)
     const float slice = floor(y / 4.0);
     if (hash(float2(slice + 41.0, step)) < 0.1)
         shift += (hash(float2(step, slice + 3.0)) - 0.5) * 0.7;
-    return round(shift * post.tape.tear);
+    return round(shift * post.overlay.tape.tear);
 }
 
 // The overlay composite as worn tape on a curved tube plays it
 // (`overlay_glow.Tape`).
 float4 played(Varying varying)
 {
-    const float curve = post.tape.curve;
-    const float chroma = post.tape.chroma;
-    const float noise = post.tape.noise;
-    const float time = post.tape.time;
+    const float curve = post.overlay.tape.curve;
+    const float chroma = post.overlay.tape.chroma;
+    const float noise = post.overlay.tape.noise;
+    const float time = post.overlay.tape.time;
     float2 size;
     scene.GetDimensions(size.x, size.y);
 
@@ -233,12 +214,12 @@ float4 played(Varying varying)
     const float band = abs(uv.y - frac(time * 0.45));
     const float in_band = saturate(1.0 - band / 0.05);
     shift += in_band * noise * 14.0;
-    if (post.tape.tear > 0.0)
+    if (post.overlay.tape.tear > 0.0)
         shift += torn(uv.y * size.y, time);
     uv.x += shift / size.x;
     // A chunk torn past the edge leaves nothing behind, not the edge's pixels
     // drawn out.
-    if (post.tape.tear > 0.0 && (uv.x < 0.0 || uv.x > 1.0))
+    if (post.overlay.tape.tear > 0.0 && (uv.x < 0.0 || uv.x > 1.0))
         return float4(0.0);
 
     float4 picture = composite(uv, chroma / size.x);
