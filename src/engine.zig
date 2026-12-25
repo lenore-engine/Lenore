@@ -321,6 +321,9 @@ pub const Options = struct {
     // The world widths of the three cascades' squares, nearest first; see
     // `SunCascadeSettings` in lenore-scene.
     sun_cascade_widths: [scene.max_sun_cascades - 1]f32 = .{ 24, 128, 1024 },
+    // The fourth cascade's width, 0 for the map around the scene; see
+    // `SunCascadeSettings.last_width`.
+    sun_last_cascade_width: f32 = 0,
     // The most cascades kept; see `SunCascadeSettings.count`.
     sun_cascade_count: u32 = scene.max_sun_cascades,
     // Cached cascades reuse their maps, share one bake per frame, and fade
@@ -329,6 +332,7 @@ pub const Options = struct {
     // outside that one-bake budget. Call refitSun when the caster box or
     // the light changes.
     sun_cascade_bake: [scene.max_sun_cascades]scene.SunCascadeBakeMode = @splat(.cached),
+    sun_cascade_bake_intervals: [scene.max_sun_cascades]u32 = @splat(1),
 
     // The local lights' shadow layers: their extent, square, and how many. A
     // spot takes one layer and a point light six. Zero layers is no local
@@ -715,6 +719,8 @@ pub const Engine = struct {
         }
 
         self.shadows = .init(options.sun_cascade_widths, options.sun_cascade_count, options.sun_cascade_bake);
+        self.shadows.cascade_bake_intervals = options.sun_cascade_bake_intervals;
+        self.shadows.last_cascade_width = options.sun_last_cascade_width;
         self.sun_shadow_block = .off;
         self.renderer_options = .{
             .frame_renderer = options.frame_renderer,
@@ -1344,6 +1350,7 @@ pub const Engine = struct {
     //
     // The light block itself is the caller's, and moving a light there changes
     // the shading with no fit and no bake at all. Only the maps need this.
+    // Call shiftOrigin before refitting so the new fit uses the new origin.
     pub fn refitSun(self: *Engine, box: res.Aabb, at: res.Vec3) !void {
         const renderer = try self.referenceRenderer();
         self.shadows.refitSun(renderer, self.look.lights, box, self.sunCascadeView(at));
@@ -1367,6 +1374,11 @@ pub const Engine = struct {
     // apply them in that call.
     pub fn setSunCascadeBakeModes(self: *Engine, modes: [scene.max_sun_cascades]scene.SunCascadeBakeMode) void {
         self.shadows.cascade_bake = modes;
+    }
+
+    // Applies the intervals on the next refit.
+    pub fn setSunCascadeBakeIntervals(self: *Engine, intervals: [scene.max_sun_cascades]u32) void {
+        self.shadows.cascade_bake_intervals = intervals;
     }
 
     // Call before the frame plans its bakes, normally in update.
@@ -1570,10 +1582,13 @@ pub const Engine = struct {
     // large world keeps its coordinates small: `delta` is the new origin less
     // the old one, in the units the camera is in, found by the application in
     // whatever precision its own positions carry. Called any number of times
-    // between two frames, the shifts add. Only the temporal frame reads it:
-    // the camera block, and with it the engine's own meshes, is unchanged.
+    // between two frames, the shifts add. Call before refitSun so only fits
+    // in the old coordinates are shifted.
     pub fn shiftOrigin(self: *Engine, delta: [3]f64) void {
         for (&self.origin_shift, delta) |*total, part| total.* += part;
+        if (self.shadows.sun) |*sun| {
+            sun.cascades.shiftOrigin(.{ @floatCast(delta[0]), @floatCast(delta[1]), @floatCast(delta[2]) });
+        }
     }
 
     // The frame's cameras for an application pipeline that jitters its own
@@ -2382,6 +2397,7 @@ pub const Engine = struct {
                 // layout. A tighter stage would signal before it completed.
                 .signal_stage = .{ .all_commands_bit = true },
             });
+            self.shadows.sun_frame += 1;
             if (indirect_finished) self.indirect.completion = self.frame_index;
             self.previous_view_projection = view_projection;
             self.previous_frame_jitter = self.frame_jitter;

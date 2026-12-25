@@ -74,19 +74,34 @@ float3 toneMapPbrNeutral(float3 colour)
     return lerp(colour, float3(compressed_peak), desaturation);
 }
 
+// Interleaved gradient noise (Jimenez, "Next Generation Post Processing in
+// Call of Duty: Advanced Warfare", SIGGRAPH 2014), in [0, 1).
+float interleavedGradient(float2 pixel)
+{
+    return frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
+}
+
+// The step of the eight-bit formats the swapchain offers (`display_formats`).
+static const float display_step = 1.0 / 255.0;
+
 // The operator's input is non-negative linear radiance, so the clamp is where
 // the two entry points below meet rather than something either repeats.
-float4 present(float3 radiance)
+//
+// Less than half a step of noise either way goes on last, in display colour,
+// where the target rounds: a slow gradient, a sky's, then has no edges between
+// steps, and a colour that falls on a step, black and white among them, stays
+// on it. The noise keeps to the pixel, so a still picture is still.
+float4 present(float3 radiance, float2 pixel)
 {
     const float3 exposed = max(radiance, 0.0);
     const float3 mapped = post.tone == 1 ? aces(exposed) : toneMapPbrNeutral(exposed);
-    return float4(encodeSrgb(mapped), 1.0);
+    return float4(encodeSrgb(mapped) + (interleavedGradient(pixel) - 0.5) * display_step, 1.0);
 }
 
 [shader("fragment")]
 float4 fragmentMain(Varying varying) : SV_Target
 {
-    return present(scene.Sample(varying.uv).rgb * post.exposure);
+    return present(scene.Sample(varying.uv).rgb * post.exposure, varying.position.xy);
 }
 
 // The same, with the bloom chain composited in.
@@ -104,7 +119,7 @@ float4 bloomFragmentMain(Varying varying) : SV_Target
 {
     const float3 radiance = scene.Sample(varying.uv).rgb * post.exposure;
     const float3 glow = bloom_chain.Sample(varying.uv).rgb * post.bloom;
-    return present(radiance + glow);
+    return present(radiance + glow, varying.position.xy);
 }
 
 // How much light a row keeps under the scanlines. The last row of each period

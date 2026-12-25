@@ -44,8 +44,8 @@ struct Atmosphere
 {
     float4 radii;      // bottom, top, Rayleigh scale height, Mie scale height
     float4 ray;        // Rayleigh scattering
-    float4 mie;        // Mie scattering
-    float4 extinction; // Mie extinction
+    float4 mie;        // Mie scattering, the spread of g from red to blue
+    float4 extinction; // Mie extinction, the share scattered evenly
     float4 absorption; // ozone absorption
     float4 ozone_tent; // layer width, lower slope, lower intercept, upper slope
     float4 knobs;      // upper intercept, aerosol, ozone, Mie g
@@ -166,30 +166,22 @@ struct Scattering
     float3 transmittance;
 };
 
-// IntegrateScatteredLuminance as SkyViewLutPS calls it, for a sun of unit
-// irradiance above the atmosphere: a variable count of samples spaced as the
-// square of their index, Cornette-Shanks Mie and Rayleigh phases, multiple
-// scattering from its table, the earth's shadow, and the sunlit ground where
-// the ray ends on it. No sun disc. A viewer above the atmosphere sees it from
-// where the ray enters, as RenderSkyRayMarching.hlsl does after
-// MoveToTopAtmosphere; a ray that misses it sees nothing and loses nothing.
-Scattering scatter(Atmosphere a, float3 d, float3 sun)
+// Where the march starts: the viewer, or for one above the atmosphere the point
+// `entry` along the ray where it comes in. False where the ray misses it.
+bool startMarch(Atmosphere a, inout float3 d, inout float3 sun, out float3 p, out float entry)
 {
-    Scattering result;
-    result.luminance = float3(0.0, 0.0, 0.0);
-    result.transmittance = float3(1.0, 1.0, 1.0);
-
     // MoveToTopAtmosphere, RenderSkyCommon.hlsl: start where the ray enters
     // the top, lowered by PLANET_RADIUS_OFFSET along the entry's own up, as
     // the host's `integrate` does. The air is the same in every direction,
     // so the frame turns until the entry lies on +y and the start is set at
     // that height exactly: a move of thousands of kilometres in f32 lands
     // metres off, past the 10 m, and a start above the top marches nothing.
-    float3 p = float3(0.0, a.samples.z, 0.0);
+    p = float3(0.0, a.samples.z, 0.0);
+    entry = 0.0;
     if (a.samples.z > a.radii.y - a.radii.x)
     {
-        const float entry = sphere(a, p, d, a.radii.y);
-        if (entry < 0.0) return result;
+        entry = sphere(a, p, d, a.radii.y);
+        if (entry < 0.0) return false;
         const float3 up = normalize(p + d * entry + float3(0.0, a.radii.x, 0.0));
         const float3 helper = abs(up.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
         const float3 x = normalize(cross(helper, up));
@@ -198,38 +190,66 @@ Scattering scatter(Atmosphere a, float3 d, float3 sun)
         sun = float3(dot(sun, x), dot(sun, up), dot(sun, z));
         p = float3(0.0, a.radii.y - a.radii.x - 0.01, 0.0);
     }
+    return true;
+}
 
-    const float bottom = sphere(a, p, d, a.radii.x);
-    const float top = sphere(a, p, d, a.radii.y);
-    const float end = bottom >= 0.0 ? min(bottom, top) : top;
-    if (end <= 0.0) return result;
+// hgPhase(g, -cosine) with USE_CornetteShanks, a g for each colour. The
+// denominator 1 + g^2 - 2 g cosine is written so it does not cancel near
+// |g| = 1.
+float3 miePhase(Atmosphere a, float cosine)
+{
+    const float3 g = a.knobs.w + float3(-1.0, 0.0, 1.0) * a.mie.w;
+    const float3 size = abs(g);
+    const float3 denom = (1.0 - size) * (1.0 - size) + 2.0 * size * (1.0 - select(g >= 0.0, float3(cosine), float3(-cosine)));
+    return a.extinction.w / (4.0 * pi) + (1.0 - a.extinction.w) * 3.0 / (8.0 * pi) * (1.0 - g * g) / (2.0 + g * g) * (1.0 + cosine * cosine) / (denom * sqrt(denom));
+}
 
+// Where the share `f` of the steps ends along the ray. They grow as the square
+// of their distance from `lowest`: the reference's spacing for a viewer on the
+// ground, turned round for one who looks down through the air. A count that is
+// not whole shortens the last step, where the reference moves them all as the
+// count passes a whole number, which draws rings on a planet's disc.
+float stepAt(float f, float lowest)
+{
+    f = min(f, 1.0);
+    if (f < lowest)
+    {
+        const float before = 1.0 - f / lowest;
+        return lowest * (1.0 - before * before);
+    }
+    if (lowest >= 1.0) return 1.0;
+    const float after = (f - lowest) / (1.0 - lowest);
+    return lowest + (1.0 - lowest) * after * after;
+}
+
+// The march of `scatter` over `end` from `p`, without the ground. `sunken`
+// takes what lies below the bottom sphere as lying on it.
+Scattering marchAir<let sunken : bool>(Atmosphere a, float3 p, float3 d, float3 sun, float end)
+{
     const float count = lerp(a.samples.x, a.samples.y, saturate(end * 0.01));
-    const float count_floor = floor(count);
-    const float end_floor = end * count_floor / count;
+    // The share of the way at which the ray runs lowest, in the densest air.
+    const float lowest = saturate(-(dot(p, d) + a.radii.x * d.y) / end);
 
-    // hgPhase(g, -cosine) with USE_CornetteShanks. The denominator
-    // 1 + g^2 - 2 g cosine is written so it does not cancel near |g| = 1.
     const float cosine = clamp(dot(d, sun), -1.0, 1.0);
-    const float g = a.knobs.w;
-    const float denom = g >= 0.0
-        ? (1.0 - g) * (1.0 - g) + 2.0 * g * (1.0 - cosine)
-        : (1.0 + g) * (1.0 + g) - 2.0 * g * (1.0 + cosine);
-    const float mie_phase = 3.0 / (8.0 * pi) * (1.0 - g * g) / (2.0 + g * g) * (1.0 + cosine * cosine) / (denom * sqrt(denom));
+    const float3 mie_phase = miePhase(a, cosine);
     const float ray_phase = 3.0 / (16.0 * pi) * (1.0 + cosine * cosine);
 
     float3 throughput = float3(1.0, 1.0, 1.0);
     float3 luminance = float3(0.0, 0.0, 0.0);
     for (float s = 0.0; s < count; s += 1.0)
     {
-        const float f0 = s / count_floor;
-        const float f1 = (s + 1.0) / count_floor;
-        const float t0 = end_floor * f0 * f0;
-        const float t1 = f1 > 1.0 ? end : end_floor * f1 * f1;
+        const float t0 = end * stepAt(s / count, lowest);
+        const float t1 = end * stepAt((s + 1.0) / count, lowest);
         const float dt = t1 - t0;
-        const float3 point = p + d * (t0 + dt * 0.3);
-        const float h = height(a, point);
+        float3 point = p + d * (t0 + dt * 0.3);
+        float h = height(a, point);
         const float3 up = normalize(point + float3(0.0, a.radii.x, 0.0));
+        if (sunken && h < 0.011)
+        {
+            // Over ground below the sphere the air is as it is on it.
+            point += up * (0.011 - h);
+            h = 0.011;
+        }
         const float mu = dot(sun, up);
         const Medium m = medium(a, point);
         const float3 segment = exp(-m.extinction * dt);
@@ -250,8 +270,34 @@ Scattering scatter(Atmosphere a, float3 d, float3 sun)
         luminance += throughput * source * weight;
         throughput *= segment;
     }
+    Scattering result;
+    result.luminance = luminance;
     result.transmittance = throughput;
+    return result;
+}
 
+// IntegrateScatteredLuminance as SkyViewLutPS calls it, for a sun of unit
+// irradiance above the atmosphere: a variable count of samples spaced by
+// `stepAt`, Cornette-Shanks Mie and Rayleigh phases, multiple
+// scattering from its table, the earth's shadow, and the sunlit ground where
+// the ray ends on it. No sun disc. A viewer above the atmosphere sees it from
+// where the ray enters, as RenderSkyRayMarching.hlsl does after
+// MoveToTopAtmosphere; a ray that misses it sees nothing and loses nothing.
+Scattering scatter(Atmosphere a, float3 d, float3 sun)
+{
+    Scattering result;
+    result.luminance = float3(0.0, 0.0, 0.0);
+    result.transmittance = float3(1.0, 1.0, 1.0);
+    float3 p;
+    float entry;
+    if (!startMarch(a, d, sun, p, entry)) return result;
+    const float bottom = sphere(a, p, d, a.radii.x);
+    const float top = sphere(a, p, d, a.radii.y);
+    const float end = bottom >= 0.0 ? min(bottom, top) : top;
+    if (end <= 0.0) return result;
+    result = marchAir<false>(a, p, d, sun, end);
+    float3 luminance = result.luminance;
+    const float3 throughput = result.transmittance;
     // The reference adds the ground only for its multiple-scattering table;
     // here the sky has it too, or below the horizon it is black.
     if (bottom > 0.0 && end == bottom)
@@ -263,6 +309,23 @@ Scattering scatter(Atmosphere a, float3 d, float3 sun)
     }
     result.luminance = luminance;
     return result;
+}
+
+// The same over the stretch to something `distance` away along `d`, in the
+// atmosphere's units: raised ground, which may stand over the bottom sphere or
+// under it. The light of the ground itself is not added.
+Scattering scatterTo(Atmosphere a, float3 d, float3 sun, float distance)
+{
+    Scattering result;
+    result.luminance = float3(0.0, 0.0, 0.0);
+    result.transmittance = float3(1.0, 1.0, 1.0);
+    float3 p;
+    float entry;
+    if (!startMarch(a, d, sun, p, entry)) return result;
+    const float top = sphere(a, p, d, a.radii.y);
+    const float end = min(distance - entry, top);
+    if (end <= 0.0) return result;
+    return marchAir<true>(a, p, d, sun, end);
 }
 
 float3 integrate(Atmosphere a, float3 d, float3 sun)

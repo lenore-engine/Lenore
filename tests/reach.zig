@@ -151,6 +151,7 @@ test "application sun shadows compile through the engine API" {
     _ = &lenore.Engine.sunCastersMoved;
     _ = &lenore.Engine.recastSun;
     _ = &lenore.Engine.setSunCascadeBakeModes;
+    _ = &lenore.Engine.setSunCascadeBakeIntervals;
     _ = &lenore.Engine.sunShadowFormats;
     _ = &lenore.Engine.sunShadowSetLayout;
     _ = &lenore.Engine.sunShadowSet;

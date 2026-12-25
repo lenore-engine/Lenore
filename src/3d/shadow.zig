@@ -102,7 +102,11 @@ pub const Shadows = struct {
     // Initial configuration from `Options`.
     cascade_widths: [scene.max_sun_cascades - 1]f32,
     cascade_count: u32,
+    // `SunCascadeSettings.last_width`.
+    last_cascade_width: f32 = 0,
     cascade_bake: [scene.max_sun_cascades]scene.SunCascadeBakeMode,
+    cascade_bake_intervals: [scene.max_sun_cascades]u32 = @splat(1),
+    sun_frame: u64 = 0,
     app_casters_moved: bool = false,
 
     sun: ?Sun = null,
@@ -178,8 +182,11 @@ pub const Shadows = struct {
             if (sun.index != index) sun = .{ .index = @intCast(index), .cascades = .{} };
             sun.cascades.refitView(box, towardLight(light), view, .{
                 .widths = self.cascade_widths,
+                .last_width = self.last_cascade_width,
                 .count = self.cascade_count,
                 .bake = self.cascade_bake,
+                .bake_intervals = self.cascade_bake_intervals,
+                .frame = self.sun_frame,
                 .fine_size = renderer.shadowMapSize(),
                 .coarse_size = renderer.shadowCoarseMapSize(),
             }) catch |err| {
@@ -254,7 +261,7 @@ pub const Shadows = struct {
             const shown = cascade.shown orelse continue;
             const index = block.count;
             const previous = cascade.previous orelse shown;
-            const newer: [2]f32 = if (cascade.bake == .every_frame) .{ 0, 0 } else shown.parallax(toward);
+            const newer: [2]f32 = if (cascade.bake == .every_frame and cascade.bake_interval == 1) .{ 0, 0 } else shown.parallax(toward);
             const older: [2]f32 = if (cascade.previous) |fit| fit.parallax(toward) else .{ 0, 0 };
             block.view_projections[index] = gpu.mat4(shown.view_proj);
             block.previous_view_projections[index] = gpu.mat4(previous.view_proj);
@@ -273,8 +280,8 @@ pub const Shadows = struct {
 
     // The sun bakes the frame records. The frame chooses the cached candidate
     // before ordering its caster runs; this decides whether it needs a bake
-    // and serves at most that one. Every-frame cascades each bake with all
-    // casters whenever shadows are on, outside the cached budget. The caller
+    // and serves at most that one. Due every-frame cascades bake with all
+    // casters, outside the cached budget. The caller
     // passes the frame's settings rather than a stored look, so the decision
     // and the block the shader tests come from the same reading. Counts each
     // bake it serves in either mode.
@@ -312,7 +319,7 @@ pub const Shadows = struct {
             const cascade = &sun.cascades.cascades[index];
             const every_frame = cascade.bake == .every_frame;
             if (!every_frame and candidate != index) continue;
-            const fit = cascade.target orelse (if (every_frame) cascade.shown else null) orelse continue;
+            const fit = cascade.target orelse (if (every_frame and cascade.bake_interval == 1) cascade.shown else null) orelse continue;
             bakes[count] = .{
                 .image = switch (cascade.image) {
                     .fine => .fine,

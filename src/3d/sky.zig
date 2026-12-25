@@ -350,8 +350,8 @@ pub fn atmosphereParameters(a: scene.Atmosphere, viewer_km: f32) gpu.atmosphere.
     return .{ .rows = .{
         .{ a.bottom_radius, a.top_radius, a.rayleigh_scale_height, a.mie_scale_height },
         .{ a.rayleigh_scattering[0], a.rayleigh_scattering[1], a.rayleigh_scattering[2], 0 },
-        .{ a.mie_scattering[0], a.mie_scattering[1], a.mie_scattering[2], 0 },
-        .{ a.mie_extinction[0], a.mie_extinction[1], a.mie_extinction[2], 0 },
+        .{ a.mie_scattering[0], a.mie_scattering[1], a.mie_scattering[2], a.mie_g_spread },
+        .{ a.mie_extinction[0], a.mie_extinction[1], a.mie_extinction[2], a.mie_even },
         .{ a.ozone_absorption[0], a.ozone_absorption[1], a.ozone_absorption[2], 0 },
         .{ a.ozone_layer_width, a.ozone_linear_0, a.ozone_constant_0, a.ozone_linear_1 },
         .{ a.ozone_constant_1, a.aerosol, a.ozone, a.mie_g },

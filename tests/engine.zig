@@ -3,6 +3,7 @@ const gpu = @import("lenore-gpu");
 const imui = @import("lenore-imui");
 const lenore = @import("lenore");
 const platform = @import("lenore-platform");
+const res = @import("lenore-resources");
 const scene = @import("lenore-scene");
 
 const testing = std.testing;
@@ -315,4 +316,53 @@ test "indirect primitives map to sources across empty sources and bounds" {
     try testing.expectEqual(@as(?usize, null), engine.indirectSourceOf(0));
     _ = &lenore.Engine.inspectProbeRays;
     _ = &lenore.Engine.inspectProbeCoefficients;
+}
+
+test "staggered sun bakes leave the prior frame's sampled layer alone" {
+    const modes: [scene.max_sun_cascades]scene.SunCascadeBakeMode = @splat(.every_frame);
+    var engine: lenore.Engine = undefined;
+    engine.shadows = .init(.{ 24, 128, 1024 }, scene.max_sun_cascades, modes);
+    engine.setSunCascadeBakeIntervals(.{ 1, 1, 2, 2 });
+    engine.shadows.sun = .{ .index = 0, .cascades = .{} };
+    const sun = &engine.shadows.sun.?;
+    const box: res.Aabb = .{ .min = .{ -4000, -40, -4000 }, .max = .{ 4000, 80, 4000 } };
+    const settings: scene.SunShadowSettings = .{ .enabled = true };
+    var config: scene.SunCascadeSettings = .{
+        .bake = modes,
+        .bake_intervals = engine.shadows.cascade_bake_intervals,
+        .fine_size = 512,
+        .coarse_size = 512,
+    };
+    var storage: [scene.max_sun_cascades]gpu.renderer.SunBake = undefined;
+    var layers: [scene.max_sun_cascades]u32 = undefined;
+    for (0..9) |frame| {
+        config.frame = frame;
+        try sun.cascades.refit(box, .{ 1, 1, 0 }, @splat(0), config);
+        try sun.cascades.refit(box, .{ 1, 1, 0 }, @splat(0), config);
+        const held = if (frame % 2 == 0) @as(usize, 3) else 2;
+        const bakes = engine.shadows.sunBakes(settings, false, null, &storage);
+        try testing.expectEqual(@as(usize, if (frame == 0) 4 else 3), bakes.len);
+        if (frame != 0) {
+            for (bakes) |entry| {
+                const index = entry.pass.cascade;
+                try testing.expect(index != held);
+                try testing.expect(entry.layer != layers[index]);
+            }
+            try testing.expectEqual(layers[held], sun.cascades.cascades[held].shownLayer());
+        }
+        for (sun.cascades.active(), &layers) |cascade, *layer| layer.* = cascade.shownLayer();
+    }
+    try testing.expectEqual(@as([4]u64, .{ 9, 9, 5, 5 }), engine.shadows.cascade_bakes);
+
+    const lights = [_]gpu.uniforms.Light{.directional(.{ 1, 1, 1 }, 1, .{ -1, -1, -0.001 })};
+    const block = engine.shadows.sunBlock(settings, &lights, config.frame);
+    try testing.expect(block.parallax[3][0] != 0);
+    try testing.expectEqual(@as(f32, 1), block.shares[3]);
+
+    engine.shadows.dirty = true;
+    try testing.expectEqual(@as(usize, 4), engine.shadows.sunBakes(settings, false, null, &storage).len);
+    engine.sunCastersMoved();
+    try testing.expectEqual(@as(usize, 4), engine.shadows.sunBakes(settings, false, null, &storage).len);
+    try testing.expectEqual(@as(usize, 0), engine.shadows.sunBakes(.{}, false, null, &storage).len);
+    try testing.expectEqual(@as(usize, 4), engine.shadows.sunBakes(settings, false, null, &storage).len);
 }
