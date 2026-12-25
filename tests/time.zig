@@ -282,6 +282,7 @@ test "a window keeps its longest frame whole and starts the next without it" {
     wholeFrame(&metrics, 5, 30 * ms);
     wholeFrame(&metrics, 2, 40 * ms);
     try testing.expectEqual(@as(u64, 1), metrics.closed_windows);
+    try testing.expectEqual(@as(u64, 2 * 55), metrics.last_frame.total());
     try testing.expectEqual(@as(u64, 5 * 55), metrics.last_longest.total());
     try testing.expectEqual(@as(u64, 5 * 5), metrics.last_longest.update_ns);
 

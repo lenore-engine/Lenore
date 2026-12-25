@@ -385,6 +385,9 @@ pub const FrameMetrics = struct {
     // The window's longest frame so far, whole: a stall is one frame, and a
     // mean over a window spreads it across a hundred.
     longest: FramePhases,
+    // The last frame that ended, whole, for a reader that wants every frame
+    // rather than a window's mean.
+    last_frame: FramePhases,
     fps: FpsCounter,
 
     // The last window closed. `last_fps` is null until one has, and
@@ -409,6 +412,7 @@ pub const FrameMetrics = struct {
             .phases = .{},
             .window = .{},
             .longest = .{},
+            .last_frame = .{},
             .fps = .init(window_ns),
             .last_phases = .{},
             .last_longest = .{},
@@ -444,6 +448,7 @@ pub const FrameMetrics = struct {
     pub fn endFrame(self: *FrameMetrics, time: FrameTime) void {
         if (checking) std.debug.assert(self.phases_closed == @typeInfo(Phase).@"enum".field_names.len);
 
+        self.last_frame = self.phases;
         self.window.add(self.phases);
         if (self.phases.total() > self.longest.total()) self.longest = self.phases;
         if (self.fps.record(time)) |report| {

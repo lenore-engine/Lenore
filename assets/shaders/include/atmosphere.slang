@@ -222,57 +222,65 @@ float stepAt(float f, float lowest)
     return lowest + (1.0 - lowest) * after * after;
 }
 
-// The march of `scatter` over `end` from `p`, without the ground. `sunken`
-// takes what lies below the bottom sphere as lying on it.
+// The phases a march along `d` weighs its scattering by, Mie's and Rayleigh's.
+struct Phases
+{
+    float3 mie;
+    float ray;
+};
+
+Phases marchPhases(Atmosphere a, float3 d, float3 sun)
+{
+    const float cosine = clamp(dot(d, sun), -1.0, 1.0);
+    return { miePhase(a, cosine), 3.0 / (16.0 * pi) * (1.0 + cosine * cosine) };
+}
+
+// Adds the stretch from `t0` to `t1` along the ray to what the march has
+// gathered before it. `sunken` takes what lies below the bottom sphere as lying
+// on it.
+void marchStretch<let sunken : bool>(Atmosphere a, float3 p, float3 d, float3 sun, Phases phases, float t0, float t1, inout Scattering gathered)
+{
+    const float dt = t1 - t0;
+    float3 point = p + d * (t0 + dt * 0.3);
+    float h = height(a, point);
+    const float3 up = normalize(point + float3(0.0, a.radii.x, 0.0));
+    if (sunken && h < 0.011)
+    {
+        // Over ground below the sphere the air is as it is on it.
+        point += up * (0.011 - h);
+        h = 0.011;
+    }
+    const float mu = dot(sun, up);
+    const Medium m = medium(a, point);
+    const float3 segment = exp(-m.extinction * dt);
+    // The earth's shadow against a sphere raised by the reference's
+    // PLANET_RADIUS_OFFSET, 10 m.
+    const float shadow = sphere(a, point - up * 0.01, sun, a.radii.x) >= 0.0 ? 0.0 : 1.0;
+    const float3 source = shadow * sampleTransmittance(a, h, mu) * (m.mie * phases.mie + m.ray * phases.ray)
+        + sampleMultiple(a, h, mu) * m.scattering;
+    // The segment's analytic integral, (1 - e^-tau) / extinction, which
+    // tends to dt in a vacuum; a short series there avoids 0 / 0 and the
+    // cancellation just above it.
+    float3 weight;
+    for (int c = 0; c < 3; ++c)
+    {
+        const float tau = m.extinction[c] * dt;
+        weight[c] = tau < 0.001 ? dt * (1.0 - tau * 0.5 + tau * tau / 6.0) : (1.0 - segment[c]) / m.extinction[c];
+    }
+    gathered.luminance += gathered.transmittance * source * weight;
+    gathered.transmittance *= segment;
+}
+
+// The march of `scatter` over `end` from `p`, without the ground.
 Scattering marchAir<let sunken : bool>(Atmosphere a, float3 p, float3 d, float3 sun, float end)
 {
     const float count = lerp(a.samples.x, a.samples.y, saturate(end * 0.01));
     // The share of the way at which the ray runs lowest, in the densest air.
     const float lowest = saturate(-(dot(p, d) + a.radii.x * d.y) / end);
-
-    const float cosine = clamp(dot(d, sun), -1.0, 1.0);
-    const float3 mie_phase = miePhase(a, cosine);
-    const float ray_phase = 3.0 / (16.0 * pi) * (1.0 + cosine * cosine);
-
-    float3 throughput = float3(1.0, 1.0, 1.0);
-    float3 luminance = float3(0.0, 0.0, 0.0);
+    const Phases phases = marchPhases(a, d, sun);
+    Scattering result = { float3(0.0), float3(1.0) };
     for (float s = 0.0; s < count; s += 1.0)
-    {
-        const float t0 = end * stepAt(s / count, lowest);
-        const float t1 = end * stepAt((s + 1.0) / count, lowest);
-        const float dt = t1 - t0;
-        float3 point = p + d * (t0 + dt * 0.3);
-        float h = height(a, point);
-        const float3 up = normalize(point + float3(0.0, a.radii.x, 0.0));
-        if (sunken && h < 0.011)
-        {
-            // Over ground below the sphere the air is as it is on it.
-            point += up * (0.011 - h);
-            h = 0.011;
-        }
-        const float mu = dot(sun, up);
-        const Medium m = medium(a, point);
-        const float3 segment = exp(-m.extinction * dt);
-        // The earth's shadow against a sphere raised by the reference's
-        // PLANET_RADIUS_OFFSET, 10 m.
-        const float shadow = sphere(a, point - up * 0.01, sun, a.radii.x) >= 0.0 ? 0.0 : 1.0;
-        const float3 source = shadow * sampleTransmittance(a, h, mu) * (m.mie * mie_phase + m.ray * ray_phase)
-            + sampleMultiple(a, h, mu) * m.scattering;
-        // The segment's analytic integral, (1 - e^-tau) / extinction, which
-        // tends to dt in a vacuum; a short series there avoids 0 / 0 and the
-        // cancellation just above it.
-        float3 weight;
-        for (int c = 0; c < 3; ++c)
-        {
-            const float tau = m.extinction[c] * dt;
-            weight[c] = tau < 0.001 ? dt * (1.0 - tau * 0.5 + tau * tau / 6.0) : (1.0 - segment[c]) / m.extinction[c];
-        }
-        luminance += throughput * source * weight;
-        throughput *= segment;
-    }
-    Scattering result;
-    result.luminance = luminance;
-    result.transmittance = throughput;
+        marchStretch<sunken>(a, p, d, sun, phases, end * stepAt(s / count, lowest), end * stepAt((s + 1.0) / count, lowest), result);
     return result;
 }
 
