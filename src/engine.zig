@@ -192,6 +192,12 @@ pub fn Hooks(comptime Component: type) type {
         // may only read depth: the next frame's prepass writes it after them.
         // What they write ends with its own dependency to whatever reads it.
         depth: ?fn (*Component, *Engine, *Level, gpu.vk.CommandBuffer) anyerror!void = null,
+        // Reference renderer only. After the temporal resolve and before the meter
+        // and the bloom, outside any rendering: for draws over the picture those
+        // read, between `Renderer.beginPicture` and `endPicture`. No history keeps
+        // them, so this is the place for what is elsewhere the next frame, such as
+        // rain. They are in scene radiance and test depth by sampling it.
+        picture: ?fn (*Component, *Engine, *Level, gpu.vk.CommandBuffer) anyerror!void = null,
         // Frame zero only: inside the glaze's rendering (`gpu.frame3d.Glaze`),
         // after the main pass and the fog. What is drawn here goes to the
         // glaze, which the output's composition lays over the picture (the
@@ -2385,6 +2391,7 @@ pub const Engine = struct {
                     .travel = gpu.temporal.travelFor(frame_camera, self.temporal_frame.previous_view_projection),
                     .gather = look.temporal_gather,
                 });
+                try callHooks(components, "picture", .{ self, level, commands });
                 self.mark(commands, .temporal, .end);
 
                 // Before the chain rather than after it: both read the target the
