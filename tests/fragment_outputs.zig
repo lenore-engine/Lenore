@@ -8,8 +8,8 @@ const shaders = lenore.shaders;
 // `gpu.spirv.fragmentOutputs` against modules slangc actually produced. Here
 // rather than in `lenore-gpu` because these are the only real modules in reach.
 
-test "the resolve declares its picture and its history and nothing past them" {
-    try testing.expectEqual(@as(u32, 0b11), try gpu.spirv.fragmentOutputs(shaders.temporal.spirv, std.mem.span(shaders.temporal.fragment_entry)));
+test "the resolve declares its picture, its history and their depth and nothing past them" {
+    try testing.expectEqual(@as(u32, 0b111), try gpu.spirv.fragmentOutputs(shaders.temporal.spirv, std.mem.span(shaders.temporal.fragment_entry)));
 }
 
 test "the shaded scene keeps the prepass's motion by declaring only the picture" {

@@ -59,6 +59,18 @@ pub const Audio = struct {
     pub fn releaseClip(self: *Audio, id: mixer.ClipId) mixer.Error!void {
         try self.control.releaseClip(id);
     }
+    pub fn addSource(self: *Audio, source: mixer.Source, gain: f32, pan: f32) mixer.Error!mixer.SourceId {
+        return self.control.addSource(source, gain, pan);
+    }
+    pub fn setSourceGain(self: *Audio, id: mixer.SourceId, gain: f32, pan: f32) mixer.Error!void {
+        try self.control.setSourceGain(id, gain, pan);
+    }
+    pub fn releaseSource(self: *Audio, id: mixer.SourceId) mixer.Error!void {
+        try self.control.releaseSource(id);
+    }
+    pub fn sourceReleased(self: *Audio, id: mixer.SourceId) bool {
+        return self.control.sourceReleased(id);
+    }
     pub fn play(self: *Audio, id: mixer.ClipId, options: mixer.PlayOptions) mixer.Error!mixer.VoiceId {
         return self.control.play(id, options);
     }

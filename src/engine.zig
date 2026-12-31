@@ -88,6 +88,7 @@ const RendererOptions = struct {
     material_capacity: u32,
     shadow_map_size: u32,
     sun_coarse_map_size: u32,
+    main_stencil: bool,
     local_shadow_maps: gpu.shadow.LocalMaps,
     ui_capacity: gpu.ui.Capacity,
     ui_widgets: ui_module.Capacity,
@@ -176,6 +177,12 @@ pub fn Hooks(comptime Component: type) type {
         // gpu.shadow.depth_direction and gpu.shadow.depth_bias. The pass sets
         // the dynamic bias, viewport and scissor.
         shadow: ?fn (*Component, *Engine, *Level, gpu.vk.CommandBuffer, SunCasterPass) anyerror!void = null,
+        // Reference renderer only. After the shadow maps and the prepass and
+        // before the main pass opens, outside any rendering: for passes into the
+        // component's own images that `record` samples, such as light at a lower
+        // resolution. Fragment and compute shaders may sample sunShadowSet() here.
+        // Each pass ends with its own dependency to the fragment stage.
+        prelight: ?fn (*Component, *Engine, *Level, gpu.vk.CommandBuffer) anyerror!void = null,
         // Inside the main pass, after the scene and before it closes. Fragment
         // shaders may sample screenShadowView() here on the reference renderer.
         // See the call site for the rendering constraints.
@@ -306,6 +313,13 @@ pub const Options = struct {
     // the descriptor table is allocated once here, so one device serves models
     // of different sizes without rebuilding a pipeline.
     material_capacity: u32 = 64,
+
+    // Attaches eight bits of stencil beside the main pass's depth, cleared to
+    // zero before each frame's first draw there. The engine's own draws leave
+    // it alone: it is for the application to sort pixels by and shade each kind
+    // with a shader of its own (`gpu.pipeline.Stencil`). A byte a pixel.
+    // Reference renderer only.
+    main_stencil: bool = false,
 
     // The sun shadow map, square, and the number a fit is computed against.
     //
@@ -733,6 +747,7 @@ pub const Engine = struct {
             .material_capacity = @max(options.material_capacity, 1),
             .shadow_map_size = options.shadow_map_size,
             .sun_coarse_map_size = options.sun_coarse_map_size,
+            .main_stencil = options.main_stencil,
             .local_shadow_maps = .{
                 .map_size = options.local_shadow_map_size,
                 .layers = options.local_shadow_layers,
@@ -763,7 +778,7 @@ pub const Engine = struct {
         const allocator = self.allocator;
         const options = self.renderer_options;
         if (options.frame_renderer == .frame_zero and
-            (scene_extra_layout != null or options.metering or options.atmosphere or options.clouds or
+            (scene_extra_layout != null or options.main_stencil or options.metering or options.atmosphere or options.clouds or
                 options.temporal or options.upscaler == .fsr or options.scene_shading != null or
                 options.background_shader != null or options.post_shader != null)) return error.ReferenceFrameOnly;
 
@@ -800,6 +815,7 @@ pub const Engine = struct {
             options.shadow_map_size,
             options.sun_coarse_map_size,
             options.local_shadow_maps,
+            options.main_stencil,
             renderer_shaders,
         );
         errdefer if (self.renderer) |*renderer| {
@@ -1367,6 +1383,17 @@ pub const Engine = struct {
         } else |_| .{ .eye = at, .forward = .{ 0, 0, 0 }, .spread = 1 };
     }
 
+    // How many of the sun's maps the last refit gave to this frame to draw, of
+    // those held for more than `frames`. An app spreads its own work by it.
+    pub fn sunMapsDue(self: *const Engine, frames: u32) u32 {
+        const sun = if (self.shadows.sun) |*sun| sun else return 0;
+        var count: u32 = 0;
+        for (sun.cascades.active()) |*cascade| {
+            if (cascade.target != null and cascade.bake == .every_frame and cascade.bake_interval > frames) count += 1;
+        }
+        return count;
+    }
+
     // Applies the modes on the next refit. With a retained caster box and
     // an active cascade in every-frame mode, either fitted or requested,
     // the frame refits automatically if the caller has not already refitted
@@ -1465,7 +1492,8 @@ pub const Engine = struct {
         return renderer.shadows.descriptorSetLayout();
     }
 
-    // Shared across frame slots. Sample from the main pass fragment stage.
+    // Shared across frame slots. Sample from the fragment stage of the prelight
+    // hook or the main pass, or from a dispatch in the prelight hook.
     pub fn sunShadowSet(self: *const Engine) error{ReferenceFrameOnly}!gpu.vk.DescriptorSet {
         const renderer = if (self.renderer) |*renderer| renderer else return error.ReferenceFrameOnly;
         return renderer.shadows.descriptorSet();
@@ -1604,8 +1632,8 @@ pub const Engine = struct {
         return (try self.referenceRenderer()).temporalLayout();
     }
 
-    // Bind the current frame slot's set with no dynamic offsets in the record
-    // hook. The engine fills the slot before the frame's compute hook.
+    // Bind the current frame slot's set with no dynamic offsets in the prelight
+    // or record hook. The engine fills the slot before the frame's compute hook.
     pub fn temporalSet(self: *Engine, frame_index: usize) (error{ReferenceFrameOnly} || gpu.renderer.FrameError)!gpu.vk.DescriptorSet {
         return (try self.referenceRenderer()).temporalSet(frame_index);
     }
@@ -1940,6 +1968,12 @@ pub const Engine = struct {
                 .jitter = self.frame_jitter ++ self.previous_frame_jitter,
                 .extent = .{ @floatFromInt(render_extent.width), @floatFromInt(render_extent.height) },
                 .history_valid = @intFromBool(self.previous_view_projection != null),
+                // The soft gather would blur what the finer texels bring.
+                .texture_bias = switch (look.temporal_gather) {
+                    .soft => 0,
+                    .sharp, .steady => @log2(@as(f32, @floatFromInt(render_extent.height)) /
+                        @as(f32, @floatFromInt(outputExtent(self.swapchain.currentExtent()).height))),
+                },
             };
             // waitForGpu above waited for this slot's fence, so its previous
             // GPU readers have finished before the mapped write.
@@ -2303,6 +2337,8 @@ pub const Engine = struct {
                 self.previous_cloud_offset = look.clouds.offset;
 
                 self.mark(commands, .main, .begin);
+                self.renderer.?.holdDepth(commands);
+                try callHooks(components, "prelight", .{ self, level, commands });
                 self.renderer.?.beginMain(commands);
                 self.renderer.?.recordScene(commands, frame_plan);
                 // Inside the main pass and after the scene, which is the only place
@@ -2346,6 +2382,8 @@ pub const Engine = struct {
                 if (!upscaled) self.renderer.?.recordTemporal(commands, .{
                     .jitter = self.frame_jitter,
                     .sky = gpu.temporal.skyFor(frame_camera),
+                    .travel = gpu.temporal.travelFor(frame_camera, self.temporal_frame.previous_view_projection),
+                    .gather = look.temporal_gather,
                 });
                 self.mark(commands, .temporal, .end);
 

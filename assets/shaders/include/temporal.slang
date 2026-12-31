@@ -53,7 +53,11 @@ struct TemporalFrame
     // Zero on a frame whose history the resolve discards: the first, after a
     // resize, after a cut. Motion written then is not read.
     uint history_valid;
-    uint padding;
+    // Added to the level a texture is read at, zero or less: the resolve puts
+    // together a picture finer than the target, and texels chosen by the
+    // target's pixels would be too coarse for it. `exp2` of it scales a
+    // footprint the same way.
+    float texture_bias;
 };
 
 // Moves a clip-space position by the frame's jitter, so that a vertex stage

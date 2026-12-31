@@ -27,6 +27,7 @@ const Full = struct {
         .update = update,
         .compute = compute,
         .shadow = shadow,
+        .prelight = prelight,
         .record = record,
         .depth = depth,
         .ui_draw = uiDraw,
@@ -38,6 +39,7 @@ const Full = struct {
     fn update(_: *Full, _: *lenore.Engine, _: *lenore.Level, _: lenore.FrameTime) !void {}
     fn compute(_: *Full, _: *lenore.Engine, _: *lenore.Level, _: gpu.vk.CommandBuffer) !void {}
     fn shadow(_: *Full, _: *lenore.Engine, _: *lenore.Level, _: gpu.vk.CommandBuffer, _: lenore.SunCasterPass) !void {}
+    fn prelight(_: *Full, _: *lenore.Engine, _: *lenore.Level, _: gpu.vk.CommandBuffer) !void {}
     fn record(_: *Full, _: *lenore.Engine, _: *lenore.Level, _: gpu.vk.CommandBuffer) !void {}
     fn depth(_: *Full, _: *lenore.Engine, _: *lenore.Level, _: gpu.vk.CommandBuffer) !void {}
     fn uiDraw(_: *Full, _: *lenore.Engine, _: *lenore.Level, _: *imui.WidgetContext) !void {}

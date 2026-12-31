@@ -191,6 +191,8 @@ pub const Look = struct {
     // zero for none. Off by default: without a temporal pass that gathers the
     // frames together, a jittered picture only shimmers.
     jitter_phases: u32 = 0,
+    // Read by the engine's own resolve only.
+    temporal_gather: gpu.temporal.Gather = .soft,
     // Read only when `Options.upscaler` is `.fsr`.
     fsr: upscaling.FsrLook = .{},
 
